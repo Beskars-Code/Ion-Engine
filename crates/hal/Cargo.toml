@@ -1,0 +1,10 @@
+[package]
+name = "ion-hal"
+description = "Thin CUDA Driver API and cuBLASLt boundary: device probing, memory backends, streams, graphs."
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+thiserror.workspace = true

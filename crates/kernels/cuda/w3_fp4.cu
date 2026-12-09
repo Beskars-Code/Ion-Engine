@@ -1,0 +1,509 @@
+#include "pack_a4.cuh"
+#include "w3_palette.cuh"
+
+// Map a verified source token to its selected route for this expert.
+static __device__ __forceinline__ int route_for(unsigned token, unsigned low, unsigned high) {
+    unsigned bits = ((token < 4 ? low : high) >> ((token & 3) * 8)) & 255;
+    return bits ? int(token * 8 + __ffs(bits) - 1) : -1;
+}
+
+template <bool GateUp, bool V2>
+static __device__ __forceinline__ void routed(const unsigned long long *data, const unsigned *x,
+                                              const unsigned *xs, const float *xt,
+                                              const unsigned *ids, __nv_bfloat16 *result) {
+    constexpr unsigned K = GateUp ? 2048 : 512, N = GateUp ? 1024 : 2048, M = GateUp ? 8 : 64;
+    constexpr unsigned chunks = K / 64, kw = K / 8;
+    unsigned leader = blockIdx.y, lane = threadIdx.x % 32, slice = threadIdx.x / 32,
+             warps = blockDim.x / 32;
+    unsigned expert = ids[leader];
+    unsigned low = __ballot_sync(0xffffffff, ids[lane] == expert);
+    unsigned high = __ballot_sync(0xffffffff, ids[lane + 32] == expert);
+    if ((low ? __ffs(low) - 1 : 32 + __ffs(high) - 1) != leader)
+        return;
+    unsigned grp = lane / 4, part = lane % 4, row0 = blockIdx.x * 16 + grp, row1 = row0 + 8;
+    auto *w = reinterpret_cast<const unsigned *>(data[expert]);
+    // Gate and up are separate compressed projection blobs. Each is a bank
+    // of 384-byte tiles followed by its 16-byte scale/palette tiles.
+    constexpr unsigned per = GateUp ? 512 : 2048;
+    constexpr unsigned tiles_per = (per / 16) * chunks;
+    unsigned side = blockIdx.x / (per / 16);
+    w += side * tiles_per * 100;
+    auto *sc = reinterpret_cast<const unsigned char *>(w + tiles_per * 96);
+    int source = route_for(grp, low, high);
+    if (GateUp && source >= 0)
+        source = grp;
+    float sums[4] = {};
+    for (unsigned j = slice; j < chunks; j += warps) {
+        unsigned tile = j * 8 + part;
+        unsigned ti = (blockIdx.x % (per / 16)) * chunks + j;
+        auto *lane_words = w + ti * 96 + lane;
+        unsigned p0 = lane_words[0], p1 = lane_words[32], p2 = lane_words[64];
+        const unsigned m0 = sc[ti * 16 + grp], m1 = sc[ti * 16 + grp + 8];
+        const unsigned pal0 = (m0 >> 7) * 0x11111111u, pal1 = (m1 >> 7) * 0x11111111u;
+        const unsigned a = w3_expand<V2>(p0 & 0xeeeeeeeeu, pal0);
+        const unsigned b = w3_expand<V2>(p1 & 0xeeeeeeeeu, pal1);
+        const unsigned c = w3_expand<V2>(p2 & 0xeeeeeeeeu, pal0);
+        const unsigned d = w3_expand<V2>(((p0 & 0x11111111u) << 1) | ((p1 & 0x11111111u) << 2) |
+                                             ((p2 & 0x11111111u) << 3),
+                                         pal1);
+        unsigned sa = ((part == 0 ? m0 : m1) & 127u) * 0x01010101u;
+#pragma unroll
+        for (unsigned pass = 0; pass < 2; ++pass) {
+            unsigned base = (pass * M + max(source, 0)) * kw + tile;
+            unsigned b0 = source >= 0 ? x[base] : 0, b1 = source >= 0 ? x[base + 4] : 0;
+            unsigned sb = (source >= 0 && part == 0) ? xs[(pass * M + source) * chunks + j] : 0;
+            dot(sums, a, b, c, d, b0, b1, sa, sb);
+        }
+    }
+    extern __shared__ float partial[];
+    if (warps > 1) {
+        if (slice)
+            for (unsigned i = 0; i < 4; ++i)
+                partial[(slice * 4 + i) * 32 + lane] = sums[i];
+        __syncthreads();
+        if (slice)
+            return;
+        for (unsigned j = 1; j < warps; ++j)
+            for (unsigned i = 0; i < 4; ++i)
+                sums[i] += partial[(j * 4 + i) * 32 + lane];
+    }
+#pragma unroll
+    for (unsigned i = 0; i < 2; ++i) {
+        unsigned token = part * 2 + i;
+        int route = route_for(token, low, high);
+        if (route >= 0) {
+            float f = xt[GateUp ? int(token) : route] * (1.f / 512.f);
+            result[route * N + row0] = __float2bfloat16_rn(sums[i] * f);
+            result[route * N + row1] = __float2bfloat16_rn(sums[2 + i] * f);
+        }
+    }
+}
+// 16-token tree routed expert kernel: reads each active W3 expert ONCE across all 16 tree
+// nodes (128 routes) using a 128-bit route ballot, amortizing expert bandwidth across sibling
+// branches that share experts.
+template <bool GateUp, bool V2>
+static __device__ __forceinline__ void routed_m16(const unsigned long long *data,
+                                                  const unsigned *x, const unsigned *xs,
+                                                  const float *xt, const unsigned *ids,
+                                                  __nv_bfloat16 *result) {
+    constexpr unsigned K = GateUp ? 2048 : 512, N = GateUp ? 1024 : 2048, M = GateUp ? 16 : 128;
+    constexpr unsigned chunks = K / 64, kw = K / 8;
+    unsigned leader = blockIdx.y, lane = threadIdx.x % 32, slice = threadIdx.x / 32,
+             warps = blockDim.x / 32;
+    unsigned expert = ids[leader];
+    unsigned m0 = __ballot_sync(0xffffffffu, ids[lane] == expert);
+    unsigned m1 = __ballot_sync(0xffffffffu, ids[lane + 32u] == expert);
+    unsigned m2 = __ballot_sync(0xffffffffu, ids[lane + 64u] == expert);
+    unsigned m3 = __ballot_sync(0xffffffffu, ids[lane + 96u] == expert);
+    unsigned first = m0 ? (__ffs(m0) - 1u)
+                   : m1 ? (32u + __ffs(m1) - 1u)
+                   : m2 ? (64u + __ffs(m2) - 1u)
+                        : (96u + __ffs(m3) - 1u);
+    if (first != leader)
+        return;
+
+    const bool has_lo = (m0 | m1) != 0u;
+    const bool has_hi = (m2 | m3) != 0u;
+    unsigned grp = lane / 4u, part = lane % 4u, row0 = blockIdx.x * 16u + grp, row1 = row0 + 8u;
+    auto *w = reinterpret_cast<const unsigned *>(data[expert]);
+    constexpr unsigned per = GateUp ? 512u : 2048u;
+    constexpr unsigned tiles_per = (per / 16u) * chunks;
+    unsigned side = blockIdx.x / (per / 16u);
+    w += side * tiles_per * 100u;
+    auto *sc = reinterpret_cast<const unsigned char *>(w + tiles_per * 96u);
+
+    int src_lo = has_lo ? route_for(grp, m0, m1) : -1;
+    if (GateUp && src_lo >= 0)
+        src_lo = int(grp);
+    int src_hi = has_hi ? route_for(grp, m2, m3) : -1;
+    if (src_hi >= 0)
+        src_hi = GateUp ? int(8u + grp) : (64 + src_hi);
+
+    float sums_lo[4] = {};
+    float sums_hi[4] = {};
+    for (unsigned j = slice; j < chunks; j += warps) {
+        unsigned tile = j * 8u + part;
+        unsigned ti = (blockIdx.x % (per / 16u)) * chunks + j;
+        auto *lane_words = w + ti * 96u + lane;
+        unsigned p0 = lane_words[0], p1 = lane_words[32], p2 = lane_words[64];
+        const unsigned sc0 = sc[ti * 16u + grp], sc1 = sc[ti * 16u + grp + 8u];
+        const unsigned pal0 = (sc0 >> 7) * 0x11111111u, pal1 = (sc1 >> 7) * 0x11111111u;
+        const unsigned a = w3_expand<V2>(p0 & 0xeeeeeeeeu, pal0);
+        const unsigned b = w3_expand<V2>(p1 & 0xeeeeeeeeu, pal1);
+        const unsigned c = w3_expand<V2>(p2 & 0xeeeeeeeeu, pal0);
+        const unsigned d = w3_expand<V2>(((p0 & 0x11111111u) << 1) | ((p1 & 0x11111111u) << 2) |
+                                             ((p2 & 0x11111111u) << 3),
+                                         pal1);
+        unsigned sa = ((part == 0u ? sc0 : sc1) & 127u) * 0x01010101u;
+        if (has_lo) {
+#pragma unroll
+            for (unsigned pass = 0u; pass < 2u; ++pass) {
+                unsigned base = (pass * M + unsigned(max(src_lo, 0))) * kw + tile;
+                unsigned b0 = src_lo >= 0 ? x[base] : 0u;
+                unsigned b1 = src_lo >= 0 ? x[base + 4u] : 0u;
+                unsigned sb = (src_lo >= 0 && part == 0u) ? xs[(pass * M + unsigned(src_lo)) * chunks + j] : 0u;
+                dot(sums_lo, a, b, c, d, b0, b1, sa, sb);
+            }
+        }
+        if (has_hi) {
+#pragma unroll
+            for (unsigned pass = 0u; pass < 2u; ++pass) {
+                unsigned base = (pass * M + unsigned(max(src_hi, 0))) * kw + tile;
+                unsigned b0 = src_hi >= 0 ? x[base] : 0u;
+                unsigned b1 = src_hi >= 0 ? x[base + 4u] : 0u;
+                unsigned sb = (src_hi >= 0 && part == 0u) ? xs[(pass * M + unsigned(src_hi)) * chunks + j] : 0u;
+                dot(sums_hi, a, b, c, d, b0, b1, sa, sb);
+            }
+        }
+    }
+
+    extern __shared__ float partial[];
+    if (warps > 1u) {
+        if (slice) {
+            if (has_lo) {
+#pragma unroll
+                for (unsigned i = 0u; i < 4u; ++i)
+                    partial[(slice * 8u + i) * 32u + lane] = sums_lo[i];
+            }
+            if (has_hi) {
+#pragma unroll
+                for (unsigned i = 0u; i < 4u; ++i)
+                    partial[(slice * 8u + 4u + i) * 32u + lane] = sums_hi[i];
+            }
+        }
+        __syncthreads();
+        if (slice)
+            return;
+        for (unsigned j = 1u; j < warps; ++j) {
+            if (has_lo) {
+#pragma unroll
+                for (unsigned i = 0u; i < 4u; ++i)
+                    sums_lo[i] += partial[(j * 8u + i) * 32u + lane];
+            }
+            if (has_hi) {
+#pragma unroll
+                for (unsigned i = 0u; i < 4u; ++i)
+                    sums_hi[i] += partial[(j * 8u + 4u + i) * 32u + lane];
+            }
+        }
+    }
+
+    if (has_lo) {
+#pragma unroll
+        for (unsigned i = 0u; i < 2u; ++i) {
+            unsigned token = part * 2u + i;
+            int route = route_for(token, m0, m1);
+            if (route >= 0) {
+                float f = xt[GateUp ? int(token) : route] * (1.f / 512.f);
+                result[route * N + row0] = __float2bfloat16_rn(sums_lo[i] * f);
+                result[route * N + row1] = __float2bfloat16_rn(sums_lo[2u + i] * f);
+            }
+        }
+    }
+    if (has_hi) {
+#pragma unroll
+        for (unsigned i = 0u; i < 2u; ++i) {
+            unsigned token = part * 2u + i;
+            int local_route = route_for(token, m2, m3);
+            if (local_route >= 0) {
+                int route = 64 + local_route;
+                float f = xt[GateUp ? int(8u + token) : route] * (1.f / 512.f);
+                result[route * N + row0] = __float2bfloat16_rn(sums_hi[i] * f);
+                result[route * N + row1] = __float2bfloat16_rn(sums_hi[2u + i] * f);
+            }
+        }
+    }
+}
+
+// 2-bit signed E2M1 routed expert kernels (ION_W2_E2M1_G64, 272 bytes / 16x64 tile:
+// 2 data planes of 32 u32s + 16 scale/palette bytes = 68 u32s per tile, 32% less bandwidth than W3).
+template <bool GateUp>
+static __device__ __forceinline__ void routed_w2(const unsigned long long *data, const unsigned *x,
+                                                 const unsigned *xs, const float *xt,
+                                                 const unsigned *ids, __nv_bfloat16 *result) {
+    constexpr unsigned K = GateUp ? 2048 : 512, N = GateUp ? 1024 : 2048, M = GateUp ? 8 : 64;
+    constexpr unsigned chunks = K / 64, kw = K / 8;
+    unsigned leader = blockIdx.y, lane = threadIdx.x % 32, slice = threadIdx.x / 32,
+             warps = blockDim.x / 32;
+    unsigned expert = ids[leader];
+    unsigned low = __ballot_sync(0xffffffff, ids[lane] == expert);
+    unsigned high = __ballot_sync(0xffffffff, ids[lane + 32] == expert);
+    if ((low ? __ffs(low) - 1 : 32 + __ffs(high) - 1) != leader)
+        return;
+    unsigned grp = lane / 4, part = lane % 4, row0 = blockIdx.x * 16 + grp, row1 = row0 + 8;
+    auto *w = reinterpret_cast<const unsigned *>(data[expert]);
+    constexpr unsigned per = GateUp ? 512 : 2048;
+    constexpr unsigned tiles_per = (per / 16) * chunks;
+    unsigned side = blockIdx.x / (per / 16);
+    w += side * tiles_per * 68;
+    auto *sc = reinterpret_cast<const unsigned char *>(w + tiles_per * 64);
+    int source = route_for(grp, low, high);
+    if (GateUp && source >= 0)
+        source = grp;
+    float sums[4] = {};
+    for (unsigned j = slice; j < chunks; j += warps) {
+        unsigned tile = j * 8 + part;
+        unsigned ti = (blockIdx.x % (per / 16)) * chunks + j;
+        auto *lane_words = w + ti * 64 + lane;
+        unsigned p0 = lane_words[0], p1 = lane_words[32];
+        const unsigned m0 = sc[ti * 16 + grp], m1 = sc[ti * 16 + grp + 8];
+        const unsigned pal0 = (m0 >> 7) * 0x11111111u, pal1 = (m1 >> 7) * 0x11111111u;
+        const unsigned a = w2_expand(p0 & 0x33333333u, pal0);
+        const unsigned b = w2_expand(p1 & 0x33333333u, pal1);
+        const unsigned c = w2_expand((p0 >> 2) & 0x33333333u, pal0);
+        const unsigned d = w2_expand((p1 >> 2) & 0x33333333u, pal1);
+        unsigned sa = ((part == 0 ? m0 : m1) & 127u) * 0x01010101u;
+#pragma unroll
+        for (unsigned pass = 0; pass < 2; ++pass) {
+            unsigned base = (pass * M + max(source, 0)) * kw + tile;
+            unsigned b0 = source >= 0 ? x[base] : 0, b1 = source >= 0 ? x[base + 4] : 0;
+            unsigned sb = (source >= 0 && part == 0) ? xs[(pass * M + source) * chunks + j] : 0;
+            dot(sums, a, b, c, d, b0, b1, sa, sb);
+        }
+    }
+    extern __shared__ float partial[];
+    if (warps > 1) {
+        if (slice)
+            for (unsigned i = 0; i < 4; ++i)
+                partial[(slice * 4 + i) * 32 + lane] = sums[i];
+        __syncthreads();
+        if (slice)
+            return;
+        for (unsigned j = 1; j < warps; ++j)
+            for (unsigned i = 0; i < 4; ++i)
+                sums[i] += partial[(j * 4 + i) * 32 + lane];
+    }
+#pragma unroll
+    for (unsigned i = 0; i < 2; ++i) {
+        unsigned token = part * 2 + i;
+        int route = route_for(token, low, high);
+        if (route >= 0) {
+            float f = xt[GateUp ? int(token) : route] * (1.f / 512.f);
+            result[route * N + row0] = __float2bfloat16_rn(sums[i] * f);
+            result[route * N + row1] = __float2bfloat16_rn(sums[2 + i] * f);
+        }
+    }
+}
+
+template <bool GateUp>
+static __device__ __forceinline__ void routed_w2_m16(const unsigned long long *data,
+                                                     const unsigned *x, const unsigned *xs,
+                                                     const float *xt, const unsigned *ids,
+                                                     __nv_bfloat16 *result) {
+    constexpr unsigned K = GateUp ? 2048 : 512, N = GateUp ? 1024 : 2048, M = GateUp ? 16 : 128;
+    constexpr unsigned chunks = K / 64, kw = K / 8;
+    unsigned leader = blockIdx.y, lane = threadIdx.x % 32, slice = threadIdx.x / 32,
+             warps = blockDim.x / 32;
+    unsigned expert = ids[leader];
+    unsigned m0 = __ballot_sync(0xffffffffu, ids[lane] == expert);
+    unsigned m1 = __ballot_sync(0xffffffffu, ids[lane + 32u] == expert);
+    unsigned m2 = __ballot_sync(0xffffffffu, ids[lane + 64u] == expert);
+    unsigned m3 = __ballot_sync(0xffffffffu, ids[lane + 96u] == expert);
+    unsigned first = m0 ? (__ffs(m0) - 1u)
+                   : m1 ? (32u + __ffs(m1) - 1u)
+                   : m2 ? (64u + __ffs(m2) - 1u)
+                        : (96u + __ffs(m3) - 1u);
+    if (first != leader)
+        return;
+
+    const bool has_lo = (m0 | m1) != 0u;
+    const bool has_hi = (m2 | m3) != 0u;
+    unsigned grp = lane / 4u, part = lane % 4u, row0 = blockIdx.x * 16u + grp, row1 = row0 + 8u;
+    auto *w = reinterpret_cast<const unsigned *>(data[expert]);
+    constexpr unsigned per = GateUp ? 512u : 2048u;
+    constexpr unsigned tiles_per = (per / 16u) * chunks;
+    unsigned side = blockIdx.x / (per / 16u);
+    w += side * tiles_per * 68u;
+    auto *sc = reinterpret_cast<const unsigned char *>(w + tiles_per * 64u);
+
+    int src_lo = has_lo ? route_for(grp, m0, m1) : -1;
+    if (GateUp && src_lo >= 0)
+        src_lo = int(grp);
+    int src_hi = has_hi ? route_for(grp, m2, m3) : -1;
+    if (src_hi >= 0)
+        src_hi = GateUp ? int(8u + grp) : (64 + src_hi);
+
+    float sums_lo[4] = {};
+    float sums_hi[4] = {};
+    for (unsigned j = slice; j < chunks; j += warps) {
+        unsigned tile = j * 8u + part;
+        unsigned ti = (blockIdx.x % (per / 16u)) * chunks + j;
+        auto *lane_words = w + ti * 64u + lane;
+        unsigned p0 = lane_words[0], p1 = lane_words[32];
+        const unsigned sc0 = sc[ti * 16u + grp], sc1 = sc[ti * 16u + grp + 8u];
+        const unsigned pal0 = (sc0 >> 7) * 0x11111111u, pal1 = (sc1 >> 7) * 0x11111111u;
+        const unsigned a = w2_expand(p0 & 0x33333333u, pal0);
+        const unsigned b = w2_expand(p1 & 0x33333333u, pal1);
+        const unsigned c = w2_expand((p0 >> 2) & 0x33333333u, pal0);
+        const unsigned d = w2_expand((p1 >> 2) & 0x33333333u, pal1);
+        unsigned sa = ((part == 0u ? sc0 : sc1) & 127u) * 0x01010101u;
+        if (has_lo) {
+#pragma unroll
+            for (unsigned pass = 0u; pass < 2u; ++pass) {
+                unsigned base = (pass * M + unsigned(max(src_lo, 0))) * kw + tile;
+                unsigned b0 = src_lo >= 0 ? x[base] : 0u;
+                unsigned b1 = src_lo >= 0 ? x[base + 4u] : 0u;
+                unsigned sb = (src_lo >= 0 && part == 0u) ? xs[(pass * M + unsigned(src_lo)) * chunks + j] : 0u;
+                dot(sums_lo, a, b, c, d, b0, b1, sa, sb);
+            }
+        }
+        if (has_hi) {
+#pragma unroll
+            for (unsigned pass = 0u; pass < 2u; ++pass) {
+                unsigned base = (pass * M + unsigned(max(src_hi, 0))) * kw + tile;
+                unsigned b0 = src_hi >= 0 ? x[base] : 0u;
+                unsigned b1 = src_hi >= 0 ? x[base + 4u] : 0u;
+                unsigned sb = (src_hi >= 0 && part == 0u) ? xs[(pass * M + unsigned(src_hi)) * chunks + j] : 0u;
+                dot(sums_hi, a, b, c, d, b0, b1, sa, sb);
+            }
+        }
+    }
+
+    extern __shared__ float partial[];
+    if (warps > 1u) {
+        if (slice) {
+            if (has_lo) {
+#pragma unroll
+                for (unsigned i = 0u; i < 4u; ++i)
+                    partial[(slice * 8u + i) * 32u + lane] = sums_lo[i];
+            }
+            if (has_hi) {
+#pragma unroll
+                for (unsigned i = 0u; i < 4u; ++i)
+                    partial[(slice * 8u + 4u + i) * 32u + lane] = sums_hi[i];
+            }
+        }
+        __syncthreads();
+        if (slice)
+            return;
+        for (unsigned j = 1u; j < warps; ++j) {
+            if (has_lo) {
+#pragma unroll
+                for (unsigned i = 0u; i < 4u; ++i)
+                    sums_lo[i] += partial[(j * 8u + i) * 32u + lane];
+            }
+            if (has_hi) {
+#pragma unroll
+                for (unsigned i = 0u; i < 4u; ++i)
+                    sums_hi[i] += partial[(j * 8u + 4u + i) * 32u + lane];
+            }
+        }
+    }
+
+    if (has_lo) {
+#pragma unroll
+        for (unsigned i = 0u; i < 2u; ++i) {
+            unsigned token = part * 2u + i;
+            int route = route_for(token, m0, m1);
+            if (route >= 0) {
+                float f = xt[GateUp ? int(token) : route] * (1.f / 512.f);
+                result[route * N + row0] = __float2bfloat16_rn(sums_lo[i] * f);
+                result[route * N + row1] = __float2bfloat16_rn(sums_lo[2u + i] * f);
+            }
+        }
+    }
+    if (has_hi) {
+#pragma unroll
+        for (unsigned i = 0u; i < 2u; ++i) {
+            unsigned token = part * 2u + i;
+            int local_route = route_for(token, m2, m3);
+            if (local_route >= 0) {
+                int route = 64 + local_route;
+                float f = xt[GateUp ? int(8u + token) : route] * (1.f / 512.f);
+                result[route * N + row0] = __float2bfloat16_rn(sums_hi[i] * f);
+                result[route * N + row1] = __float2bfloat16_rn(sums_hi[2u + i] * f);
+            }
+        }
+    }
+}
+
+#define ARGS                                                                                       \
+    const unsigned long long *data, const unsigned *x, const unsigned *xs, const float *xt,        \
+        const unsigned *ids, __nv_bfloat16 *result
+extern "C" __global__ void tc_gate_r(ARGS) { routed<true, false>(data, x, xs, xt, ids, result); }
+extern "C" __global__ void tc_gate_r_v2(ARGS) { routed<true, true>(data, x, xs, xt, ids, result); }
+extern "C" __global__ void tc_down_r(ARGS) { routed<false, false>(data, x, xs, xt, ids, result); }
+extern "C" __global__ void tc_down_r_v2(ARGS) { routed<false, true>(data, x, xs, xt, ids, result); }
+extern "C" __global__ void tc_gate_r_m16(ARGS) { routed_m16<true, false>(data, x, xs, xt, ids, result); }
+extern "C" __global__ void tc_gate_r_v2_m16(ARGS) { routed_m16<true, true>(data, x, xs, xt, ids, result); }
+extern "C" __global__ void tc_down_r_m16(ARGS) { routed_m16<false, false>(data, x, xs, xt, ids, result); }
+extern "C" __global__ void tc_down_r_v2_m16(ARGS) { routed_m16<false, true>(data, x, xs, xt, ids, result); }
+extern "C" __global__ void tc_gate_w2(ARGS) { routed_w2<true>(data, x, xs, xt, ids, result); }
+extern "C" __global__ void tc_down_w2(ARGS) { routed_w2<false>(data, x, xs, xt, ids, result); }
+extern "C" __global__ void tc_gate_w2_m16(ARGS) { routed_w2_m16<true>(data, x, xs, xt, ids, result); }
+extern "C" __global__ void tc_down_w2_m16(ARGS) { routed_w2_m16<false>(data, x, xs, xt, ids, result); }
+extern "C" __global__ void tc_swiglu(const __nv_bfloat16 *z, __nv_bfloat16 *y) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x, r = i / 512, c = i % 512;
+    float gate = __bfloat162float(z[r * 1024 + c]), up = __bfloat162float(z[r * 1024 + c + 512]);
+    y[i] = __float2bfloat16_rn((gate / (1 + expf(-gate))) * up);
+}
+
+// Fused SwiGLU + 2-pass FP4 residual activation pack for `[m, 512]` (m = 64 routes).
+// Eliminates writing/reading `exp_act` through DRAM and 40 `ion_pack_a4r` launches/step.
+// Grid: (m, 1, 1), Block: (256, 1, 1) -> each thread owns one pair (2*t, 2*t + 1) of width 512.
+extern "C" __global__ void tc_swiglu_pack_a4r(const __nv_bfloat16 *z, unsigned *values,
+                                              unsigned char *scales, float *row_scale, unsigned m) {
+    __shared__ float warp_max[8];
+    unsigned row = blockIdx.x, t = threadIdx.x, lane = t & 31u, group = t >> 5;
+    unsigned col = t * 2u;
+    const __nv_bfloat16 *z_row = z + (size_t)row * 1024u;
+    float g0 = __bfloat162float(z_row[col]), u0 = __bfloat162float(z_row[col + 512u]);
+    float g1 = __bfloat162float(z_row[col + 1u]), u1 = __bfloat162float(z_row[col + 513u]);
+    // Round to BF16 to match exact `tc_swiglu` + `ion_pack_a4r` numerical parity.
+    float2 v = make_float2(
+        __bfloat162float(__float2bfloat16_rn((g0 / (1.0f + expf(-g0))) * u0)),
+        __bfloat162float(__float2bfloat16_rn((g1 / (1.0f + expf(-g1))) * u1)));
+
+    float max_abs = fmaxf(fabsf(v.x), fabsf(v.y));
+#pragma unroll
+    for (unsigned w = 16u; w; w >>= 1)
+        max_abs = fmaxf(max_abs, __shfl_down_sync(0xffffffffu, max_abs, w));
+    if (lane == 0u)
+        warp_max[group] = max_abs;
+    __syncthreads();
+    if (group == 0u) {
+        max_abs = lane < 8u ? warp_max[lane] : 0.0f;
+#pragma unroll
+        for (unsigned w = 4u; w; w >>= 1)
+            max_abs = fmaxf(max_abs, __shfl_down_sync(0xffffffffu, max_abs, w));
+        if (lane == 0u) {
+            float scale = max_abs == 0.0f ? 1.0f : fmaxf(max_abs * (1.0f / 2688.0f), 1e-35f);
+            row_scale[row] = scale;
+            warp_max[0] = 1.0f / scale;
+        }
+    }
+    __syncthreads();
+    float inv = warp_max[0];
+    v.x *= inv;
+    v.y *= inv;
+
+    constexpr unsigned k = 512u;
+    values += (size_t)row * (k / 8u);
+    scales += (size_t)row * (k / 16u);
+#pragma unroll
+    for (unsigned pass = 0u; pass < 2u; ++pass) {
+        float mx = fmaxf(fabsf(v.x), fabsf(v.y));
+#pragma unroll
+        for (unsigned w = 4u; w; w >>= 1)
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, w, 8));
+        unsigned char sb = __nv_fp8_e4m3(mx * (1.0f / 6.0f)).__x;
+        float sf = positive_scale(sb);
+        float ri = sf > 0.0f ? 1.0f / sf : 0.0f;
+        unsigned a = __nv_cvt_float2_to_fp4x2(make_float2(v.x * ri, v.y * ri), __NV_E2M1,
+                                              cudaRoundNearest);
+        if (pass == 0u) {
+            __half2_raw dq = __nv_cvt_fp4x2_to_halfraw2(a, __NV_E2M1);
+            float2 f = __half22float2(*reinterpret_cast<__half2 *>(&dq));
+            v.x -= sf * f.x;
+            v.y -= sf * f.y;
+        }
+        unsigned shift = (lane & 3u) * 8u;
+        unsigned p = a << shift;
+        p |= __shfl_xor_sync(0xffffffffu, p, 1, 4);
+        p |= __shfl_xor_sync(0xffffffffu, p, 2, 4);
+        if ((lane & 3u) == 0u)
+            values[pass * (size_t)m * (k / 8u) + (t >> 2)] = p;
+        if ((lane & 7u) == 0u)
+            scales[pass * (size_t)m * (k / 16u) + (t >> 3)] = sb;
+    }
+}

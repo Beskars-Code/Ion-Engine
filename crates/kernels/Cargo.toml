@@ -1,0 +1,13 @@
+[package]
+name = "ion-kernels"
+description = "Custom CUDA kernels compiled by nvcc at build time, plus the LinearBackend seam."
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+ion-hal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,221 @@
+use std::path::Path;
+
+use ion_hal::{DiscreteVramArena, MemoryBackend, Region};
+
+use super::super::dflash::{Dflash, ProposalSampling, TAPS};
+use super::{EngineError, Qwen4Runtime, Result, SamplingParams, SequenceId};
+use ion_kernels::ops::SparseProposal;
+
+// The five training taps follow the output of layers 19, 23, 27, 31, 35.
+// Qwen4 reduces its four residual branches on entry to the following layer.
+const TAP_ROW_BYTES: usize = TAPS.len() * 2048 * 2;
+
+pub(super) struct DflashTarget {
+    pub(super) model: Dflash,
+    pub(super) taps: Region,
+    stochastic_proposals: bool,
+}
+
+impl DflashTarget {
+    pub(super) fn allocate_taps(rows: usize) -> Result<Region> {
+        let bytes = rows * TAP_ROW_BYTES;
+        Ok(DiscreteVramArena::new(bytes)?.reserve(bytes, 256)?)
+    }
+}
+
+impl Qwen4Runtime {
+    /// Attaches a trained block drafter to a freshly loaded Qwen4-35B-A3B target.
+    pub fn enable_dflash(&mut self, checkpoint: &Path) -> Result<()> {
+        self.enable_dflash_with_sampling(checkpoint, false)
+    }
+
+    /// Enables optional temperature-conditioned lattice proposals for sampled requests.
+    pub fn enable_dflash_with_sampling(
+        &mut self,
+        checkpoint: &Path,
+        stochastic_proposals: bool,
+    ) -> Result<()> {
+        if self.config.hidden_size != 2048
+            || self.config.vocab_size != 248320
+            || self.config.layers.len() != 40
+            || self.config.hyper_branches != 4
+            || self.spec_ring.is_none()
+            || self.weights.mtp.is_some()
+            || !self.slot_map.is_empty()
+            || self.slots[0].pos() != 0
+        {
+            return Err(EngineError::InvalidWeight {
+                name: "DFlash2 target".to_owned(),
+                detail: "requires a fresh Qwen4-35B-A3B runtime with a speculative rollback ring and the dedicated DFlash2 plan".to_owned(),
+            });
+        }
+        let path = checkpoint
+            .to_str()
+            .ok_or_else(|| EngineError::InvalidWeight {
+                name: "DFlash2 checkpoint".to_owned(),
+                detail: "checkpoint path must be valid UTF-8".to_owned(),
+            })?;
+        let model = Dflash::load(
+            path,
+            self.max_context,
+            self.slots.len() + self.snapshots.len(),
+        )?;
+        let taps = DflashTarget::allocate_taps(self.scratch.max_tokens)?;
+        self.stream.synchronize()?;
+        self.graphs.clear();
+        self.dflash = Some(DflashTarget {
+            model,
+            taps,
+            stochastic_proposals,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn has_dflash(&self) -> bool {
+        self.dflash.is_some()
+    }
+
+    pub(crate) fn stochastic_dflash_enabled(&self) -> bool {
+        self.dflash
+            .as_ref()
+            .is_some_and(|draft| draft.stochastic_proposals)
+    }
+
+    pub(crate) fn draft_dflash_tree(
+        &mut self,
+        id: SequenceId,
+        anchor: u32,
+        tree_temp: f32,
+    ) -> Result<Option<crate::speculative::DraftTree>> {
+        let slot = *self
+            .slot_map
+            .get(&id)
+            .ok_or(EngineError::InvalidSequence(id.0))?;
+        let Some(df) = &mut self.dflash else {
+            return Ok(None);
+        };
+        let (raw_ids, raw_parents) = unsafe {
+            df.model.draft_tree(
+                slot,
+                self.slots[slot].pos(),
+                anchor,
+                self.weights.embed_tokens,
+                &self.weights.lm_head,
+                &self.stream,
+                tree_temp,
+            )?
+        };
+        Ok(crate::speculative::DraftTree::from_raw_nodes(
+            &raw_ids,
+            &raw_parents,
+        ))
+    }
+
+    pub(super) fn commit_dflash_tree(
+        &mut self,
+        slot: usize,
+        position: usize,
+        path: ion_kernels::ops::TreeAcceptedPath,
+    ) -> Result<()> {
+        if let Some(df) = &mut self.dflash {
+            unsafe {
+                df.model
+                    .commit_tree(slot, position, df.taps.device_ptr(), path, &self.stream)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn draft_dflash(&mut self, id: SequenceId, anchor: u32) -> Result<Vec<u32>> {
+        let slot = *self
+            .slot_map
+            .get(&id)
+            .ok_or(EngineError::InvalidSequence(id.0))?;
+        let Some(df) = &mut self.dflash else {
+            return Ok(Vec::new());
+        };
+        // Both models and the target embedding/head live on this runtime's stream.
+        unsafe {
+            df.model.draft(
+                slot,
+                self.slots[slot].pos(),
+                anchor,
+                self.weights.embed_tokens,
+                &self.weights.lm_head,
+                &self.stream,
+            )
+        }
+    }
+
+    pub(crate) fn draft_dflash_sparse(
+        &mut self,
+        id: SequenceId,
+        anchor: u32,
+        sampling: &SamplingParams,
+    ) -> Result<Vec<SparseProposal>> {
+        let slot = *self
+            .slot_map
+            .get(&id)
+            .ok_or(EngineError::InvalidSequence(id.0))?;
+        let Some(df) = &mut self.dflash else {
+            return Ok(Vec::new());
+        };
+        // The target verifier advances this counter only for emitted positions.
+        // Computing unused proposal rows does not consume any target randomness.
+        let sample = ProposalSampling {
+            temperature: sampling.temperature,
+            seed: sampling.seed.unwrap_or(0x9E37_79B9_7F4A_7C15),
+            draws: self.slot_draw_counters[slot],
+        };
+        unsafe {
+            df.model.draft_sparse(
+                slot,
+                self.slots[slot].pos(),
+                anchor,
+                self.weights.embed_tokens,
+                &self.weights.lm_head,
+                &self.stream,
+                sample,
+            )
+        }
+    }
+
+    pub(super) fn capture_dflash(&self, layer: usize, rows: usize) -> Result<()> {
+        if let Some(df) = &self.dflash
+            && let Some(tap) = TAPS.iter().position(|&index| index + 1 == layer)
+        {
+            // x_norm holds the mixed layer input for all rows. taps is sized with scratch.
+            unsafe {
+                self.ops.dflash_copy_tap(
+                    &self.stream,
+                    self.scratch.x_norm.device_ptr(),
+                    df.taps.device_ptr(),
+                    rows as u32,
+                    self.config.hidden_size,
+                    tap as u32,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn commit_dflash(
+        &mut self,
+        slot: usize,
+        position: usize,
+        row: usize,
+        rows: usize,
+    ) -> Result<()> {
+        if let Some(df) = &mut self.dflash {
+            let taps = df
+                .taps
+                .subregion(row * TAP_ROW_BYTES, rows * TAP_ROW_BYTES)?;
+            // Verification writes all tentative taps, but only accepted rows become draft KV.
+            unsafe {
+                df.model
+                    .commit(slot, position, taps.device_ptr(), rows, &self.stream)?;
+            }
+        }
+        Ok(())
+    }
+}

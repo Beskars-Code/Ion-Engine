@@ -1,0 +1,394 @@
+//! Host-side BF16 conversion and zero-copy PLE / Engram n-gram row gathering.
+
+use ion_model::{Dtype, Model};
+
+use super::dequant::fp8_e4m3fn_to_f32;
+use crate::error::{EngineError, Result};
+
+pub fn bf16_to_f32(bits: u16) -> f32 {
+    f32::from_bits(u32::from(bits) << 16)
+}
+
+/// IEEE round-to-nearest-even conversion from FP32 to BF16.
+pub fn f32_to_bf16(value: f32) -> u16 {
+    let bits = value.to_bits();
+    if (bits & 0x7FFF_FFFF) > 0x7F80_0000 {
+        return ((bits >> 16) as u16) | 0x0040;
+    }
+    let lsb = (bits >> 16) & 1;
+    let rounded = bits.wrapping_add(0x7FFF + lsb);
+    (rounded >> 16) as u16
+}
+
+pub fn bf16_bytes_to_f32(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .chunks_exact(2)
+        .map(|chunk| bf16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]])))
+        .collect()
+}
+
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// Deterministic n-gram row index matching `scripts/reference_dump.py`.
+pub fn ple_row_id(t0: u32, t1: u32, t2: u32, row_idx: u32, num_entries: u64) -> usize {
+    let h = splitmix64(u64::from(t0));
+    let h = splitmix64(h ^ u64::from(t1).wrapping_add(0x517C_C1B7_2722_0A95));
+    let h = splitmix64(h ^ u64::from(t2).wrapping_add(0x94D0_49BB_1331_11EB));
+    let h = splitmix64(h ^ u64::from(row_idx));
+    (h % num_entries) as usize
+}
+
+/// Gathers and averages `rows_per_token` rows per token directly from the
+/// memory-mapped BF16 PLE table into `out_bf16_bytes`.
+#[allow(clippy::too_many_arguments)]
+pub fn gather_ple_rows(
+    table_bytes: &[u8],
+    row_dim: usize,
+    num_entries: u64,
+    rows_per_token: u32,
+    history: &[u32],
+    start_pos: usize,
+    tokens: usize,
+    out_bf16_bytes: &mut Vec<u8>,
+) {
+    let row_bytes = row_dim * 2;
+    out_bf16_bytes.clear();
+    out_bf16_bytes.reserve(tokens * row_bytes);
+    let mut acc = vec![0.0f32; row_dim];
+    let inv_rows = 1.0 / rows_per_token as f32;
+
+    for step in 0..tokens {
+        let pos = start_pos + step;
+        let t0 = if pos >= 2 { history[pos - 2] } else { 0 };
+        let t1 = if pos >= 1 { history[pos - 1] } else { 0 };
+        let t2 = history[pos];
+        acc.fill(0.0);
+
+        for r in 0..rows_per_token {
+            let row_id = ple_row_id(t0, t1, t2, r, num_entries);
+            let offset = row_id * row_bytes;
+            let row_slice = &table_bytes[offset..offset + row_bytes];
+            for (dst, chunk) in acc.iter_mut().zip(row_slice.chunks_exact(2)) {
+                *dst += bf16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
+            }
+        }
+        for &val in &acc {
+            out_bf16_bytes.extend_from_slice(&f32_to_bf16(val * inv_rows).to_le_bytes());
+        }
+    }
+}
+
+/// Gathers and averages `rows_per_token` rows directly from a memory-mapped
+/// FP8 E4M3fn PLE table (with optional block-128 FP32 `scale_inv`) into
+/// `out_bf16_bytes`.
+#[allow(clippy::too_many_arguments)]
+pub fn gather_ple_rows_fp8(
+    table_bytes: &[u8],
+    scale_inv_bytes: Option<&[u8]>,
+    row_dim: usize,
+    num_entries: u64,
+    rows_per_token: u32,
+    history: &[u32],
+    start_pos: usize,
+    tokens: usize,
+    out_bf16_bytes: &mut Vec<u8>,
+) {
+    let scale_cols = row_dim.div_ceil(128);
+    out_bf16_bytes.clear();
+    out_bf16_bytes.reserve(tokens * row_dim * 2);
+    let mut acc = vec![0.0f32; row_dim];
+    let inv_rows = 1.0 / rows_per_token as f32;
+
+    for step in 0..tokens {
+        let pos = start_pos + step;
+        let t0 = if pos >= 2 { history[pos - 2] } else { 0 };
+        let t1 = if pos >= 1 { history[pos - 1] } else { 0 };
+        let t2 = history[pos];
+        acc.fill(0.0);
+
+        for r in 0..rows_per_token {
+            let row_id = ple_row_id(t0, t1, t2, r, num_entries);
+            let offset = row_id * row_dim;
+            let row_slice = &table_bytes[offset..offset + row_dim];
+            let sr = row_id / 128;
+            for (c, (dst, &byte)) in acc.iter_mut().zip(row_slice.iter()).enumerate() {
+                let scale = match scale_inv_bytes {
+                    Some(sb) => {
+                        let idx = (sr * scale_cols + (c / 128)) * 4;
+                        f32::from_le_bytes([sb[idx], sb[idx + 1], sb[idx + 2], sb[idx + 3]])
+                    }
+                    None => 1.0,
+                };
+                *dst += fp8_e4m3fn_to_f32(byte) * scale;
+            }
+        }
+        for &val in &acc {
+            out_bf16_bytes.extend_from_slice(&f32_to_bf16(val * inv_rows).to_le_bytes());
+        }
+    }
+}
+
+/// Appends one token's gathered PLE BF16 row (from BF16 or FP8 mmap table) into `out_bf16_bytes`.
+#[allow(clippy::too_many_arguments)]
+pub fn append_ple_row_for_token(
+    table_bytes: &[u8],
+    scale_inv_bytes: Option<&[u8]>,
+    is_fp8: bool,
+    row_dim: usize,
+    num_entries: u64,
+    rows_per_token: u32,
+    history: &[u32],
+    pos: usize,
+    out_bf16_bytes: &mut Vec<u8>,
+) {
+    let t0 = if pos >= 2 { history[pos - 2] } else { 0 };
+    let t1 = if pos >= 1 { history[pos - 1] } else { 0 };
+    let t2 = history[pos];
+    let mut acc = vec![0.0f32; row_dim];
+    let inv_rows = 1.0 / rows_per_token as f32;
+
+    if is_fp8 {
+        let scale_cols = row_dim.div_ceil(128);
+        for r in 0..rows_per_token {
+            let row_id = ple_row_id(t0, t1, t2, r, num_entries);
+            let offset = row_id * row_dim;
+            let row_slice = &table_bytes[offset..offset + row_dim];
+            let sr = row_id / 128;
+            for (c, (dst, &byte)) in acc.iter_mut().zip(row_slice.iter()).enumerate() {
+                let scale = match scale_inv_bytes {
+                    Some(sb) => {
+                        let idx = (sr * scale_cols + (c / 128)) * 4;
+                        f32::from_le_bytes([sb[idx], sb[idx + 1], sb[idx + 2], sb[idx + 3]])
+                    }
+                    None => 1.0,
+                };
+                *dst += fp8_e4m3fn_to_f32(byte) * scale;
+            }
+        }
+    } else {
+        let row_bytes = row_dim * 2;
+        for r in 0..rows_per_token {
+            let row_id = ple_row_id(t0, t1, t2, r, num_entries);
+            let offset = row_id * row_bytes;
+            let row_slice = &table_bytes[offset..offset + row_bytes];
+            for (dst, chunk) in acc.iter_mut().zip(row_slice.chunks_exact(2)) {
+                *dst += bf16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
+            }
+        }
+    }
+    for &val in &acc {
+        out_bf16_bytes.extend_from_slice(&f32_to_bf16(val * inv_rows).to_le_bytes());
+    }
+}
+
+/// Zero-copy mmap descriptor for official HuggingFace sharded Qwen4 PLE n-gram
+/// embeddings (`layers.{i}.ple.ple_embedding.ngram_embedding.shard_0..N-1.weight`, F17).
+#[derive(Clone, Debug)]
+pub struct OfficialPleLookup {
+    shard_names: Vec<String>,
+    shard_row_starts: Vec<u64>,
+    total_rows: u64,
+    head_dim: usize,
+    fp8_to_bf16: Option<Box<[u16; 256]>>,
+    layer_multipliers: Vec<i64>,
+    head_offsets: Vec<i64>,
+    head_vocab_sizes: Vec<i64>,
+    pub(crate) ngram_size: usize,
+    heads_per_ngram: usize,
+    eos_token_id: u32,
+}
+
+impl OfficialPleLookup {
+    /// Discovers official sharded PLE metadata under `{prefix}layers.{layer}.ple.ple_embedding.*`.
+    /// Returns `Ok(None)` when the checkpoint uses the legacy single-tensor `engram.table.weight`.
+    pub fn discover(
+        model: &Model,
+        prefix: &str,
+        layer: u32,
+        eos_token_id: u32,
+    ) -> Result<Option<Self>> {
+        let base = format!("{prefix}layers.{layer}.ple.ple_embedding");
+        let shard0 = format!("{base}.ngram_embedding.shard_0.weight");
+        if !model.weights.contains(&shard0) {
+            return Ok(None);
+        }
+
+        let mut shard_names = Vec::new();
+        let mut shard_row_starts = Vec::new();
+        let mut total_rows = 0u64;
+        let mut head_dim = 0usize;
+        let mut is_fp8 = false;
+        let mut idx = 0usize;
+        loop {
+            let name = format!("{base}.ngram_embedding.shard_{idx}.weight");
+            let Some((info, _)) = model.weights.tensor(&name) else {
+                break;
+            };
+            if info.shape.len() != 2 {
+                return Err(EngineError::InvalidWeight {
+                    name,
+                    detail: format!("expected 2D PLE shard, got shape {:?}", info.shape),
+                });
+            }
+            if idx == 0 {
+                head_dim = info.shape[1] as usize;
+                is_fp8 = info.dtype == Dtype::F8E4M3;
+            }
+            shard_row_starts.push(total_rows);
+            total_rows += info.shape[0];
+            shard_names.push(name);
+            idx += 1;
+        }
+
+        let weight_scale = if let Some((s_info, s_bytes)) = model
+            .weights
+            .tensor(&format!("{base}.ngram_embedding.weight_scale"))
+        {
+            match s_info.dtype {
+                Dtype::Bf16 if s_bytes.len() >= 2 => {
+                    bf16_to_f32(u16::from_le_bytes([s_bytes[0], s_bytes[1]]))
+                }
+                Dtype::F32 if s_bytes.len() >= 4 => {
+                    f32::from_le_bytes([s_bytes[0], s_bytes[1], s_bytes[2], s_bytes[3]])
+                }
+                _ => 1.0,
+            }
+        } else {
+            1.0
+        };
+
+        let layer_multipliers = read_i64_tensor(model, &format!("{base}.layer_multipliers"))?;
+        let head_offsets = read_i64_tensor(model, &format!("{base}.ngram_heads_offsets"))?;
+        let head_vocab_sizes = read_i64_tensor(model, &format!("{base}.ngram_heads_vocab_sizes"))?;
+        let ngram_size = layer_multipliers.len().max(2);
+        let total_heads = head_offsets.len().min(head_vocab_sizes.len());
+        let n_groups = ngram_size.saturating_sub(1).max(1);
+        let heads_per_ngram = total_heads / n_groups;
+        if heads_per_ngram == 0 || head_dim == 0 {
+            return Err(EngineError::InvalidWeight {
+                name: shard0,
+                detail: "invalid official PLE head layout".to_owned(),
+            });
+        }
+
+        Ok(Some(Self {
+            shard_names,
+            shard_row_starts,
+            total_rows,
+            head_dim,
+            // Every host PLE lookup uses the same checkpoint scale. Cache the
+            // exact BF16 result for each FP8 code before accepting requests.
+            fp8_to_bf16: is_fp8.then(|| {
+                Box::new(std::array::from_fn(|code| {
+                    f32_to_bf16(fp8_e4m3fn_to_f32(code as u8) * weight_scale)
+                }))
+            }),
+            layer_multipliers,
+            head_offsets,
+            head_vocab_sizes,
+            ngram_size,
+            heads_per_ngram,
+            eos_token_id,
+        }))
+    }
+
+    pub fn embed_dim(&self) -> usize {
+        self.head_offsets.len() * self.head_dim
+    }
+
+    /// Gathers one token's official hashed n-gram PLE vector (`[embed_dim]` BF16) directly
+    /// from mmap'd shard files with zero VRAM allocation (matching `Qwen4MoeTextNGramEmbedding`).
+    pub fn append_row_for_token(
+        &self,
+        model: &Model,
+        history: &[u32],
+        pos: usize,
+        out_bf16_bytes: &mut Vec<u8>,
+    ) {
+        let mut shifted = Vec::with_capacity(self.ngram_size);
+        let mut hit_eos = false;
+        for shift in 0..self.ngram_size {
+            let tok = if shift == 0 {
+                history[pos]
+            } else if hit_eos || pos < shift {
+                self.eos_token_id
+            } else {
+                let prev = history[pos - shift];
+                if prev == self.eos_token_id {
+                    hit_eos = true;
+                    self.eos_token_id
+                } else {
+                    prev
+                }
+            };
+            shifted.push(i64::from(tok));
+        }
+
+        for ngram in 2..=self.ngram_size {
+            let start_head = (ngram - 2) * self.heads_per_ngram;
+            let end_head = start_head + self.heads_per_ngram;
+            let mut mixed = shifted[0].wrapping_mul(self.layer_multipliers[0]);
+            for (&tok_v, &mult) in shifted[1..ngram]
+                .iter()
+                .zip(&self.layer_multipliers[1..ngram])
+            {
+                mixed ^= tok_v.wrapping_mul(mult);
+            }
+            for head in start_head..end_head {
+                let vocab = self.head_vocab_sizes[head].max(1);
+                let row_id = (mixed.rem_euclid(vocab) + self.head_offsets[head]) as u64;
+                let clamped = row_id.min(self.total_rows.saturating_sub(1));
+                self.copy_shard_row(model, clamped, out_bf16_bytes);
+            }
+        }
+    }
+
+    fn copy_shard_row(&self, model: &Model, row_id: u64, out_bf16_bytes: &mut Vec<u8>) {
+        let shard_idx = self
+            .shard_row_starts
+            .partition_point(|&start| start <= row_id)
+            .saturating_sub(1);
+        let local_row = (row_id - self.shard_row_starts[shard_idx]) as usize;
+        let Some((_, bytes)) = model.weights.tensor(&self.shard_names[shard_idx]) else {
+            out_bf16_bytes.resize(out_bf16_bytes.len() + self.head_dim * 2, 0);
+            return;
+        };
+        if let Some(values) = &self.fp8_to_bf16 {
+            let off = local_row * self.head_dim;
+            let row = &bytes[off..off + self.head_dim];
+            for &b in row {
+                out_bf16_bytes.extend_from_slice(&values[b as usize].to_le_bytes());
+            }
+        } else {
+            let row_bytes = self.head_dim * 2;
+            let off = local_row * row_bytes;
+            out_bf16_bytes.extend_from_slice(&bytes[off..off + row_bytes]);
+        }
+    }
+}
+
+fn read_i64_tensor(model: &Model, name: &str) -> Result<Vec<i64>> {
+    let (info, bytes) = model
+        .weights
+        .tensor(name)
+        .ok_or_else(|| EngineError::MissingWeight(name.to_owned()))?;
+    match info.dtype {
+        Dtype::I64 => Ok(bytes
+            .chunks_exact(8)
+            .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+            .collect()),
+        Dtype::I32 => Ok(bytes
+            .chunks_exact(4)
+            .map(|c| i64::from(i32::from_le_bytes(c.try_into().unwrap())))
+            .collect()),
+        ref other => Err(EngineError::InvalidWeight {
+            name: name.to_owned(),
+            detail: format!("expected I64 or I32 PLE buffer, got {other:?}"),
+        }),
+    }
+}

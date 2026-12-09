@@ -1,0 +1,14 @@
+[package]
+name = "ion-engine"
+description = "Hardware planning, decode strategies, scheduling and hybrid cache contracts."
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+ion-hal.workspace = true
+ion-kernels.workspace = true
+ion-model.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

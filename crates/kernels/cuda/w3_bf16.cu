@@ -1,0 +1,139 @@
+#include "w3_palette.cuh"
+#include <cuda_bf16.h>
+#include <cuda_fp4.h>
+#include <cuda_fp8.h>
+#include <math.h>
+#include <stdint.h>
+
+// The low seven bits of each tile scale encode unsigned E4M3; the high
+// bit selects the version-specific E2M1 palette for this row and group.
+static __device__ __forceinline__ float positive_scale(unsigned char value) {
+    __nv_fp8_e4m3 scale;
+    scale.__x = value;
+    return static_cast<float>(scale);
+}
+
+// One warp computes a BF16-input projection row directly from the resident W3 bank.
+// The interleaved low bit in each of three planes reconstructs the fourth word.
+template <bool V2, unsigned K, unsigned OUT>
+__device__ __forceinline__ float w3_dot(const unsigned *bank, unsigned row,
+                                        const __nv_bfloat16 *x) {
+    constexpr unsigned chunks = K / 64, tiles = OUT / 16 * chunks;
+    const unsigned lane = threadIdx.x % 32, grp = (row % 8) * 4;
+    const auto *flags = reinterpret_cast<const unsigned char *>(bank + tiles * 96);
+    float sum = 0.f;
+    for (unsigned word = lane; word < K / 8; word += 32) {
+        const unsigned tile = (row / 16) * chunks + word / 8;
+        const unsigned quadrant = (row % 16 >= 8) + 2 * ((word % 8) >= 4);
+        const unsigned *src = bank + tile * 96 + grp + word % 4;
+        const unsigned flag = flags[tile * 16 + row % 16];
+        unsigned q = quadrant == 3
+                         ? ((src[0] & 0x11111111u) << 1) | ((src[32] & 0x11111111u) << 2) |
+                               ((src[64] & 0x11111111u) << 3)
+                         : src[quadrant * 32] & 0xeeeeeeeeu;
+        q = w3_expand<V2>(q, (flag >> 7) * 0x11111111u);
+        const auto xv = *reinterpret_cast<const uint4 *>(x + word * 8);
+        const unsigned pairs[4] = {xv.x, xv.y, xv.z, xv.w};
+        float partial = 0.f;
+#pragma unroll
+        for (unsigned j = 0; j < 4; ++j) {
+            __half2_raw raw = __nv_cvt_fp4x2_to_halfraw2((q >> (8 * j)) & 255u, __NV_E2M1);
+            float2 f = __half22float2(*reinterpret_cast<const __half2 *>(&raw));
+            float2 v = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&pairs[j]));
+            partial = fmaf(f.x, v.x, partial);
+            partial = fmaf(f.y, v.y, partial);
+        }
+        sum = fmaf(partial, positive_scale(flag & 127) * (1.f / 512.f), sum);
+    }
+#pragma unroll
+    for (int off = 16; off; off /= 2)
+        sum += __shfl_down_sync(0xffffffff, sum, off);
+    return sum;
+}
+
+template <bool V2>
+static __device__ __forceinline__ void project_gate16(const unsigned long long *experts,
+                                                      const unsigned *ids, const __nv_bfloat16 *x,
+                                                      __nv_bfloat16 *out) {
+    const unsigned route = blockIdx.y, row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    const auto *bank = reinterpret_cast<const unsigned *>(experts[ids[route]]);
+    x += (route / 8) * 2048;
+    float g = w3_dot<V2, 2048, 512>(bank, row, x),
+          u = w3_dot<V2, 2048, 512>(bank + 409600 / 4, row, x);
+    if (threadIdx.x % 32 == 0) {
+        g = __bfloat162float(__float2bfloat16_rn(g));
+        u = __bfloat162float(__float2bfloat16_rn(u));
+        out[route * 512 + row] = __float2bfloat16_rn((g / (1.f + expf(-g))) * u);
+    }
+}
+
+template <bool V2>
+static __device__ __forceinline__ void project_down16(const unsigned long long *experts,
+                                                      const unsigned *ids, const __nv_bfloat16 *x,
+                                                      __nv_bfloat16 *out) {
+    const unsigned route = blockIdx.y, row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    const auto *bank = reinterpret_cast<const unsigned *>(experts[ids[route]]);
+    const float sum = w3_dot<V2, 512, 2048>(bank, row, x + route * 512);
+    if (threadIdx.x % 32 == 0)
+        out[route * 2048 + row] = __float2bfloat16_rn(sum);
+}
+
+template <unsigned K, unsigned OUT>
+__device__ __forceinline__ float w2_dot(const unsigned *bank, unsigned row,
+                                        const __nv_bfloat16 *x) {
+    constexpr unsigned chunks = K / 64, tiles = OUT / 16 * chunks;
+    const unsigned lane = threadIdx.x % 32, grp = (row % 8) * 4;
+    const auto *flags = reinterpret_cast<const unsigned char *>(bank + tiles * 64);
+    float sum = 0.f;
+    for (unsigned word = lane; word < K / 8; word += 32) {
+        const unsigned tile = (row / 16) * chunks + word / 8;
+        const unsigned quadrant = (row % 16 >= 8) + 2 * ((word % 8) >= 4);
+        const unsigned *src = bank + tile * 64 + grp + word % 4;
+        const unsigned flag = flags[tile * 16 + row % 16];
+        unsigned raw2 = (src[(quadrant & 1u) * 32u] >> (quadrant & 2u)) & 0x33333333u;
+        unsigned q = w2_expand(raw2, (flag >> 7) * 0x11111111u);
+        const auto xv = *reinterpret_cast<const uint4 *>(x + word * 8);
+        const unsigned pairs[4] = {xv.x, xv.y, xv.z, xv.w};
+        float partial = 0.f;
+#pragma unroll
+        for (unsigned j = 0; j < 4; ++j) {
+            __half2_raw raw = __nv_cvt_fp4x2_to_halfraw2((q >> (8 * j)) & 255u, __NV_E2M1);
+            float2 f = __half22float2(*reinterpret_cast<const __half2 *>(&raw));
+            float2 v = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&pairs[j]));
+            partial = fmaf(f.x, v.x, partial);
+            partial = fmaf(f.y, v.y, partial);
+        }
+        sum = fmaf(partial, positive_scale(flag & 127) * (1.f / 512.f), sum);
+    }
+#pragma unroll
+    for (int off = 16; off; off /= 2)
+        sum += __shfl_down_sync(0xffffffff, sum, off);
+    return sum;
+}
+
+#define ARGS                                                                                       \
+    const unsigned long long *experts, const unsigned *ids, const __nv_bfloat16 *x,                \
+        __nv_bfloat16 *out
+extern "C" __global__ void w3_gate16(ARGS) { project_gate16<false>(experts, ids, x, out); }
+extern "C" __global__ void w3_gate16_v2(ARGS) { project_gate16<true>(experts, ids, x, out); }
+extern "C" __global__ void w3_down16(ARGS) { project_down16<false>(experts, ids, x, out); }
+extern "C" __global__ void w3_down16_v2(ARGS) { project_down16<true>(experts, ids, x, out); }
+extern "C" __global__ void w2_gate16(ARGS) {
+    const unsigned route = blockIdx.y, row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    const auto *bank = reinterpret_cast<const unsigned *>(experts[ids[route]]);
+    x += (route / 8) * 2048;
+    float g = w2_dot<2048, 512>(bank, row, x),
+          u = w2_dot<2048, 512>(bank + 278528 / 4, row, x);
+    if (threadIdx.x % 32 == 0) {
+        g = __bfloat162float(__float2bfloat16_rn(g));
+        u = __bfloat162float(__float2bfloat16_rn(u));
+        out[route * 512 + row] = __float2bfloat16_rn((g / (1.f + expf(-g))) * u);
+    }
+}
+extern "C" __global__ void w2_down16(ARGS) {
+    const unsigned route = blockIdx.y, row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    const auto *bank = reinterpret_cast<const unsigned *>(experts[ids[route]]);
+    const float sum = w2_dot<512, 2048>(bank, row, x + route * 512);
+    if (threadIdx.x % 32 == 0)
+        out[route * 2048 + row] = __float2bfloat16_rn(sum);
+}

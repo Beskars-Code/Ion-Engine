@@ -1,0 +1,15 @@
+[package]
+name = "ion-model"
+description = "HuggingFace model loading (config, safetensors shards) and the Architecture seam."
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+fancy-regex.workspace = true
+ion-kernels.workspace = true
+memmap2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

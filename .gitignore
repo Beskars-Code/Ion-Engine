@@ -1,0 +1,11 @@
+/target
+*.ptx
+*.cubin
+*.fatbin
+*.nsys-rep
+*.ncu-rep
+*.sqlite
+__pycache__/
+*.pyc
+/reference-dumps/
+/models/
