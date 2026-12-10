@@ -131,9 +131,14 @@ impl KernelOps {
             (&raw mut snapshot_ptr).cast::<c_void>(),
             (&raw mut snapshot_stride_bytes).cast::<c_void>(),
         ];
+        let block = if !readonly && conv_k == 4 && snapshots.0 == 0 && tokens >= 64 {
+            64
+        } else {
+            256
+        };
         let cfg = LaunchConfig {
-            grid: [qkv_dim.div_ceil(256), 1, 1],
-            block: [256, 1, 1],
+            grid: [qkv_dim.div_ceil(block), 1, 1],
+            block: [block, 1, 1],
             shared_mem_bytes: 0,
         };
         let count = if readonly { 7 } else { 9 };
@@ -210,7 +215,7 @@ impl KernelOps {
     ) -> Result<()> {
         let func = self.deltanet.function(c"ion_gdn_commit128")?;
         let launch = LaunchConfig {
-            grid: [(heads * 128 * 128).max(channels).div_ceil(256), 1, 1],
+            grid: [(heads * 128 * 32).max(channels).div_ceil(256), 1, 1],
             block: [256, 1, 1],
             shared_mem_bytes: 0,
         };
@@ -244,7 +249,7 @@ impl KernelOps {
         for chunk in layers.chunks(32) {
             let cells = chunk
                 .iter()
-                .map(|l| (l.heads * 128 * 128).max(l.channels))
+                .map(|l| (l.heads * 128 * 32).max(l.channels))
                 .max()
                 .unwrap();
             let mut batch = [GdnCommitLayer::default(); 32];
@@ -293,8 +298,8 @@ impl KernelOps {
             (&raw mut kernel).cast::<c_void>(),
         ];
         let cfg = LaunchConfig {
-            grid: [channels.div_ceil(256), 1, 1],
-            block: [256, 1, 1],
+            grid: [channels.div_ceil(64), 1, 1],
+            block: [64, 1, 1],
             shared_mem_bytes: 0,
         };
         unsafe { func.launch(stream, cfg, &mut params)? };
@@ -318,49 +323,31 @@ impl KernelOps {
     ) -> Result<()> {
         debug_assert_eq!(args.head_dim, 128);
         let func = self.deltanet.function(c"ion_gdn_verify_readonly128_tree")?;
-        let (
-            mut qkv_conv,
-            mut z_raw,
-            mut ab_raw,
-            mut a_log,
-            mut dt_bias,
-            mut norm_w,
-            mut rec_state,
-            mut out,
-        ) = (
+        let gate = self.deltanet.function(c"ion_gdn_rms_gate128")?;
+        let (mut qkv_conv, mut ab_raw, mut a_log, mut dt_bias, mut rec_state, mut out) = (
             args.qkv_conv.0,
-            args.z_raw.0,
             args.ab_raw.0,
             args.a_log.0,
             args.dt_bias.0,
-            args.norm_w.0,
             args.rec_state.0,
             args.out.0,
         );
-        let (mut tokens, mut qk_heads, mut v_heads, mut eps, mut use_sigmoid) = (
-            args.tokens,
-            args.qk_heads,
-            args.v_heads,
-            args.eps,
-            u32::from(args.use_sigmoid_gate),
-        );
+        let (mut tokens, mut qk_heads, mut v_heads, mut eps) =
+            (args.tokens, args.qk_heads, args.v_heads, args.eps);
         let mut updates_p = updates.0;
         let mut stride = (args.v_heads as u64) * 257 * size_of::<f32>() as u64;
         let (mut ckpt_p, mut ld_p, mut sv_p) = (tree_checkpoints.0, load_slots.0, save_slots.0);
         let mut params = [
             (&raw mut qkv_conv).cast::<c_void>(),
-            (&raw mut z_raw).cast::<c_void>(),
             (&raw mut ab_raw).cast::<c_void>(),
             (&raw mut a_log).cast::<c_void>(),
             (&raw mut dt_bias).cast::<c_void>(),
-            (&raw mut norm_w).cast::<c_void>(),
             (&raw mut rec_state).cast::<c_void>(),
             (&raw mut out).cast::<c_void>(),
             (&raw mut tokens).cast::<c_void>(),
             (&raw mut qk_heads).cast::<c_void>(),
             (&raw mut v_heads).cast::<c_void>(),
             (&raw mut eps).cast::<c_void>(),
-            (&raw mut use_sigmoid).cast::<c_void>(),
             (&raw mut updates_p).cast::<c_void>(),
             (&raw mut stride).cast::<c_void>(),
             (&raw mut ckpt_p).cast::<c_void>(),
@@ -368,11 +355,33 @@ impl KernelOps {
             (&raw mut sv_p).cast::<c_void>(),
         ];
         let cfg = LaunchConfig {
-            grid: [v_heads, 1, 1],
-            block: [128, 4, 1],
+            grid: [v_heads, 8, 1],
+            block: [16, 8, 1],
             shared_mem_bytes: 0,
         };
-        unsafe { func.launch(stream, cfg, &mut params)? };
+        let (mut z_raw, mut norm_w, mut use_sigmoid) = (
+            args.z_raw.0,
+            args.norm_w.0,
+            u32::from(args.use_sigmoid_gate),
+        );
+        let mut gate_params = [
+            (&raw mut z_raw).cast::<c_void>(),
+            (&raw mut norm_w).cast::<c_void>(),
+            (&raw mut out).cast::<c_void>(),
+            (&raw mut tokens).cast::<c_void>(),
+            (&raw mut v_heads).cast::<c_void>(),
+            (&raw mut eps).cast::<c_void>(),
+            (&raw mut use_sigmoid).cast::<c_void>(),
+        ];
+        let gate_cfg = LaunchConfig {
+            grid: [tokens, v_heads, 1],
+            block: [128, 1, 1],
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            func.launch(stream, cfg, &mut params)?;
+            gate.launch(stream, gate_cfg, &mut gate_params)?;
+        }
         Ok(())
     }
 
@@ -393,7 +402,7 @@ impl KernelOps {
         for chunk in layers.chunks(32) {
             let cells = chunk
                 .iter()
-                .map(|l| (l.heads * 128 * 128).max(l.channels))
+                .map(|l| (l.heads * 128 * 32).max(l.channels))
                 .max()
                 .unwrap();
             let mut batch = [GdnCommitLayer::default(); 32];
@@ -416,6 +425,61 @@ impl KernelOps {
         snapshots: Option<(DevicePtr, u64)>,
         readonly: bool,
     ) -> Result<()> {
+        if !readonly && snapshots.is_none() && args.head_dim == 128 && args.tokens > 1 {
+            let rec = self.deltanet.function(c"ion_gdn_recurrence_reg128")?;
+            let gate = self.deltanet.function(c"ion_gdn_rms_gate128")?;
+            let (mut qkv_conv, mut ab_raw, mut a_log, mut dt_bias, mut rec_state, mut out) = (
+                args.qkv_conv.0,
+                args.ab_raw.0,
+                args.a_log.0,
+                args.dt_bias.0,
+                args.rec_state.0,
+                args.out.0,
+            );
+            let (mut tokens, mut qk_heads, mut v_heads, mut eps) =
+                (args.tokens, args.qk_heads, args.v_heads, args.eps);
+            let mut rec_params = [
+                (&raw mut qkv_conv).cast::<c_void>(),
+                (&raw mut ab_raw).cast::<c_void>(),
+                (&raw mut a_log).cast::<c_void>(),
+                (&raw mut dt_bias).cast::<c_void>(),
+                (&raw mut rec_state).cast::<c_void>(),
+                (&raw mut out).cast::<c_void>(),
+                (&raw mut tokens).cast::<c_void>(),
+                (&raw mut qk_heads).cast::<c_void>(),
+                (&raw mut v_heads).cast::<c_void>(),
+                (&raw mut eps).cast::<c_void>(),
+            ];
+            let rec_cfg = LaunchConfig {
+                grid: [v_heads, 8, 1],
+                block: [16, 8, 1],
+                shared_mem_bytes: 0,
+            };
+            let (mut z_raw, mut norm_w, mut use_sigmoid) = (
+                args.z_raw.0,
+                args.norm_w.0,
+                u32::from(args.use_sigmoid_gate),
+            );
+            let mut gate_params = [
+                (&raw mut z_raw).cast::<c_void>(),
+                (&raw mut norm_w).cast::<c_void>(),
+                (&raw mut out).cast::<c_void>(),
+                (&raw mut tokens).cast::<c_void>(),
+                (&raw mut v_heads).cast::<c_void>(),
+                (&raw mut eps).cast::<c_void>(),
+                (&raw mut use_sigmoid).cast::<c_void>(),
+            ];
+            let gate_cfg = LaunchConfig {
+                grid: [tokens, v_heads, 1],
+                block: [128, 1, 1],
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                rec.launch(stream, rec_cfg, &mut rec_params)?;
+                gate.launch(stream, gate_cfg, &mut gate_params)?;
+            }
+            return Ok(());
+        }
         let (name, smem_vectors) = if readonly {
             (c"ion_gdn_verify_readonly128", 3)
         } else if snapshots.is_some() {

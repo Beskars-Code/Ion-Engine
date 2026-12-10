@@ -12,17 +12,17 @@ use ion_hal::{GraphCapture, Region};
 use ion_kernels::linear::WeightFormat;
 use ion_kernels::ops::{
     DilatedConvArgs, GdnCommitLayer, GdnConvArgs, GdnRecurrenceArgs, GroupedRmsNormArgs,
-    HeadNormRopeArgs, KvAppendArgs, KvAppendQuantArgs, MAX_TREE_NODES, PleGatedValueArgs,
-    PleGatherGpuArgs, QsaCompressIdxArgs, QsaFlashDecodeArgs, QsaIndexCompressedArgs,
+    HeadNormRopeArgs, KvAppendArgs, MAX_TREE_NODES, PleGatedValueArgs, PleGatherGpuArgs,
+    QsaCommitQuantLayer, QsaCompressIdxLayer, QsaFlashDecodeArgs, QsaIndexCompressedArgs,
     QsaIndexOfficialArgs, QsaStageKvArgs, SampleArgs, TreeAcceptedPath, TreeVerifyMeta,
 };
 use ion_model::{FfnSpec, MixerSpec};
 
 use super::spec_sample::{DRAW_SEED_STRIDE, sampling_seed};
 use super::{
-    EngineError, LayerPleWeights, MixerWeights, PleSource, QSA_DECODE_SPLITS, Qwen4Runtime, Result,
-    SamplingParams, SequenceId, append_ple_row_for_token, run_final_norm, run_hyperconn_in,
-    run_hyperconn_out, run_moe_ffn,
+    CapturedDecodeGraph, EngineError, LayerPleWeights, MixerWeights, PleSource, QSA_DECODE_SPLITS,
+    Qwen4Runtime, Result, SamplingParams, SequenceId, append_ple_row_for_token, run_final_norm,
+    run_hyperconn_in, run_hyperconn_out, run_moe_ffn,
 };
 use crate::plan::KvPrecision;
 use crate::runtime::scratch::{LM_ARGMAX_BLOCKS, kv_row_and_scale_bytes};
@@ -139,36 +139,117 @@ impl Qwen4Runtime {
         let meta = tree.build_gpu_meta(conv_k, ple_k, ple_dilation);
 
         let token_bytes: Vec<u8> = tree.tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
+        // SAFETY: `TreeVerifyMeta` is `#[repr(C)]` of `u32`/`i32` arrays with no padding.
+        let meta_bytes = unsafe {
+            std::slice::from_raw_parts((&raw const meta).cast::<u8>(), size_of::<TreeVerifyMeta>())
+        };
         self.prepare_tiered_step()?;
-        self.decode_inputs.upload_async(
+        self.decode_inputs.upload_tree_async(
             &token_bytes,
             base_pos as u32,
+            meta_bytes,
             &self.scratch.token_ids,
             &self.scratch.decode_pos,
+            &self.scratch.tree_meta,
             &self.stream,
         )?;
-        self.upload_tree_meta_async(&meta)?;
-        self.enqueue_ple_prefetch_tree(slot, tree)?;
-        if let Some(ring) = &self.ple_ring {
-            self.stream.wait_event(&ring.ple_ready)?;
-        }
 
-        // Capture ONE reusable CUDA Graph for the steady-state M=16 slot-0 shape.
+        // Two-stage SplitPle CUDA Graph: launches `embed + layers 0..ple_layer` immediately
+        // while the CPU runs non-blocking user-space PLE gather + same-stream 64 KiB H2D,
+        // overlapping Layer 0 with the host PLE lookup with zero cross-stream WDDM fence.
+        let num_layers = self.config.layers.len();
+        let ple_split = if self.ple_ring.is_some() {
+            self.weights.layers.iter().position(|l| l.ple.is_some())
+        } else {
+            None
+        };
+
+        // Capture ONE reusable CUDA Graph (or SplitPle pair) for the steady-state M=16 slot-0 shape.
         let full_tree_graph = slot == 0 && n == MAX_TREE_NODES;
         if full_tree_graph && self.graphs.verify_tree_warmed {
             if self.graphs.verify_tree.is_none() {
                 self.stream.synchronize()?;
-                let capture = GraphCapture::begin(&self.stream)?;
-                self.record_verify_tree(slot, base_pos, n)?;
-                self.graphs.verify_tree = Some(capture.finish()?);
+                let captured = if let Some(split_at) = ple_split {
+                    let cap_pre = GraphCapture::begin(&self.stream)?;
+                    self.record_verify_tree_range(slot, base_pos, n, 0..split_at, true, false)?;
+                    let pre_ple = cap_pre.finish()?;
+
+                    let cap_post = GraphCapture::begin(&self.stream)?;
+                    self.record_verify_tree_range(
+                        slot,
+                        base_pos,
+                        n,
+                        split_at..num_layers,
+                        false,
+                        true,
+                    )?;
+                    let post_ple = cap_post.finish()?;
+                    CapturedDecodeGraph::SplitPle { pre_ple, post_ple }
+                } else {
+                    let capture = GraphCapture::begin(&self.stream)?;
+                    self.record_verify_tree_range(slot, base_pos, n, 0..num_layers, true, true)?;
+                    CapturedDecodeGraph::Single(capture.finish()?)
+                };
+                self.graphs.verify_tree = Some(captured);
             }
-            self.graphs
-                .verify_tree
-                .as_ref()
-                .expect("captured tree verification")
-                .replay(&self.stream)?;
+            if ple_split.is_some() {
+                match self
+                    .graphs
+                    .verify_tree
+                    .as_ref()
+                    .expect("captured tree verification")
+                {
+                    CapturedDecodeGraph::SplitPle { pre_ple, .. } => {
+                        pre_ple.replay(&self.stream)?;
+                    }
+                    CapturedDecodeGraph::Single(_) => {
+                        unreachable!("PLE tree verify uses SplitPle graph");
+                    }
+                }
+                self.enqueue_ple_prefetch_tree(slot, tree, true)?;
+                match self
+                    .graphs
+                    .verify_tree
+                    .as_ref()
+                    .expect("captured tree verification")
+                {
+                    CapturedDecodeGraph::SplitPle { post_ple, .. } => {
+                        post_ple.replay(&self.stream)?;
+                    }
+                    CapturedDecodeGraph::Single(_) => {
+                        unreachable!("PLE tree verify uses SplitPle graph");
+                    }
+                }
+            } else {
+                self.enqueue_ple_prefetch_tree(slot, tree, true)?;
+                match self
+                    .graphs
+                    .verify_tree
+                    .as_ref()
+                    .expect("captured tree verification")
+                {
+                    CapturedDecodeGraph::Single(graph) => graph.replay(&self.stream)?,
+                    CapturedDecodeGraph::SplitPle { .. } => {
+                        unreachable!("non-PLE tree verify uses Single graph");
+                    }
+                }
+            }
         } else {
-            self.record_verify_tree(slot, base_pos, n)?;
+            if let Some(split_at) = ple_split {
+                self.record_verify_tree_range(slot, base_pos, n, 0..split_at, true, false)?;
+                self.enqueue_ple_prefetch_tree(slot, tree, true)?;
+                self.record_verify_tree_range(
+                    slot,
+                    base_pos,
+                    n,
+                    split_at..num_layers,
+                    false,
+                    true,
+                )?;
+            } else {
+                self.enqueue_ple_prefetch_tree(slot, tree, true)?;
+                self.record_verify_tree_range(slot, base_pos, n, 0..num_layers, true, true)?;
+            }
             if full_tree_graph {
                 self.graphs.verify_tree_warmed = true;
             }
@@ -256,13 +337,23 @@ impl Qwen4Runtime {
             self.acceptance_policy,
             crate::speculative::AcceptancePolicy::TypicalRatio { ratio } if ratio > 0.0
         );
+        let token_bytes = n * size_of::<u32>();
+        let edge_bytes = if use_typical {
+            size_of::<[f32; 32]>()
+        } else {
+            0
+        };
+        let result = self
+            .scratch
+            .sampled_token
+            .subregion(0, token_bytes + edge_bytes)?;
         if use_typical {
             let parents_ptr = self
                 .scratch
                 .tree_meta
                 .device_ptr()
                 .offset(offset_of!(TreeVerifyMeta, gdn_parent));
-            // SAFETY: `lm_argmax_val` is idle after argmax/sampling and holds >= 32 floats.
+            // SAFETY: The checked result region holds n token IDs followed by 32 edge logits.
             unsafe {
                 self.ops.tree_edge_logits(
                     &self.stream,
@@ -270,23 +361,18 @@ impl Qwen4Runtime {
                     self.scratch.token_ids.device_ptr(),
                     parents_ptr,
                     self.scratch.sampled_token.device_ptr(),
-                    self.scratch.lm_argmax_val.device_ptr(),
+                    result.device_ptr().offset(token_bytes),
                     n as u32,
                     self.config.vocab_size,
                 )?;
             }
         }
 
-        let mut raw_tokens = vec![0u8; n * 4];
-        self.scratch
-            .sampled_token
-            .read_to_host_on_stream(&mut raw_tokens, &self.stream)?;
+        let mut raw = [0u8; MAX_TREE_NODES * 4 + 32 * 4];
+        let raw = &mut raw[..result.bytes()];
+        result.read_to_host_on_stream(raw, &self.stream)?;
+        let (raw_tokens, raw_logits) = raw.split_at(token_bytes);
         let edge_logits = if use_typical {
-            let mut raw_logits = [0u8; 32 * 4];
-            self.scratch
-                .lm_argmax_val
-                .subregion(0, 32 * 4)?
-                .read_to_host_on_stream(&mut raw_logits, &self.stream)?;
             let mut vals = [0.0f32; 32];
             for (dst, chunk) in vals.iter_mut().zip(raw_logits.chunks_exact(4)) {
                 *dst = f32::from_le_bytes(chunk.try_into().unwrap());
@@ -317,21 +403,12 @@ impl Qwen4Runtime {
         Ok((committed_tokens, emitted))
     }
 
-    fn upload_tree_meta_async(&self, meta: &TreeVerifyMeta) -> Result<()> {
-        // SAFETY: `TreeVerifyMeta` is `#[repr(C)]` of `u32`/`i32` arrays with no padding.
-        let bytes = unsafe {
-            std::slice::from_raw_parts(
-                (meta as *const TreeVerifyMeta).cast::<u8>(),
-                size_of::<TreeVerifyMeta>(),
-            )
-        };
-        self.scratch
-            .tree_meta
-            .write_from_host_on_stream(bytes, &self.stream)?;
-        Ok(())
-    }
-
-    fn enqueue_ple_prefetch_tree(&mut self, slot: usize, tree: &DraftTree) -> Result<()> {
+    fn enqueue_ple_prefetch_tree(
+        &mut self,
+        slot: usize,
+        tree: &DraftTree,
+        on_main_stream: bool,
+    ) -> Result<()> {
         let n = tree.len();
         if let Some(uple) = &self.weights.unified_ple {
             let prefix = &self.slots[slot].token_history;
@@ -377,16 +454,13 @@ impl Qwen4Runtime {
         let prefix = &self.slots[slot].token_history;
         match &ring.source {
             PleSource::Official(official) => {
-                let mut suffix = Vec::with_capacity(official.ngram_size);
-                for node in 0..n {
-                    fill_branch_suffix(prefix, tree, node, official.ngram_size, &mut suffix);
-                    official.append_row_for_token(
-                        &self.model,
-                        &suffix,
-                        suffix.len() - 1,
-                        &mut self.scratch.host_ple_bf16,
-                    );
-                }
+                official.append_tree_rows(
+                    &self.model,
+                    prefix,
+                    &tree.tokens,
+                    &tree.parents,
+                    &mut self.scratch.host_ple_bf16,
+                );
             }
             PleSource::Legacy {
                 table_name,
@@ -423,10 +497,18 @@ impl Qwen4Runtime {
                 }
             }
         }
-        self.submit_ple_staging_copy()
+        self.submit_ple_staging_copy(on_main_stream)
     }
 
-    fn record_verify_tree(&self, slot: usize, base_pos: usize, n: usize) -> Result<()> {
+    fn record_verify_tree_range(
+        &self,
+        slot: usize,
+        base_pos: usize,
+        n: usize,
+        layer_range: std::ops::Range<usize>,
+        do_stem: bool,
+        do_head: bool,
+    ) -> Result<()> {
         let n_u32 = n as u32;
         let h = self.config.hidden_size;
         let br = self.config.hyper_branches;
@@ -456,27 +538,29 @@ impl Qwen4Runtime {
             KvPrecision::Nvfp4 => 2u32,
         };
 
-        // SAFETY: `n <= MAX_TREE_NODES <= scratch.max_tokens` and token IDs were validated.
-        unsafe {
-            self.ops.embed_gather(
-                &self.stream,
-                self.weights.embed_tokens,
-                self.scratch.token_ids.device_ptr(),
-                self.scratch.embed.device_ptr(),
-                n_u32,
-                h,
-            )?;
-            self.ops.expand_branches(
-                &self.stream,
-                self.scratch.embed.device_ptr(),
-                self.scratch.residual_stream.device_ptr(),
-                n_u32,
-                br,
-                h,
-            )?;
+        if do_stem {
+            // SAFETY: `n <= MAX_TREE_NODES <= scratch.max_tokens` and token IDs were validated.
+            unsafe {
+                self.ops.embed_gather(
+                    &self.stream,
+                    self.weights.embed_tokens,
+                    self.scratch.token_ids.device_ptr(),
+                    self.scratch.embed.device_ptr(),
+                    n_u32,
+                    h,
+                )?;
+                self.ops.expand_branches(
+                    &self.stream,
+                    self.scratch.embed.device_ptr(),
+                    self.scratch.residual_stream.device_ptr(),
+                    n_u32,
+                    br,
+                    h,
+                )?;
+            }
         }
 
-        for layer_idx in 0..self.config.layers.len() {
+        for layer_idx in layer_range {
             // 1. Official PLE with read-only tree dilated short-conv.
             if let Some(LayerPleWeights::Official {
                 key_proj,
@@ -815,6 +899,7 @@ impl Qwen4Runtime {
                                     scores_stride,
                                     grid_blocks: scores_stride.div_ceil(4).clamp(1, 512),
                                     topk_blocks: indexer.max_blocks,
+                                    long_prefill: false,
                                 },
                             )?;
                         } else {
@@ -843,8 +928,13 @@ impl Qwen4Runtime {
                                 },
                             )?;
                         }
+                        let stage = self
+                            .scratch
+                            .qsa_kv_stage
+                            .as_ref()
+                            .filter(|_| kv_layer.kv_on_pinned_host());
                         let (k_p, v_p, ks_p, vs_p, sb_p, bt_p, stage_orig) = if let Some(stage) =
-                            &self.scratch.qsa_kv_stage
+                            stage
                         {
                             let (kv_row, sc_row) =
                                 kv_row_and_scale_bytes(*kv_heads, *head_dim, kv_layer.kv_precision);
@@ -1028,6 +1118,10 @@ impl Qwen4Runtime {
             )?;
         }
 
+        if !do_head {
+            return Ok(());
+        }
+
         run_final_norm(
             &self.ops,
             &self.linear,
@@ -1128,6 +1222,8 @@ impl Qwen4Runtime {
             }
 
             // 2. Append ONLY accepted path K/V/idx_k rows into the paged QSA KV pool.
+            let mut quant_layers = Vec::new();
+            let mut compress_layers = Vec::new();
             for (layer_idx, tree_kv) in ring.tree_qsa_kv.iter().enumerate() {
                 let Some(tree_kv) = tree_kv else {
                     continue;
@@ -1138,9 +1234,9 @@ impl Qwen4Runtime {
                     .map(Region::device_ptr);
                 let use_compressed = kv_layer.compressed_block_size > 0 && qsa_tail.is_some();
                 let append_idx_dim = if use_compressed { 0 } else { tree_kv.idx_dim };
-                // SAFETY: `tree_kv` holds the tree's rotated K, V, and idx_k rows on `self.stream`.
-                unsafe {
-                    if kv_mode == 0 {
+                if kv_mode == 0 {
+                    // SAFETY: `tree_kv` holds the tree's rotated K, V, and idx_k rows on `self.stream`.
+                    unsafe {
                         self.ops.kv_cache_append_tree(
                             &self.stream,
                             KvAppendArgs {
@@ -1159,70 +1255,81 @@ impl Qwen4Runtime {
                             },
                             path,
                         )?;
-                    } else {
-                        self.ops.kv_cache_append_quant_tree(
-                            &self.stream,
-                            KvAppendQuantArgs {
-                                k_in: tree_kv.k.device_ptr(),
-                                v_in: tree_kv.v.device_ptr(),
-                                idx_k_in: tree_kv.idx_k.device_ptr(),
-                                k_cache: kv_layer.k_cache.device_ptr(),
-                                v_cache: kv_layer.v_cache.device_ptr(),
-                                k_scales: kv_layer
-                                    .k_scales
-                                    .as_ref()
-                                    .expect("quantized KV scales")
-                                    .device_ptr(),
-                                v_scales: kv_layer
-                                    .v_scales
-                                    .as_ref()
-                                    .expect("quantized KV scales")
-                                    .device_ptr(),
-                                idx_k_cache: kv_layer.idx_k_cache.device_ptr(),
-                                pos_ptr: None,
-                                block_table,
-                                tokens: path.len,
-                                start_pos: base_pos as u32,
-                                kv_heads: tree_kv.kv_heads,
-                                head_dim: tree_kv.head_dim,
-                                idx_dim: append_idx_dim,
-                                kv_mode,
-                            },
-                            path,
-                        )?;
                     }
-                    if use_compressed
-                        && let (
-                            MixerSpec::SparseAttention {
-                                rope_dim, indexer, ..
-                            },
-                            MixerWeights::SparseAttention(w),
-                        ) = (
-                            &self.config.layers[layer_idx].mixer,
-                            &self.weights.layers[layer_idx].mixer,
-                        )
-                        && let Some(ikn) = w.idx_k_norm
-                    {
-                        self.ops.qsa_compress_idx_k_tree(
-                            &self.stream,
-                            QsaCompressIdxArgs {
-                                idx_k_in: tree_kv.idx_k.device_ptr(),
-                                idx_k_tail: qsa_tail.expect("checked above"),
-                                idx_k_norm: ikn,
-                                idx_k_cache: kv_layer.idx_k_cache.device_ptr(),
-                                pos_ptr: None,
-                                block_table,
-                                tokens: path.len,
-                                start_pos: base_pos as u32,
-                                idx_dim: tree_kv.idx_dim,
-                                rope_dim: (*rope_dim).min(indexer.head_dim),
-                                block_size: indexer.block_tokens,
-                                eps: self.config.rms_norm_eps,
-                                rope_theta: self.config.rope_theta as f32,
-                            },
-                            path,
-                        )?;
-                    }
+                } else {
+                    quant_layers.push(QsaCommitQuantLayer {
+                        k_in: tree_kv.k.device_ptr().0,
+                        v_in: tree_kv.v.device_ptr().0,
+                        idx_k_in: tree_kv.idx_k.device_ptr().0,
+                        k_cache: kv_layer.k_cache.device_ptr().0,
+                        v_cache: kv_layer.v_cache.device_ptr().0,
+                        k_scales: kv_layer
+                            .k_scales
+                            .as_ref()
+                            .expect("quantized KV scales")
+                            .device_ptr()
+                            .0,
+                        v_scales: kv_layer
+                            .v_scales
+                            .as_ref()
+                            .expect("quantized KV scales")
+                            .device_ptr()
+                            .0,
+                        idx_k_cache: kv_layer.idx_k_cache.device_ptr().0,
+                        kv_heads: tree_kv.kv_heads,
+                        head_dim: tree_kv.head_dim,
+                        idx_dim: append_idx_dim,
+                        kv_mode,
+                    });
+                }
+                if use_compressed
+                    && let (
+                        MixerSpec::SparseAttention {
+                            rope_dim, indexer, ..
+                        },
+                        MixerWeights::SparseAttention(w),
+                    ) = (
+                        &self.config.layers[layer_idx].mixer,
+                        &self.weights.layers[layer_idx].mixer,
+                    )
+                    && let Some(ikn) = w.idx_k_norm
+                {
+                    compress_layers.push(QsaCompressIdxLayer {
+                        idx_k_in: tree_kv.idx_k.device_ptr().0,
+                        idx_k_tail: qsa_tail.expect("checked above").0,
+                        idx_k_norm: ikn.0,
+                        idx_k_cache: kv_layer.idx_k_cache.device_ptr().0,
+                        idx_dim: tree_kv.idx_dim,
+                        rope_dim: (*rope_dim).min(indexer.head_dim),
+                        block_size: indexer.block_tokens,
+                        reserved: 0,
+                    });
+                }
+            }
+            if !quant_layers.is_empty() {
+                // SAFETY: each QSA layer targets disjoint KV buffers and `tree_kv` stays live on `self.stream`.
+                unsafe {
+                    self.ops.kv_cache_append_quant_layers_tree(
+                        &self.stream,
+                        &quant_layers,
+                        block_table,
+                        path,
+                        base_pos as u32,
+                    )?;
+                }
+            }
+            if !compress_layers.is_empty() {
+                // SAFETY: each QSA layer targets disjoint compressed indexer buffers on `self.stream`.
+                unsafe {
+                    self.ops.qsa_compress_idx_k_layers_tree(
+                        &self.stream,
+                        &compress_layers,
+                        block_table,
+                        path,
+                        base_pos as u32,
+                        self.config.rms_norm_eps,
+                        self.config.rope_theta as f32,
+                    )?;
                 }
             }
 

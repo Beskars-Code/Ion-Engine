@@ -152,13 +152,19 @@ impl ResidualFp4 {
             (&raw const outputs).cast_mut().cast(),
             (&raw const width).cast_mut().cast(),
         ];
+        let use_m16 = rows > 8;
+        let fn_name = if use_m16 {
+            c"ion_dense_a4r_m16"
+        } else {
+            c"ion_dense_a4r"
+        };
         unsafe {
-            self.module.function(c"ion_dense_a4r")?.launch(
+            self.module.function(fn_name)?.launch(
                 stream,
                 LaunchConfig {
-                    grid: [outputs / 16, rows.div_ceil(8), 1],
+                    grid: [outputs / 16, if use_m16 { 1 } else { rows.div_ceil(8) }, 1],
                     block: [block_threads, 1, 1],
-                    shared_mem_bytes: block_threads * 16,
+                    shared_mem_bytes: block_threads * if use_m16 { 32 } else { 16 },
                 },
                 &mut project,
             )?;

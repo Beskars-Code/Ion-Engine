@@ -7,9 +7,11 @@
 
 use ion_hal::{DeviceProfile, MemoryKind};
 use ion_kernels::linear::{WeightFormat, backend_for};
+use ion_model::arch::RoutedLayerFormat;
 use ion_model::{ModelConfig, WeightClass, WeightInventory};
 
 use crate::error::{EngineError, Result};
+use crate::runtime::EXPERT_SLOT_ALIGNMENT;
 use crate::runtime::state::{KvResidency, StateMemoryLayout, config_supports_compressed_indexer};
 
 const GIB: u64 = 1 << 30;
@@ -86,7 +88,13 @@ pub struct ExecutionPlan {
     pub weight_format: WeightFormat,
     /// Store selected NVFP4 target projections in the 16-row DFlash verification layout.
     pub(crate) tile_nvfp4: bool,
+    /// Quantize BF16 `[256, 8192]` / `[8192, 256]` HyperConnections weights to FP8 Block-128
+    /// at load time, halving HyperConn bandwidth (671 -> 335 MB/step) and freeing ~320 MiB VRAM.
+    pub(crate) fp8_hyperconn: bool,
+    /// Exact VRAM bytes saved in `WeightClass::Dense` by `fp8_hyperconn`.
+    pub(crate) fp8_hc_saved_bytes: u64,
     pub iq_decode_activations: Option<&'static str>,
+    pub split_fp8_routed_layers: usize,
     pub placements: Vec<Placement>,
     pub experts: ExpertTiering,
     pub kv_precision: KvPrecision,
@@ -107,7 +115,7 @@ pub struct ExecutionPlan {
 impl ExecutionPlan {
     pub fn weight_description(&self) -> String {
         let base = self.weight_format.name();
-        match self.iq_decode_activations {
+        let mut description = match self.iq_decode_activations {
             Some("W3A16") => format!("{base} + W3 E2M1 routed experts (BF16 activations)"),
             Some("W3A4r") => format!(
                 "{base} + W3 E2M1 routed experts (residual FP4 verification when supported)"
@@ -122,7 +130,14 @@ impl ExecutionPlan {
                 format!("{base} + mixed IQ routed experts ({activation} decode activations)")
             }
             None => base.to_owned(),
+        };
+        if self.split_fp8_routed_layers > 0 {
+            description.push_str(&format!(
+                " + split FP8 routed experts in {} layers",
+                self.split_fp8_routed_layers
+            ));
         }
+        description
     }
 }
 
@@ -210,18 +225,43 @@ impl HardwarePlanner {
             (0, 0)
         };
 
+        let fp8_hyperconn = device.sm.has_fp8_tensor_cores()
+            && format != WeightFormat::Bf16
+            && weights.bf16_hyperconn_bytes > 0;
+        let fp8_hc_tensors = weights.bf16_hyperconn_bytes / (256 * 8192 * 2);
+        let fp8_hc_saved_bytes = if fp8_hyperconn {
+            weights
+                .bf16_hyperconn_bytes
+                .saturating_div(2)
+                .saturating_sub(fp8_hc_tensors * 512)
+        } else {
+            0
+        };
+        // `Fp8Blockwise` shares `DequantGemm` with `Nvfp4Gemv`, so no extra 32 MiB workspace is needed.
+        let fp8_dequant_extra = if fp8_hyperconn
+            && !matches!(format, WeightFormat::Fp8Block128 | WeightFormat::Nvfp4)
+        {
+            32 << 20
+        } else {
+            0
+        };
+        let dense_bytes_planned = weights
+            .bytes_of(WeightClass::Dense)
+            .saturating_sub(fp8_hc_saved_bytes);
+
         let dense_residual_bytes = if input.model.dense_fp4_residual_m8 {
             ion_kernels::linear::DENSE_RESIDUAL_WORKSPACE_BYTES as u64
         } else {
             0
-        };
+        } + fp8_dequant_extra;
         let mut placements = Vec::new();
         let mut place = |class, pool| {
-            placements.push(Placement {
-                class,
-                pool,
-                bytes: weights.bytes_of(class),
-            })
+            let bytes = if class == WeightClass::Dense {
+                dense_bytes_planned
+            } else {
+                weights.bytes_of(class)
+            };
+            placements.push(Placement { class, pool, bytes })
         };
         // Vision/unused weights are never loaded; MTP loads only when speculation is active.
         if !load_mtp {
@@ -245,10 +285,13 @@ impl HardwarePlanner {
                     && speculation_depth == 7
                     && input.max_batch == 1
                     && !input.model.dense_fp4_residual_m8,
+                fp8_hyperconn,
+                fp8_hc_saved_bytes,
                 iq_decode_activations: input.model.iq_experts.as_ref().and_then(|layers| {
-                    let any_tc = layers.iter().any(|l| l.is_w3());
-                    let any_w2 = layers.iter().any(|l| l.gate_up.is_w2() || l.down.is_w2());
-                    let any_res = layers.iter().any(|l| l.w3_residual_verify);
+                    let packed = || layers.iter().filter_map(|f| f.packed());
+                    let any_tc = packed().any(|l| l.is_w3());
+                    let any_w2 = packed().any(|l| l.gate_up.is_w2() || l.down.is_w2());
+                    let any_res = packed().any(|l| l.w3_residual_verify);
                     if any_tc {
                         Some(match (any_w2, any_res) {
                             (true, true) => "W2/W3A4r",
@@ -256,14 +299,21 @@ impl HardwarePlanner {
                             (false, true) => "W3A4r",
                             (false, false) => "W3A16",
                         })
-                    } else if layers.iter().any(|l| l.q8_decode) {
+                    } else if packed().any(|l| l.q8_decode) {
                         Some("Q8_1")
-                    } else if !layers.is_empty() {
+                    } else if packed().next().is_some() {
                         Some("BF16")
                     } else {
                         None
                     }
                 }),
+                split_fp8_routed_layers: input
+                    .model
+                    .iq_experts
+                    .iter()
+                    .flatten()
+                    .filter(|format| matches!(format, RoutedLayerFormat::SplitFp8))
+                    .count(),
                 placements,
                 experts,
                 kv_precision,
@@ -297,14 +347,16 @@ impl HardwarePlanner {
                 let excluded_mtp = if load_mtp { 0 } else { mtp_bytes };
                 let (kv_cache_bytes, kv_host_pinned_bytes) =
                     state_mem.kv_bytes_for(KvResidency::Unified);
-                let needed =
-                    weights.total_bytes() - excluded_mtp - weights.bytes_of(WeightClass::Unused)
-                        + kv_cache_bytes
-                        + recurrent_state_bytes
-                        + dflash_bytes
-                        + dflash_pinned_bytes
-                        + dense_residual_bytes
-                        + self.activation_reserve_bytes;
+                let needed = weights.total_bytes()
+                    - excluded_mtp
+                    - weights.bytes_of(WeightClass::Unused)
+                    - fp8_hc_saved_bytes
+                    + kv_cache_bytes
+                    + recurrent_state_bytes
+                    + dflash_bytes
+                    + dflash_pinned_bytes
+                    + dense_residual_bytes
+                    + self.activation_reserve_bytes;
                 fits("model in unified memory", needed, device.vram_bytes)?;
                 let experts = ExpertTiering {
                     total_experts,
@@ -344,7 +396,7 @@ impl HardwarePlanner {
                 } else {
                     self.activation_reserve_bytes
                 };
-                let fixed_base = weights.bytes_of(WeightClass::Dense)
+                let fixed_base = dense_bytes_planned
                     + dense_residual_bytes
                     + weights.bytes_of(WeightClass::LmHead)
                     + if load_mtp { mtp_bytes } else { 0 }
@@ -354,13 +406,23 @@ impl HardwarePlanner {
                 let (kv_all_vram, _) = state_mem.kv_bytes_for(KvResidency::Vram);
                 let (kv_idx_vram, kv_data_host) =
                     state_mem.kv_bytes_for(KvResidency::PinnedHostWithVramIndexer);
-                // Keep KV in VRAM when all weights + experts + KV fit. Otherwise place sparse
-                // QSA K/V pages in DEVICEMAP pinned host RAM (keeping the tiny compressed indexer
-                // in VRAM) so 1M context and all routed experts stay fast on 16 GiB discrete GPUs.
+                let cap = input
+                    .max_resident_experts
+                    .unwrap_or(total_experts)
+                    .min(total_experts);
+                let expert_fit_floor = fixed_base + kv_idx_vram + routed;
+                let pinned_residency = if input.vram_budget_bytes.is_some() && cap == total_experts
+                {
+                    state_mem.split_kv_residency(avail_vram.saturating_sub(expert_fit_floor))
+                } else {
+                    KvResidency::PinnedHostWithVramIndexer
+                };
+                // Keep all indexer keys in VRAM. With an explicit budget, spend any
+                // space above the routed experts on whole QSA K/V layers.
                 let host_base = weights.bytes_of(WeightClass::Embedding) + dflash_pinned_bytes;
-                let offload_needed_host = kv_data_host
+                let offload_needed_host = state_mem.kv_bytes_for(pinned_residency).1
                     + host_base
-                    + if fixed_base + kv_idx_vram + routed > avail_vram {
+                    + if expert_fit_floor > avail_vram {
                         routed
                     } else {
                         0
@@ -371,7 +433,7 @@ impl HardwarePlanner {
                     && fixed_base + kv_idx_vram <= avail_vram
                     && offload_needed_host <= input.host_ram_bytes
                 {
-                    KvResidency::PinnedHostWithVramIndexer
+                    pinned_residency
                 } else {
                     KvResidency::Vram
                 };
@@ -380,48 +442,17 @@ impl HardwarePlanner {
                 fits("dense weights and caches in VRAM", fixed, avail_vram)?;
 
                 let budget = avail_vram - fixed;
-                let cap = input
-                    .max_resident_experts
-                    .unwrap_or(total_experts)
-                    .min(total_experts);
-                let (resident_experts, resident_bytes) =
+                let (resident_experts, resident_bytes, resident_vram) =
                     if let Some(formats) = &input.model.iq_experts {
-                        let mut layers = Vec::with_capacity(formats.len());
-                        for (format, layer) in formats.iter().zip(&input.model.layers) {
-                            let ion_model::FfnSpec::Moe {
-                                routed_experts,
-                                expert_intermediate,
-                                ..
-                            } = layer.ffn;
-                            let [gu, dn] = format.shapes(
-                                routed_experts,
-                                input.model.hidden_size,
-                                expert_intermediate,
-                            )?;
-                            // Each projection starts on a 256-byte boundary. Both row counts
-                            // are multiples of the 256-value block size required by shapes().
-                            layers.push((routed_experts, gu[1] * gu[2] + dn[1] * dn[2]));
+                        if cap == total_experts && routed <= budget {
+                            (cap, routed, routed)
+                        } else {
+                            plan_tiered_routed(input.model, formats, cap, budget)?
                         }
-                        let mut count = 0;
-                        let mut bytes = 0;
-                        // Match the round-robin layer order used to size and warm VRAM slots.
-                        'slots: for expert in 0..layers.iter().map(|l| l.0).max().unwrap_or(0) {
-                            for &(experts, size) in &layers {
-                                if expert >= experts {
-                                    continue;
-                                }
-                                if count == cap || size > budget - bytes {
-                                    break 'slots;
-                                }
-                                bytes += size;
-                                count += 1;
-                            }
-                        }
-                        (count, bytes)
                     } else {
                         let per_expert = routed.checked_div(total_experts).unwrap_or(0);
                         let count = budget.checked_div(per_expert).unwrap_or(0).min(cap);
-                        (count, count * per_expert)
+                        (count, count * per_expert, count * per_expert)
                     };
                 let offloaded_bytes = routed - resident_bytes;
                 // Tiered mode pins authoritative host backing copies of all routed experts
@@ -458,11 +489,52 @@ impl HardwarePlanner {
                     kv_residency,
                     kv_cache_bytes,
                     kv_host_pinned_bytes,
-                    fixed + resident_bytes,
+                    fixed + resident_vram,
                 ))
             }
         }
     }
+}
+
+fn plan_tiered_routed(
+    model: &ModelConfig,
+    formats: &[RoutedLayerFormat],
+    cap: u64,
+    budget: u64,
+) -> Result<(u64, u64, u64)> {
+    let alignment = EXPERT_SLOT_ALIGNMENT as u64;
+    let mut layers = Vec::with_capacity(formats.len());
+    for (format, layer) in formats.iter().zip(&model.layers) {
+        let ion_model::FfnSpec::Moe {
+            routed_experts,
+            expert_intermediate,
+            ..
+        } = layer.ffn;
+        let regions = format.expert_region_bytes(model.hidden_size, expert_intermediate)?;
+        let payload = regions.iter().sum::<u64>();
+        let slot = regions
+            .iter()
+            .map(|size| size.div_ceil(alignment) * alignment)
+            .sum::<u64>();
+        layers.push((routed_experts, payload, slot));
+    }
+
+    let (mut count, mut bytes, mut vram) = (0, 0, 0);
+    // Match the round-robin layer order used to size and warm VRAM slots.
+    for expert in 0..layers.iter().map(|layer| layer.0).max().unwrap_or(0) {
+        for &(experts, payload, slot) in &layers {
+            if expert >= experts {
+                continue;
+            }
+            if count == cap || slot > budget - vram {
+                return Ok((count, bytes, vram));
+            }
+            count += 1;
+            bytes += payload;
+            vram += slot;
+        }
+    }
+    Ok((count, bytes, vram))
 }
 
 fn fits(what: &'static str, needed: u64, available: u64) -> Result<()> {

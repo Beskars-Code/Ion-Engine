@@ -4,7 +4,7 @@
 
 pub(crate) mod ggml_experts;
 mod qwen4_moe;
-pub use ggml_experts::{IqFormat, IqProjections};
+pub use ggml_experts::{IqFormat, IqProjections, RoutedLayerFormat, fp8_scale_shape};
 
 pub use qwen4_moe::{Qwen4Moe, Qwen4MoeConfig};
 
@@ -78,10 +78,22 @@ pub struct ModelConfig {
     pub mtp_depth: u32,
     pub checkpoint_format: WeightFormat,
     pub dense_fp4_residual_m8: bool,
-    pub iq_experts: Option<Vec<IqProjections>>,
+    /// Declared routed layout per target layer, when the checkpoint has a packing manifest.
+    pub iq_experts: Option<Vec<RoutedLayerFormat>>,
 }
 
 impl ModelConfig {
+    pub fn w3_routed_residual_verify(&self) -> Option<bool> {
+        let mut w3 = self
+            .iq_experts
+            .iter()
+            .flatten()
+            .filter_map(|format| format.packed())
+            .filter(|format| format.is_w3());
+        let first = w3.next()?;
+        Some(first.w3_residual_verify || w3.any(|format| format.w3_residual_verify))
+    }
+
     /// Per-layer cache shape, derived from the mixers.
     pub fn state_layout(&self) -> HybridStateLayout {
         let layers = self

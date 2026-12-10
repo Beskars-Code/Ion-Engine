@@ -2,7 +2,7 @@
 //! shared GPU paged QSA KV/indexer pool, M0-M5 + F21).
 
 use ion_hal::{
-    DevicePtr, DiscreteVramArena, MemoryBackend, Region, Stream, TieredHostOffload,
+    DevicePtr, DiscreteVramArena, MemoryBackend, Region, Residency, Stream, TieredHostOffload,
     UnifiedCoherentArena,
 };
 use ion_model::{ModelConfig, state::HybridLayerState};
@@ -24,8 +24,19 @@ pub enum KvResidency {
     /// K/V + scales live in `DEVICEMAP` pinned host RAM (`TieredHostOffload`),
     /// while compressed QSA indexer keys stay resident in discrete VRAM.
     PinnedHostWithVramIndexer,
+    /// The first `vram_layers` QSA layers keep K/V and scales in VRAM, as do all indexers.
+    SplitWithVramIndexer { vram_layers: usize },
     /// Unified coherent memory (DGX Spark / GB10).
     Unified,
+}
+
+impl KvResidency {
+    pub(crate) fn has_pinned_kv(self) -> bool {
+        matches!(
+            self,
+            Self::PinnedHostWithVramIndexer | Self::SplitWithVramIndexer { .. }
+        )
+    }
 }
 
 /// True when every QSA layer's compression group size cleanly divides `KV_PAGE_TOKENS` (`64`).
@@ -56,9 +67,7 @@ pub struct StateMemoryLayout {
     pub compressed_indexer: bool,
     pub per_seq_slot_bytes: u64,
     pub per_snapshot_bytes: u64,
-    pub kv_data_pool_bytes: u64,
-    pub idx_pool_bytes: u64,
-    pub kv_pool_bytes: u64,
+    paged_kv: PagedKvMemoryLayout,
     pub mtp_kv_pool_bytes: u64,
     pub rollback_ring_bytes: u64,
 }
@@ -90,15 +99,8 @@ impl StateMemoryLayout {
             .min(MAX_SNAPSHOT_KV_PAGES_PER_BATCH * max_batch)
             .max(max_batch);
         let total_kv_blocks = max_batch * pages_per_seq + snapshot_extra_pages;
-        let (kv_data_pool_bytes, idx_pool_bytes) = paged_kv_pool_split_arena_bytes(
-            config,
-            total_kv_blocks,
-            kv_precision,
-            compressed_indexer,
-        );
-        let kv_pool_bytes =
-            paged_kv_pool_arena_bytes(config, total_kv_blocks, kv_precision, compressed_indexer)
-                as u64;
+        let paged_kv =
+            PagedKvMemoryLayout::compute(config, total_kv_blocks, kv_precision, compressed_indexer);
         let mtp_kv_pool_bytes = if include_mtp_kv_pool {
             mtp_kv_pool_arena_bytes(
                 config,
@@ -132,9 +134,7 @@ impl StateMemoryLayout {
             compressed_indexer,
             per_seq_slot_bytes,
             per_snapshot_bytes,
-            kv_data_pool_bytes: kv_data_pool_bytes as u64,
-            idx_pool_bytes: idx_pool_bytes as u64,
-            kv_pool_bytes,
+            paged_kv,
             mtp_kv_pool_bytes,
             rollback_ring_bytes,
         }
@@ -142,14 +142,24 @@ impl StateMemoryLayout {
 
     /// `(vram_bytes, host_pinned_bytes)` for the KV + indexer + MTP KV pools under `residency`.
     pub fn kv_bytes_for(&self, residency: KvResidency) -> (u64, u64) {
-        match residency {
-            KvResidency::Vram | KvResidency::Unified => {
-                (self.kv_pool_bytes.saturating_add(self.mtp_kv_pool_bytes), 0)
-            }
-            KvResidency::PinnedHostWithVramIndexer => (
-                self.idx_pool_bytes.saturating_add(self.mtp_kv_pool_bytes),
-                self.kv_data_pool_bytes,
-            ),
+        let (device_bytes, pinned_bytes) = self.paged_kv.arena_bytes(residency);
+        (
+            (device_bytes as u64).saturating_add(self.mtp_kv_pool_bytes),
+            pinned_bytes as u64,
+        )
+    }
+
+    /// Use the available VRAM above the all-host plan for whole QSA K/V layers.
+    pub fn split_kv_residency(&self, extra_vram: u64) -> KvResidency {
+        let vram_layers = self
+            .paged_kv
+            .kv_prefix_bytes
+            .partition_point(|&bytes| bytes as u64 <= extra_vram)
+            - 1;
+        if vram_layers > 0 {
+            KvResidency::SplitWithVramIndexer { vram_layers }
+        } else {
+            KvResidency::PinnedHostWithVramIndexer
         }
     }
 
@@ -181,6 +191,12 @@ pub struct PagedKvLayer {
     /// When `> 0`, `idx_k_cache` stores 1 pre-compressed BF16 key per `compressed_block_size`
     /// tokens (`KV_PAGE_TOKENS / compressed_block_size` groups per physical page).
     pub compressed_block_size: u32,
+}
+
+impl PagedKvLayer {
+    pub(crate) fn kv_on_pinned_host(&self) -> bool {
+        self.k_cache.residency() == Residency::PinnedHostMapped
+    }
 }
 
 enum StateArena {
@@ -231,9 +247,7 @@ impl StateArena {
 /// copy for exact end-of-turn prefix hits).
 pub struct PagedKvPool {
     kv_arena: StateArena,
-    /// Dedicated discrete VRAM arena for `idx_k_cache` when K/V lives in pinned host RAM.
-    idx_arena: Option<StateArena>,
-    residency: KvResidency,
+    pinned_kv_arena: Option<StateArena>,
     total_blocks: usize,
     /// Indexed by model `layer_idx` (`Some` for QSA layers, `None` for GDN layers).
     pub layers: Vec<Option<PagedKvLayer>>,
@@ -253,37 +267,18 @@ impl PagedKvPool {
         let total_tokens = total_blocks * KV_PAGE_TOKENS;
         let compressed_indexer = compressed_indexer && config_supports_compressed_indexer(config);
         let layout = config.state_layout();
-        let (mut kv_arena, mut idx_arena) = match residency {
-            KvResidency::Vram => {
-                let cap = paged_kv_pool_arena_bytes(
-                    config,
-                    total_blocks,
-                    kv_precision,
-                    compressed_indexer,
-                );
-                (StateArena::new(cap, false)?, None)
-            }
-            KvResidency::Unified => {
-                let cap = paged_kv_pool_arena_bytes(
-                    config,
-                    total_blocks,
-                    kv_precision,
-                    compressed_indexer,
-                );
-                (StateArena::new(cap, true)?, None)
-            }
-            KvResidency::PinnedHostWithVramIndexer => {
-                let (kv_cap, idx_cap) = paged_kv_pool_split_arena_bytes(
-                    config,
-                    total_blocks,
-                    kv_precision,
-                    compressed_indexer,
-                );
-                (
-                    StateArena::new_pinned_host(kv_cap)?,
-                    Some(StateArena::new(idx_cap, false)?),
-                )
-            }
+        let (device_cap, pinned_cap) =
+            PagedKvMemoryLayout::compute(config, total_blocks, kv_precision, compressed_indexer)
+                .arena_bytes(residency);
+        let mut pinned_kv_arena = if pinned_cap > 0 {
+            Some(StateArena::new_pinned_host(pinned_cap)?)
+        } else {
+            None
+        };
+        let mut kv_arena = StateArena::new(device_cap, residency == KvResidency::Unified)?;
+        let mut remaining_vram_layers = match residency {
+            KvResidency::SplitWithVramIndexer { vram_layers } => vram_layers,
+            _ => 0,
         };
         let mut layers = Vec::with_capacity(layout.layers.len());
         let mut layer_strides = Vec::with_capacity(layout.layers.len());
@@ -310,9 +305,14 @@ impl PagedKvPool {
                     } else {
                         total_tokens
                     };
+                    let (data_arena, indexer_arena) = match pinned_kv_arena.as_mut() {
+                        Some(host) if remaining_vram_layers == 0 => (host, Some(&mut kv_arena)),
+                        _ => (&mut kv_arena, None),
+                    };
+                    remaining_vram_layers = remaining_vram_layers.saturating_sub(1);
                     let kv_layer = alloc_paged_kv_layer(
-                        &mut kv_arena,
-                        idx_arena.as_mut(),
+                        data_arena,
+                        indexer_arena,
                         total_tokens,
                         idx_entries,
                         spec.kv_heads as usize,
@@ -336,8 +336,7 @@ impl PagedKvPool {
 
         Ok(Self {
             kv_arena,
-            idx_arena,
-            residency,
+            pinned_kv_arena,
             total_blocks,
             layers,
             layer_strides,
@@ -350,20 +349,14 @@ impl PagedKvPool {
 
     /// Bytes occupied in VRAM (or unified memory on Spark). Excludes pinned host KV pages.
     pub fn vram_used_bytes(&self) -> usize {
-        match self.residency {
-            KvResidency::Vram | KvResidency::Unified => self.kv_arena.used_bytes(),
-            KvResidency::PinnedHostWithVramIndexer => {
-                self.idx_arena.as_ref().map_or(0, StateArena::used_bytes)
-            }
-        }
+        self.kv_arena.used_bytes()
     }
 
-    /// Bytes occupied in pinned host RAM when `PinnedHostWithVramIndexer` is active.
+    /// Bytes occupied by K/V pages in pinned host RAM.
     pub fn pinned_host_used_bytes(&self) -> usize {
-        match self.residency {
-            KvResidency::PinnedHostWithVramIndexer => self.kv_arena.used_bytes(),
-            KvResidency::Vram | KvResidency::Unified => 0,
-        }
+        self.pinned_kv_arena
+            .as_ref()
+            .map_or(0, StateArena::used_bytes)
     }
 
     pub fn used_bytes(&self) -> usize {
@@ -1296,57 +1289,73 @@ fn paged_kv_layer_split_bytes(
     (kv_total, align_up(idx))
 }
 
-fn paged_kv_pool_split_arena_bytes(
-    config: &ModelConfig,
-    total_blocks: usize,
-    kv_precision: KvPrecision,
-    compressed_indexer: bool,
-) -> (usize, usize) {
-    let total_tokens = total_blocks.max(1) * KV_PAGE_TOKENS;
-    let layout = config.state_layout();
-    let mut kv_total = 0usize;
-    let mut idx_total = 0usize;
-    for (layer_idx, layer) in layout.layers.iter().enumerate() {
-        if let HybridLayerState::PagedKv(spec) = layer {
-            let idx_entries = if compressed_indexer {
-                match &config.layers[layer_idx].mixer {
-                    ion_model::MixerSpec::SparseAttention { indexer, .. }
-                        if indexer.block_tokens > 1 =>
-                    {
-                        total_tokens / indexer.block_tokens as usize
-                    }
-                    _ => total_tokens,
-                }
-            } else {
-                total_tokens
-            };
-            let (kv_b, idx_b) = paged_kv_layer_split_bytes(
-                total_tokens,
-                idx_entries,
-                spec.kv_heads as usize,
-                spec.head_dim as usize,
-                spec.indexer_key_dim as usize,
-                kv_precision,
-            );
-            kv_total += kv_b;
-            idx_total += idx_b;
-        }
-    }
-    (
-        (kv_total + 16 * ALIGN).max(ALIGN),
-        (idx_total + 16 * ALIGN).max(ALIGN),
-    )
+#[derive(Clone, Debug)]
+struct PagedKvMemoryLayout {
+    /// Aligned K/V and scale bytes for the first N QSA layers, starting with zero.
+    kv_prefix_bytes: Vec<usize>,
+    indexer_bytes: usize,
 }
 
-fn paged_kv_pool_arena_bytes(
-    config: &ModelConfig,
-    total_blocks: usize,
-    kv_precision: KvPrecision,
-    compressed_indexer: bool,
-) -> usize {
-    let (kv_b, idx_b) =
-        paged_kv_pool_split_arena_bytes(config, total_blocks, kv_precision, compressed_indexer);
-    kv_b + idx_b
+impl PagedKvMemoryLayout {
+    fn compute(
+        config: &ModelConfig,
+        total_blocks: usize,
+        kv_precision: KvPrecision,
+        compressed_indexer: bool,
+    ) -> Self {
+        let total_tokens = total_blocks.max(1) * KV_PAGE_TOKENS;
+        let layout = config.state_layout();
+        let mut kv_prefix_bytes = vec![0];
+        let mut kv_total = 0;
+        let mut indexer_bytes = 0;
+        for (layer_idx, layer) in layout.layers.iter().enumerate() {
+            if let HybridLayerState::PagedKv(spec) = layer {
+                let idx_entries = if compressed_indexer {
+                    match &config.layers[layer_idx].mixer {
+                        ion_model::MixerSpec::SparseAttention { indexer, .. }
+                            if indexer.block_tokens > 1 =>
+                        {
+                            total_tokens / indexer.block_tokens as usize
+                        }
+                        _ => total_tokens,
+                    }
+                } else {
+                    total_tokens
+                };
+                let (kv_b, idx_b) = paged_kv_layer_split_bytes(
+                    total_tokens,
+                    idx_entries,
+                    spec.kv_heads as usize,
+                    spec.head_dim as usize,
+                    spec.indexer_key_dim as usize,
+                    kv_precision,
+                );
+                kv_total += kv_b;
+                kv_prefix_bytes.push(kv_total);
+                indexer_bytes += idx_b;
+            }
+        }
+        Self {
+            kv_prefix_bytes,
+            indexer_bytes,
+        }
+    }
+
+    fn arena_bytes(&self, residency: KvResidency) -> (usize, usize) {
+        const POOL_PADDING: usize = 16 * ALIGN;
+        let total_kv_bytes = self.kv_prefix_bytes[self.kv_prefix_bytes.len() - 1];
+        let device_kv_bytes = match residency {
+            KvResidency::Vram | KvResidency::Unified => {
+                return (total_kv_bytes + self.indexer_bytes + 2 * POOL_PADDING, 0);
+            }
+            KvResidency::PinnedHostWithVramIndexer => 0,
+            KvResidency::SplitWithVramIndexer { vram_layers } => self.kv_prefix_bytes[vram_layers],
+        };
+        (
+            device_kv_bytes + self.indexer_bytes + POOL_PADDING,
+            total_kv_bytes - device_kv_bytes + POOL_PADDING,
+        )
+    }
 }
 
 fn mtp_kv_pool_arena_bytes(

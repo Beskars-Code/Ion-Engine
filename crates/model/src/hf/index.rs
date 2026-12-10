@@ -3,6 +3,7 @@ use std::fs;
 
 use super::dir::ModelDir;
 use super::safetensors::{SafetensorsFile, TensorInfo};
+use crate::Dtype;
 use crate::arch::{Architecture, WeightClass};
 use crate::error::{ModelError, Result};
 
@@ -83,6 +84,10 @@ pub struct WeightInventory {
     /// True when QSA layers use the official fused compressed-key indexer
     /// (`indexer.index_qk_proj.weight`), allowing 4-token pre-compressed indexer keys.
     pub has_official_qsa_indexer: bool,
+    /// Total bytes of BF16 `[256, 8192]` / `[8192, 256]` HyperConnections weights
+    /// (`input_mix_weight_down.weight` / `input_mix_weight_up.weight`) eligible for
+    /// load-time FP8 Block-128 quantization.
+    pub bf16_hyperconn_bytes: u64,
 }
 
 impl WeightInventory {
@@ -90,6 +95,7 @@ impl WeightInventory {
         let mut bytes = BTreeMap::new();
         let mut has_official_mtp = false;
         let mut has_official_qsa_indexer = false;
+        let mut bf16_hyperconn_bytes = 0u64;
         for (name, info) in index.iter() {
             *bytes.entry(architecture.classify_tensor(name)).or_default() += info.bytes() as u64;
             if name == "mtp.pre_fc_norm_embedding.weight"
@@ -100,11 +106,21 @@ impl WeightInventory {
             if name.ends_with(".indexer.index_qk_proj.weight") {
                 has_official_qsa_indexer = true;
             }
+            if info.dtype == Dtype::Bf16
+                && !name.starts_with("mtp")
+                && !name.contains(".mtp.")
+                && (name.ends_with(".input_mix_weight_down.weight")
+                    || name.ends_with(".input_mix_weight_up.weight"))
+                && matches!(info.shape.as_slice(), [256, 8192] | [8192, 256])
+            {
+                bf16_hyperconn_bytes += info.bytes() as u64;
+            }
         }
         Self {
             bytes,
             has_official_mtp,
             has_official_qsa_indexer,
+            bf16_hyperconn_bytes,
         }
     }
 

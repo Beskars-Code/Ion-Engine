@@ -7,6 +7,7 @@ pub struct ServerMetrics {
     requests_total: AtomicU64,
     active_requests: AtomicU64,
     active_batch_size: AtomicU64,
+    prefill_tokens_total: AtomicU64,
     prompt_tokens_total: AtomicU64,
     generated_tokens_total: AtomicU64,
     prefix_cache_hits_total: AtomicU64,
@@ -22,6 +23,7 @@ impl ServerMetrics {
             requests_total: AtomicU64::new(0),
             active_requests: AtomicU64::new(0),
             active_batch_size: AtomicU64::new(0),
+            prefill_tokens_total: AtomicU64::new(0),
             prompt_tokens_total: AtomicU64::new(0),
             generated_tokens_total: AtomicU64::new(0),
             prefix_cache_hits_total: AtomicU64::new(0),
@@ -64,6 +66,11 @@ impl ServerMetrics {
         self.active_requests.fetch_sub(1, Ordering::Relaxed);
     }
 
+    pub fn record_prefill(&self, tokens: u64) {
+        self.prefill_tokens_total
+            .fetch_add(tokens, Ordering::Relaxed);
+    }
+
     pub fn update_cache_metrics(
         &self,
         prefix_hits: u64,
@@ -84,6 +91,7 @@ impl ServerMetrics {
         snap.requests_total = self.requests_total.load(Ordering::Relaxed);
         snap.active_requests = self.active_requests.load(Ordering::Relaxed);
         snap.active_batch_size = self.active_batch_size.load(Ordering::Relaxed);
+        snap.prefill_tokens_total = self.prefill_tokens_total.load(Ordering::Relaxed);
         snap.prompt_tokens_total = self.prompt_tokens_total.load(Ordering::Relaxed);
         snap.generated_tokens_total = self.generated_tokens_total.load(Ordering::Relaxed);
         snap.prefix_cache_hits_total = self.prefix_cache_hits_total.load(Ordering::Relaxed);
@@ -99,6 +107,7 @@ impl ServerMetrics {
         let reqs = self.requests_total.load(Ordering::Relaxed);
         let active = self.active_requests.load(Ordering::Relaxed);
         let batch = self.active_batch_size.load(Ordering::Relaxed);
+        let prefill = self.prefill_tokens_total.load(Ordering::Relaxed);
         let prompt = self.prompt_tokens_total.load(Ordering::Relaxed);
         let generated = self.generated_tokens_total.load(Ordering::Relaxed);
         let prefix_hits = self.prefix_cache_hits_total.load(Ordering::Relaxed);
@@ -127,6 +136,13 @@ impl ServerMetrics {
         );
         let _ = writeln!(out, "# TYPE ion_active_batch_size gauge");
         let _ = writeln!(out, "ion_active_batch_size {batch}");
+
+        let _ = writeln!(
+            out,
+            "# HELP ion_prefill_tokens_total Uncached prompt tokens processed, including in-flight requests."
+        );
+        let _ = writeln!(out, "# TYPE ion_prefill_tokens_total counter");
+        let _ = writeln!(out, "ion_prefill_tokens_total {prefill}");
 
         let _ = writeln!(
             out,

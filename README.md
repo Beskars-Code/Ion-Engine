@@ -2,20 +2,23 @@
 
 A from-scratch LLM inference engine in Rust and CUDA. No Candle, no PyTorch, no libtorch, no llama.cpp: the CUDA boundary is hand-written `extern "C"` against the Driver API and cuBLASLt, and every hot kernel is a custom `.cu` file compiled by `nvcc`.
 
-Start the local server, then chat or benchmark against it:
+Build Ion, start the local server, then run chat or benchmarks in a second terminal.
 
 ```sh
-ion serve Z:/models/qwen4-35b-a3b/ion-w2rco-1m --draft-model Z:/models/qwen4-35b-a3b/draft-dflash2-nvfp4 --context 1048576 --max-batch 1 --preload-ple --spec-accept-threshold 0.25
-ion chat                              # interactive terminal UI with live telemetry
-ion bench --representative            # five independent mixed chat prompts
-ion bench --human-eval --body-only    # 164 single-stream Python coding tasks
+cargo build --release
+./target/release/ion serve Z:/models/qwen4-35b-a3b/ion-w2rco-1m --draft-model Z:/models/qwen4-35b-a3b/draft-dflash2-nvfp4 --context 524288 --max-batch 1 --preload-ple --spec-accept-threshold 0.20 --vram-budget-mib 15550
+./target/release/ion chat                              # interactive terminal UI with live telemetry
+./target/release/ion bench --representative            # five independent mixed chat prompts
+./target/release/ion bench --human-eval --body-only    # 164 single-stream Python coding tasks
 ```
 
 For Qwen4 DFlash2 decoding, Ion verifies a dynamic `M=16` beam tree in one captured CUDA Graph (`SamDraftSource` + DFlash2 proposals) with exact lossless verification by default. Optional tuning knobs default to `0.0` (exact): `--spec-accept-threshold <f32>` enables ratio-to-mode typical acceptance (for example `0.25`), `--router-threshold <f32>` enables adaptive MoE expert pruning, and `--dflash-stochastic-proposals` samples drafter proposals from its 16 candidates.
 
-> **Status:** M0 through M5, Stages 1-3, and native **1,048,576-token (1M)** context on a single 16 GB RTX 5080 (`sm_120`) are implemented and verified (`ion verify`, `compute-sanitizer --tool memcheck` 0 errors at 1M context, and 10.7K / 21.3K needle retrieval). In live head-to-head RTX 5080 benchmarks on identical prompts, Ion at **1M context** runs **1.84x - 2.19x faster** than `llama.cpp b13104` CUDA 13.5 on ISTA-DASLab `GSQ-RCO IQ2_S` and Unsloth `UD-IQ2_XS` at 32K context (`362.0` sampled / `393.7` greedy / `485.4` HumanEval-20 tok/s vs `174.5 - 196.7` sampled / `225.7 - 236.5` greedy / `221.2 - 231.5` HE-20). DGX Spark (`sm_121a`) hardware runs await Spark hardware ([benchmarks](docs/benchmarks.md), [roadmap](docs/roadmap.md)).
+The command above targets a 16 GB RTX 5080 with a 524,288-token window (use `--vram-budget-mib 13950` on a desktop with ~2 GiB OS VRAM active for 5/10 KV layers in VRAM, or `15550` when the GPU is idle). At 524,288 tokens with 5/10 KV layers in VRAM (`13.12 GiB` GPU allocation after load-time FP8 HyperConnections and `SharedDequantGemm`), `ion-w2rco-1m` + `draft-dflash2-nvfp4` reaches **419.5 pooled / 428.3 median tok/s** on mixed sampled chat (`28.1 ms` median TTFT), **599.9 pooled / 617.4 median decode tok/s** (`438.4` E2E tok/s, **136/164 passed**, peak `760.5 tok/s`) on full WASI HumanEval-164, **9.86 ms/step** per 16-node speculative tree step (`nsys`), and **5,507 - 5,888 in_tok/s** (`347.82 - 371.91 ms` for 2,048 tokens, **13.64x** faster than prior prefill; `4,448 in_tok/s` at 18,060 tokens in 64K ctx). Ion also supports a 1,048,576-token allocation. [RTX 5080 measurements](docs/benchmarks.md#single-stream-chat-at-524288-tokens)
 
-## Latest RTX 5080 benchmarks (Qwen4-35B-A3B)
+M0 through M5 and Stages 1 through 3 are implemented. On the RTX 5080, `compute-sanitizer` reported zero errors with the 1M window configured. DGX Spark hardware measurements are pending. [Verification](docs/benchmarks.md#1m-context-architecture-and-verification) · [Roadmap](docs/roadmap.md)
+
+## RTX 5080 head-to-head benchmarks (Qwen4-35B-A3B)
 
 Measured back-to-back on one 16 GB RTX 5080 (Windows WDDM, CUDA 13.5, `~2.2-2.4 GiB` desktop VRAM active). Full methodology, 1M needle checks, and profiling commands live in [docs/benchmarks.md](docs/benchmarks.md).
 
@@ -24,8 +27,10 @@ Measured back-to-back on one 16 GB RTX 5080 (Windows WDDM, CUDA 13.5, `~2.2-2.4 
 | **Ion `qwen4-35b-a3b/ion-w2fast-1m`** (`DFlash2 M=16`, `t=0.25`) | **1,048,576** | **13.67 GiB** | **362.0 / 352.5 tok/s** | 391.9 / **363.8 tok/s** | **16/20**, **485.4 tok/s** | 11/12, 1/4 |
 | **Ion `qwen4-35b-a3b/ion-w2rco-1m`** (`DFlash2 M=16`, `t=0.25`) | **1,048,576** | **14.18 GiB** | 287.3 / 296.6 tok/s (`311.7` idle) | **393.7** / 357.4 tok/s (`404.5` idle) | 15/20, 483.8 tok/s | **11/12, 3/4** |
 | **Ion `qwen4-35b-a3b/ion-iq3`** (DASLab `IQ3_XXS`, `DFlash2 M=16`) | 4,096 | 15.25 GiB | 152.9 / 151.0 tok/s (`230.2` idle) | 208.1 / 188.5 tok/s | **17/20**, 269.6 tok/s (`442.9` idle) | **11/12, 3/4** |
-| `llama.cpp b13104` + ISTA-DASLab `GSQ-RCO IQ2_S` (MTP) | 32,768 | 14.29 GiB | 196.7 / 185.6 tok/s | 236.5 / 210.4 tok/s | **16/20**, 231.5 tok/s | **12/12, 4/4** |
-| `llama.cpp b13104` + Unsloth `UD-IQ2_XS` (MTP) | 32,768 | 14.6 GiB | 174.5 / 167.0 tok/s | 225.7 / 207.9 tok/s | **16/20**, 221.2 tok/s | 11/12, 3/4 |
+| `llama.cpp b13104` + ISTA-DASLab `GSQ-RCO IQ2_S` (MTP) | 32,768 | 14.29 GiB | 196.7 / 185.6 tok/s | 236.5 / 210.4 tok/s | **16/20**, 231.5 tok/s | Unmeasured in original run |
+| `llama.cpp b13104` + Unsloth `UD-IQ2_XS` (MTP) | 32,768 | 14.6 GiB | 174.5 / 167.0 tok/s | 225.7 / 207.9 tok/s | **16/20**, 221.2 tok/s | Unmeasured in original run |
+
+The original DASLab 16/16 used DFlash2. For repeat runs, the two individual misses, and results from smaller native checkpoints, see the [quality and compression measurements](docs/benchmarks.md#quality-and-compression-on-rtx-5080).
 
 ## Model naming convention
 
@@ -89,7 +94,7 @@ Requirements: Rust 1.85+, an NVIDIA driver, and a CUDA toolkit whose `nvcc --lis
 cargo build --release
 ./target/release/ion info
 ./target/release/ion verify target/official-qwen4-fp8 --reference target/dumps/official-qwen4-fp8 --speculate 3
-./target/release/ion serve Z:/models/qwen4-35b-a3b/ion-w2rco-1m --draft-model Z:/models/qwen4-35b-a3b/draft-dflash2-nvfp4 --context 1048576 --max-batch 1 --preload-ple --spec-accept-threshold 0.25
+./target/release/ion serve Z:/models/qwen4-35b-a3b/ion-w2rco-1m --draft-model Z:/models/qwen4-35b-a3b/draft-dflash2-nvfp4 --context 524288 --max-batch 1 --preload-ple --spec-accept-threshold 0.20 --vram-budget-mib 15550
 ./target/release/ion chat
 ```
 

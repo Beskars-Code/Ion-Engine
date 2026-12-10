@@ -1,6 +1,6 @@
 //! Human-readable output shared by commands.
 
-use ion_engine::ExecutionPlan;
+use ion_engine::{ExecutionPlan, KvResidency};
 
 use crate::session::Session;
 
@@ -45,7 +45,16 @@ fn print_plan(plan: &ExecutionPlan) {
         size(experts.resident_bytes),
         size(experts.offloaded_bytes)
     );
-    if plan.kv_host_pinned_bytes > 0 {
+    if let KvResidency::SplitWithVramIndexer { vram_layers } = plan.kv_residency {
+        println!(
+            "  caches           {} KV ({:?}, PinnedHost) + {} VRAM ({} KV layers and indexers), {} recurrent state",
+            size(plan.kv_host_pinned_bytes),
+            plan.kv_precision,
+            size(plan.kv_cache_bytes),
+            vram_layers,
+            size(plan.recurrent_state_bytes)
+        );
+    } else if plan.kv_host_pinned_bytes > 0 {
         let idx_tag = if plan.compressed_indexer {
             "compressed VRAM indexer"
         } else {

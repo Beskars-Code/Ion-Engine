@@ -25,9 +25,8 @@ from pack_qwen4_iq_experts import (
     SHARD,
     TYPES,
     copy_range,
-    link_or_copy,
-    read_header,
     save,
+    verify_digest,
     write_header,
 )
 from pack_qwen4_w3_experts import EXPERTS, HIDDEN, INTERMEDIATE, LAYERS, prepare_dense
@@ -109,8 +108,8 @@ def read_gguf_tensors(path):
     return data_offset, tensors
 
 
-def inspect_gguf_layers(gguf_path):
-    """Return per-layer `(gate_up, down)` GGML IQ metadata from a Qwen4 GGUF file."""
+def inspect_gguf_layers(gguf_path, *, allow_mixed_gate_up=False):
+    """Return per-layer GGML IQ layouts for the routed projections."""
     data_offset, tensors = read_gguf_tensors(gguf_path)
     layers = []
     for l in range(LAYERS):
@@ -140,20 +139,21 @@ def inspect_gguf_layers(gguf_path):
             gu_type_name, gu_block = TYPES[gu_type]
             if gu_dims != [HIDDEN, 2 * INTERMEDIATE, EXPERTS]:
                 raise ValueError(f"Unexpected shape {gu_dims} for `{fused_name}`")
+            up_type_name, up_block = gu_type_name, gu_block
             gu_source = ("fused", data_offset + gu_off)
         elif gate_name in tensors and up_name in tensors:
             g_dims, g_type, g_off = tensors[gate_name]
             u_dims, u_type, u_off = tensors[up_name]
-            if g_type != u_type:
-                raise ValueError(
-                    f"Layer {l} has mismatched gate ({g_type}) and up ({u_type}) GGML types"
-                )
-            if g_type not in TYPES:
-                raise ValueError(
-                    f"Unsupported GGML type {g_type} on `{gate_name}`; "
-                    f"Ion IQ kernels support {sorted(TYPES.values())}"
-                )
+            if not allow_mixed_gate_up and g_type != u_type:
+                raise ValueError(f"Layer {l} has mismatched gate ({g_type}) and up ({u_type}) GGML types")
+            for name, ggml_type in ((gate_name, g_type), (up_name, u_type)):
+                if ggml_type not in TYPES:
+                    raise ValueError(
+                        f"Unsupported GGML type {ggml_type} on `{name}`; "
+                        f"Ion IQ kernels support {sorted(TYPES.values())}"
+                    )
             gu_type_name, gu_block = TYPES[g_type]
+            up_type_name, up_block = TYPES[u_type]
             if g_dims != [HIDDEN, INTERMEDIATE, EXPERTS] or u_dims != [HIDDEN, INTERMEDIATE, EXPERTS]:
                 raise ValueError(f"Unexpected gate/up shapes {g_dims} / {u_dims} on layer {l}")
             gu_source = ("split", data_offset + g_off, data_offset + u_off)
@@ -164,8 +164,10 @@ def inspect_gguf_layers(gguf_path):
             {
                 "layer": l,
                 "gate_up": gu_type_name,
+                "up": up_type_name,
                 "down": down_type_name,
                 "gu_row_bytes": (HIDDEN // 256) * gu_block,
+                "up_row_bytes": (HIDDEN // 256) * up_block,
                 "down_row_bytes": (INTERMEDIATE // 256) * down_block,
                 "gu_source": gu_source,
                 "down_offset": data_offset + down_off,
@@ -177,21 +179,27 @@ def inspect_gguf_layers(gguf_path):
 def convert(base_dir, gguf_path, dest_dir, decode_activations="q8_1"):
     if dest_dir.exists():
         raise ValueError(f"Destination already exists: {dest_dir}")
-    layers = inspect_gguf_layers(gguf_path)
+    layers = inspect_gguf_layers(gguf_path, allow_mixed_gate_up=True)
 
     header = {"__metadata__": {"format": "ion-ggml-routed-v1", "source_gguf": gguf_path.name}}
     layer_formats = []
     offset = 0
     for info in layers:
         l = info["layer"]
-        layer_formats.append({"gate_up": info["gate_up"], "down": info["down"]})
-        gu_size = EXPERTS * (2 * INTERMEDIATE) * info["gu_row_bytes"]
+        formats = {"gate_up": info["gate_up"], "down": info["down"]}
+        gu_expert_bytes = INTERMEDIATE * (info["gu_row_bytes"] + info["up_row_bytes"])
+        gu_shape = [EXPERTS, 2 * INTERMEDIATE, info["gu_row_bytes"]]
+        if info["up"] != info["gate_up"]:
+            formats["up"] = info["up"]
+            gu_shape = [EXPERTS, gu_expert_bytes]
+        layer_formats.append(formats)
+        gu_size = EXPERTS * gu_expert_bytes
         dn_size = EXPERTS * HIDDEN * info["down_row_bytes"]
         gu_name = f"model.language_model.layers.{l}.mlp.experts.gate_up_proj.ggml_blocks"
         dn_name = f"model.language_model.layers.{l}.mlp.experts.down_proj.ggml_blocks"
         header[gu_name] = {
             "dtype": "U8",
-            "shape": [EXPERTS, 2 * INTERMEDIATE, info["gu_row_bytes"]],
+            "shape": gu_shape,
             "data_offsets": [offset, offset + gu_size],
         }
         offset += gu_size
@@ -214,7 +222,7 @@ def convert(base_dir, gguf_path, dest_dir, decode_activations="q8_1"):
     config["ion_routed_experts"] = {
         "version": 1,
         "encoding": "ggml_blocks",
-        "block_values": 256,
+        "group_size": 256,
         "decode_activations": decode_activations,
         "layer_formats": layer_formats,
     }
@@ -228,22 +236,25 @@ def convert(base_dir, gguf_path, dest_dir, decode_activations="q8_1"):
         with gguf_path.open("rb") as src, (stage / SHARD).open("xb") as out:
             write_header(out, header)
             for info in layers:
-                gu_expert_bytes = (2 * INTERMEDIATE) * info["gu_row_bytes"]
-                half_expert_bytes = INTERMEDIATE * info["gu_row_bytes"]
+                gate_expert_bytes = INTERMEDIATE * info["gu_row_bytes"]
+                up_expert_bytes = INTERMEDIATE * info["up_row_bytes"]
                 dn_expert_bytes = HIDDEN * info["down_row_bytes"]
                 if info["gu_source"][0] == "fused":
                     base = info["gu_source"][1]
-                    copy_range(src, out, base, EXPERTS * gu_expert_bytes, digest)
+                    copy_range(src, out, base, EXPERTS * (gate_expert_bytes + up_expert_bytes), digest)
                 else:
-                    g_base, u_base = info["gu_source"][1], info["gu_source"][2]
-                    for e in range(EXPERTS):
-                        copy_range(src, out, g_base + e * half_expert_bytes, half_expert_bytes, digest)
-                        copy_range(src, out, u_base + e * half_expert_bytes, half_expert_bytes, digest)
+                    _, g_base, u_base = info["gu_source"]
+                    for expert in range(EXPERTS):
+                        copy_range(src, out, g_base + expert * gate_expert_bytes, gate_expert_bytes, digest)
+                        copy_range(src, out, u_base + expert * up_expert_bytes, up_expert_bytes, digest)
                 copy_range(src, out, info["down_offset"], EXPERTS * dn_expert_bytes, digest)
                 print(
-                    f"Layer {info['layer'] + 1:2d}/{LAYERS} [{info['gate_up']}/{info['down']}] copied",
+                    f"Layer {info['layer'] + 1:2d}/{LAYERS} "
+                    f"[{info['gate_up']}/{info['up']}/{info['down']}] copied",
                     flush=True,
                 )
+        routed_sha256 = digest.hexdigest()
+        verify_digest(stage / SHARD, routed_sha256)
 
         # Replace any prior routed expert mappings with the new GGML IQ tensors.
         for key in list(index["weight_map"].keys()):
@@ -265,9 +276,10 @@ def convert(base_dir, gguf_path, dest_dir, decode_activations="q8_1"):
                 "format": "ION_GGML_IQ_FROM_GGUF",
                 "source_gguf": gguf_path.name,
                 "base_source": base_dir.name,
+                "imported_weights": "routed_experts_only",
                 "decode_activations": decode_activations,
                 "routed_weight_bytes": offset,
-                "routed_sha256": digest.hexdigest(),
+                "routed_sha256": routed_sha256,
                 "layer_formats": layer_formats,
             },
         )
@@ -283,14 +295,18 @@ def main():
     ns = p.parse_args()
     if ns.inspect:
         gguf = Path(ns.args[0])
-        layers = inspect_gguf_layers(gguf)
+        layers = inspect_gguf_layers(gguf, allow_mixed_gate_up=True)
         total = sum(
-            EXPERTS * (2 * INTERMEDIATE * i["gu_row_bytes"] + HIDDEN * i["down_row_bytes"])
+            EXPERTS * (INTERMEDIATE * (i["gu_row_bytes"] + i["up_row_bytes"])
+                       + HIDDEN * i["down_row_bytes"])
             for i in layers
         )
         print(f"GGUF routed bank: {gguf.name} -> {total / (1 << 30):.2f} GiB")
         for i in layers:
-            print(f"  L{i['layer']:02d}: gate_up={i['gate_up']:8s} down={i['down']:8s}")
+            gate_up = f"gate_up={i['gate_up']:8s}"
+            if i["up"] != i["gate_up"]:
+                gate_up = f"gate={i['gate_up']:8s} up={i['up']:8s}"
+            print(f"  L{i['layer']:02d}: {gate_up} down={i['down']:8s}")
         return
     if len(ns.args) != 3:
         p.error("Expected <base_dir> <gguf> <dest_dir> (or --inspect <gguf>)")

@@ -16,7 +16,7 @@ from pathlib import Path
 
 
 TYPES = {16: ("IQ2_XXS", 66), 17: ("IQ2_XS", 74), 18: ("IQ3_XXS", 98),
-         21: ("IQ3_S", 110), 22: ("IQ2_S", 82), 29: ("IQ1_M", 56)}
+         19: ("IQ1_S", 50), 21: ("IQ3_S", 110), 22: ("IQ2_S", 82), 29: ("IQ1_M", 56)}
 ROUTED = re.compile(r"model\.language_model\.layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate|up|down)_proj\.(weight_packed|weight_scale|weight_global_scale|input_global_scale)")
 SHARD = "ion-routed-experts.safetensors"
 INDEX = "model.safetensors.index.json"

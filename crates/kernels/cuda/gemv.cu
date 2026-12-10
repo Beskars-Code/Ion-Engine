@@ -361,6 +361,164 @@ extern "C" __global__ void ion_bf16_gemm_small_m(
     bf16_gemm_small_m_row<8u>(w, x, y, row, tok0, m, n, k);
 }
 
+// Single-wave BF16 Tensor-Core GEMM (`M in 5..=16`, `K % 16 == 0`, 16B-aligned W & X)
+// with lock-free self-zeroing split-K so narrow matrices (`hc_down` N=256, `router` N=256,
+// `in_proj_ab` N=64) saturate all 84 RTX 5080 SMs in one CUDA-Graph-safe launch.
+// Grid: (n_tiles, split_k, 1), Block: (128, 1, 1) (4 warps/CTA).
+static __device__ __forceinline__ void bf16_mma16_tile(
+    const __nv_bfloat16* __restrict__ w,
+    const __nv_bfloat16* __restrict__ x,
+    __nv_bfloat16* __restrict__ y,
+    uint32_t row0,
+    uint32_t m,
+    uint32_t n,
+    uint32_t k,
+    uint32_t split_k,
+    float* __restrict__ splitk_buf,
+    uint32_t* __restrict__ splitk_cnt
+) {
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t slice = threadIdx.x >> 5;
+    const uint32_t grp = lane >> 2;
+    const uint32_t pair = lane & 3u;
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint32_t k32 = k >> 5;
+    const uint32_t tiles_per_split = (k32 + split_k - 1u) / split_k;
+    const uint32_t kt_start = blockIdx.y * tiles_per_split;
+    const uint32_t kt_end = (kt_start + tiles_per_split < k32) ? (kt_start + tiles_per_split) : k32;
+
+    const uint32_t w_row = row0 + grp;
+    const bool valid_w = w_row < n;
+    const bool valid_m0 = grp < m;
+    const bool valid_m1 = (grp + 8u) < m;
+
+    const __nv_bfloat16* w_ptr = valid_w ? (w + static_cast<size_t>(w_row) * k) : nullptr;
+    const __nv_bfloat16* x_ptr0 = valid_m0 ? (x + static_cast<size_t>(grp) * k) : nullptr;
+    const __nv_bfloat16* x_ptr1 = valid_m1 ? (x + static_cast<size_t>(grp + 8u) * k) : nullptr;
+
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    for (uint32_t kt = kt_start + slice; kt < kt_end; kt += 4u) {
+        const uint32_t col = (kt << 5) + (pair << 3);
+        const uint4 x0 = valid_m0
+            ? *reinterpret_cast<const uint4*>(x_ptr0 + col)
+            : make_uint4(0u, 0u, 0u, 0u);
+        const uint4 x1 = valid_m1
+            ? *reinterpret_cast<const uint4*>(x_ptr1 + col)
+            : make_uint4(0u, 0u, 0u, 0u);
+        const uint4 w0 = valid_w
+            ? *reinterpret_cast<const uint4*>(w_ptr + col)
+            : make_uint4(0u, 0u, 0u, 0u);
+        asm volatile(
+            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+            : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+            : "r"(x0.x), "r"(x1.x), "r"(x0.y), "r"(x1.y), "r"(w0.x), "r"(w0.y)
+        );
+        asm volatile(
+            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+            : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+            : "r"(x0.z), "r"(x1.z), "r"(x0.w), "r"(x1.w), "r"(w0.z), "r"(w0.w)
+        );
+    }
+
+    __shared__ float s_part[4][4][32];
+    if (slice != 0u) {
+        s_part[slice][0][lane] = d0;
+        s_part[slice][1][lane] = d1;
+        s_part[slice][2][lane] = d2;
+        s_part[slice][3][lane] = d3;
+    }
+    __syncthreads();
+    if (slice != 0u) return;
+
+    d0 += s_part[1][0][lane] + s_part[2][0][lane] + s_part[3][0][lane];
+    d1 += s_part[1][1][lane] + s_part[2][1][lane] + s_part[3][1][lane];
+    d2 += s_part[1][2][lane] + s_part[2][2][lane] + s_part[3][2][lane];
+    d3 += s_part[1][3][lane] + s_part[2][3][lane] + s_part[3][3][lane];
+
+    if (split_k > 1u) {
+        // Deterministic lock-free split-K: each split writes one coalesced 128-bit `float4`
+        // per lane into its dedicated slot (zero float atomicAdd contention and zero buffer
+        // zeroing), fences to L2, increments the tile arrival counter with GPU acq_rel
+        // semantics, and the last CTA sums splits in exact 0..split_k-1 order via `__ldcg`.
+        float4* tile_base = reinterpret_cast<float4*>(splitk_buf)
+            + static_cast<size_t>(blockIdx.x) * 512u;
+        asm volatile("st.global.cg.v4.f32 [%0], {%1, %2, %3, %4};"
+                     :: "l"(&tile_base[static_cast<size_t>(blockIdx.y) * 32u + lane]),
+                        "f"(d0), "f"(d1), "f"(d2), "f"(d3)
+                     : "memory");
+        __threadfence();
+        __syncwarp();
+        uint32_t is_last = 0u;
+        if (lane == 0u) {
+            uint32_t prev;
+            asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
+                         : "=r"(prev)
+                         : "l"(&splitk_cnt[blockIdx.x])
+                         : "memory");
+            is_last = (prev + 1u == split_k) ? 1u : 0u;
+        }
+        is_last = __shfl_sync(0xffffffffu, is_last, 0);
+        if (!is_last) return;
+        __threadfence();
+        d0 = 0.0f;
+        d1 = 0.0f;
+        d2 = 0.0f;
+        d3 = 0.0f;
+        for (uint32_t s = 0u; s < split_k; ++s) {
+            const float4 v = __ldcg(&tile_base[static_cast<size_t>(s) * 32u + lane]);
+            d0 += v.x;
+            d1 += v.y;
+            d2 += v.z;
+            d3 += v.w;
+        }
+        __syncwarp();
+        if (lane == 0u) {
+            asm volatile("st.release.gpu.global.u32 [%0], 0;"
+                         :: "l"(&splitk_cnt[blockIdx.x])
+                         : "memory");
+        }
+    }
+
+    const uint32_t col0 = row0 + (pair << 1);
+    const uint32_t col1 = col0 + 1u;
+    if (valid_m0) {
+        if (col0 < n) y[static_cast<size_t>(grp) * n + col0] = __float2bfloat16(d0);
+        if (col1 < n) y[static_cast<size_t>(grp) * n + col1] = __float2bfloat16(d1);
+    }
+    if (valid_m1) {
+        if (col0 < n) y[static_cast<size_t>(grp + 8u) * n + col0] = __float2bfloat16(d2);
+        if (col1 < n) y[static_cast<size_t>(grp + 8u) * n + col1] = __float2bfloat16(d3);
+    }
+#else
+    if (blockIdx.y != 0u) return;
+    for (uint32_t r = 0u; r < 8u; ++r) {
+        uint32_t row = row0 + r;
+        if (row < n) {
+            bf16_gemm_small_m_row<16u>(w, x, y, row, 0u, m, n, k);
+        }
+    }
+#endif
+}
+
+extern "C" __global__ void ion_bf16_mma16(
+    const __nv_bfloat16* __restrict__ w,
+    const __nv_bfloat16* __restrict__ x,
+    __nv_bfloat16* __restrict__ y,
+    uint32_t m,
+    uint32_t n,
+    uint32_t k,
+    uint32_t split_k,
+    float* __restrict__ splitk_buf,
+    uint32_t* __restrict__ splitk_cnt
+) {
+    const uint32_t row0 = blockIdx.x * 8u;
+    if (row0 >= n) return;
+    bf16_mma16_tile(w, x, y, row0, m, n, k, split_k, splitk_buf, splitk_cnt);
+}
+
 // Co-launched pair of small-M BF16 projections sharing input `x`: executes narrow
 // projections (e.g. `hc_block_inject` N=4 or `shared.gate` N=1) concurrently in the
 // same wave as their wider sibling (`hc_in_down` or `moe.router`), hiding tail launches.
@@ -383,6 +541,33 @@ extern "C" __global__ void ion_bf16_gemm_small_m_pair(
         bf16_gemm_small_m_row<8u>(w1, x, y1, bid, tok0, m, n1, k);
     } else {
         bf16_gemm_small_m_row<8u>(w2, x, y2, bid - n1, tok0, m, n2, k);
+    }
+}
+
+// Tensor-core co-launched pair (`M in 5..=16`, `K % 16 == 0`, self-zeroing split-K).
+// Grid: (ceil(n1 / 8) + ceil(n2 / 8), split_k, 1), Block: (128, 1, 1).
+extern "C" __global__ void ion_bf16_mma16_pair(
+    const __nv_bfloat16* __restrict__ w1,
+    __nv_bfloat16* __restrict__ y1,
+    uint32_t n1,
+    const __nv_bfloat16* __restrict__ w2,
+    __nv_bfloat16* __restrict__ y2,
+    uint32_t n2,
+    const __nv_bfloat16* __restrict__ x,
+    uint32_t m,
+    uint32_t k,
+    uint32_t split_k,
+    float* __restrict__ splitk_buf,
+    uint32_t* __restrict__ splitk_cnt
+) {
+    const uint32_t n1_tiles = (n1 + 7u) >> 3;
+    const uint32_t n2_tiles = (n2 + 7u) >> 3;
+    const uint32_t tile = blockIdx.x;
+    if (tile >= n1_tiles + n2_tiles) return;
+    if (tile < n1_tiles) {
+        bf16_mma16_tile(w1, x, y1, tile * 8u, m, n1, k, split_k, splitk_buf, splitk_cnt);
+    } else {
+        bf16_mma16_tile(w2, x, y2, (tile - n1_tiles) * 8u, m, n2, k, split_k, splitk_buf, splitk_cnt);
     }
 }
 

@@ -13,7 +13,9 @@ use ion_hal::{
     CudaGraph, DevicePtr, Event, GraphCapture, MemoryBackend, Region, Stream, TieredHostOffload,
 };
 use ion_kernels::KernelOps;
-use ion_kernels::linear::{LinearBackend, LinearWeights, WeightFormat, backend_for};
+use ion_kernels::linear::{
+    LinearBackend, LinearWeights, SharedDequantGemm, WeightFormat, backend_for_shared,
+};
 use ion_kernels::ops::{
     DilatedConvArgs, GatedResidualMixArgs, GdnConvArgs, GdnDecodeArgs, GdnRecurrenceArgs,
     GdnRollbackArgs, GroupedRmsNormArgs, HeadNormRopeArgs, HyperConnAddArgs, KvAppendArgs,
@@ -32,10 +34,10 @@ use super::ple::{
 };
 use super::scratch::{
     ForwardScratch, LM_ARGMAX_BLOCKS, QSA_DECODE_SPLITS, QSA_INDEX_CHUNK, QSA_STAGE_ROWS,
-    QsaKvStage, kv_row_and_scale_bytes,
+    kv_row_and_scale_bytes,
 };
 use super::state::{
-    KvResidency, MtpKvPool, PagedKvLayer, PagedKvPool, RecurrentSnapshot, SequenceState,
+    MtpKvPool, PagedKvLayer, PagedKvPool, RecurrentSnapshot, SequenceState,
     SpeculativeRollbackRing, StateMemoryLayout,
 };
 use super::weights::{
@@ -57,20 +59,23 @@ const MTP_RNG_DOMAIN: u64 = 0xD6E8_FEB8_6659_FD93;
 /// caching initialized backends without duplicating format registration (F16).
 struct LinearDispatcher {
     backends: std::cell::RefCell<HashMap<WeightFormat, Box<dyn LinearBackend>>>,
+    shared_gemm: SharedDequantGemm,
     autotune:
         std::cell::RefCell<Option<(ion_hal::DeviceProfile, ion_kernels::autotune::AutotuneCache)>>,
 }
 
 impl LinearDispatcher {
     fn new(dense_fp4_residual_m8: bool) -> Result<Self> {
+        let shared_gemm = SharedDequantGemm::new();
         let mut backends = HashMap::<WeightFormat, Box<dyn LinearBackend>>::new();
         if dense_fp4_residual_m8 {
-            let nvfp4 = ion_kernels::linear::Nvfp4Gemv::with_residual_fp4()?;
+            let nvfp4 = ion_kernels::linear::Nvfp4Gemv::with_residual_fp4(shared_gemm.clone())?;
             nvfp4.warmup()?;
             backends.insert(WeightFormat::Nvfp4, Box::new(nvfp4));
         }
         Ok(Self {
             backends: std::cell::RefCell::new(backends),
+            shared_gemm,
             autotune: std::cell::RefCell::new(None),
         })
     }
@@ -96,7 +101,7 @@ impl LinearDispatcher {
     ) -> Result<()> {
         let mut map = self.backends.borrow_mut();
         if let std::collections::hash_map::Entry::Vacant(slot) = map.entry(weights.format) {
-            let backend = backend_for(weights.format);
+            let backend = backend_for_shared(weights.format, &self.shared_gemm);
             backend.warmup()?;
             if let Some((dev, cache)) = self.autotune.borrow().as_ref() {
                 backend.configure_autotune(dev, cache);
@@ -120,6 +125,22 @@ impl LinearDispatcher {
         tokens: usize,
     ) -> Result<()> {
         if w1.format != w2.format {
+            let handled = {
+                let mut map = self.backends.borrow_mut();
+                if let std::collections::hash_map::Entry::Vacant(slot) = map.entry(w1.format) {
+                    let backend = backend_for_shared(w1.format, &self.shared_gemm);
+                    backend.warmup()?;
+                    if let Some((dev, cache)) = self.autotune.borrow().as_ref() {
+                        backend.configure_autotune(dev, cache);
+                    }
+                    slot.insert(backend);
+                }
+                let backend = map.get(&w1.format).expect("inserted above");
+                unsafe { backend.try_forward_mixed_pair(stream, w1, y1, w2, y2, x, tokens)? }
+            };
+            if handled {
+                return Ok(());
+            }
             unsafe {
                 self.forward(stream, w1, x, y1, tokens)?;
                 return self.forward(stream, w2, x, y2, tokens);
@@ -127,7 +148,7 @@ impl LinearDispatcher {
         }
         let mut map = self.backends.borrow_mut();
         if let std::collections::hash_map::Entry::Vacant(slot) = map.entry(w1.format) {
-            let backend = backend_for(w1.format);
+            let backend = backend_for_shared(w1.format, &self.shared_gemm);
             backend.warmup()?;
             if let Some((dev, cache)) = self.autotune.borrow().as_ref() {
                 backend.configure_autotune(dev, cache);
@@ -160,7 +181,7 @@ impl LinearDispatcher {
         }
         let mut map = self.backends.borrow_mut();
         if let std::collections::hash_map::Entry::Vacant(slot) = map.entry(w1.format) {
-            let backend = backend_for(w1.format);
+            let backend = backend_for_shared(w1.format, &self.shared_gemm);
             backend.warmup()?;
             if let Some((dev, cache)) = self.autotune.borrow().as_ref() {
                 backend.configure_autotune(dev, cache);
@@ -234,24 +255,28 @@ impl PleAsyncRing {
 }
 
 /// Pinned host staging for non-blocking async HtoD of decode and verify inputs
-/// (`token_id` and `decode_pos`) prior to `cuGraphLaunch`.
+/// (`token_id`, `decode_pos`, and `TreeVerifyMeta`) prior to `cuGraphLaunch`.
 struct DecodeInputStaging {
     arena: TieredHostOffload,
     tok_pinned: Region,
     pos_pinned: Region,
+    meta_pinned: Region,
     upload_done: Event,
     in_flight: bool,
 }
 
 impl DecodeInputStaging {
     fn new() -> Result<Self> {
-        let mut arena = TieredHostOffload::new(3 * PLE_ALIGN)?;
+        let meta_size = size_of::<ion_kernels::ops::TreeVerifyMeta>().next_multiple_of(PLE_ALIGN);
+        let mut arena = TieredHostOffload::new(3 * PLE_ALIGN + meta_size)?;
         let tok_pinned = arena.reserve(PLE_ALIGN, PLE_ALIGN)?;
         let pos_pinned = arena.reserve(PLE_ALIGN, PLE_ALIGN)?;
+        let meta_pinned = arena.reserve(meta_size, PLE_ALIGN)?;
         Ok(Self {
             arena,
             tok_pinned,
             pos_pinned,
+            meta_pinned,
             upload_done: Event::new_sync_only()?,
             in_flight: false,
         })
@@ -281,6 +306,35 @@ impl DecodeInputStaging {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn upload_tree_async(
+        &mut self,
+        token_bytes: &[u8],
+        pos: u32,
+        meta_bytes: &[u8],
+        dst_tok: &Region,
+        dst_pos: &Region,
+        dst_meta: &Region,
+        stream: &Stream,
+    ) -> Result<()> {
+        if self.in_flight {
+            self.upload_done.synchronize()?;
+            self.in_flight = false;
+        }
+        // SAFETY: `upload_done` completed so no DMA reads `tok_pinned`, `pos_pinned`, or `meta_pinned`.
+        unsafe {
+            self.tok_pinned.write_host_mapped(token_bytes)?;
+            self.pos_pinned.write_host_mapped(&pos.to_le_bytes())?;
+            self.meta_pinned.write_host_mapped(meta_bytes)?;
+            dst_tok.copy_from_region_async(&self.tok_pinned, token_bytes.len(), stream)?;
+            dst_pos.copy_from_region_async(&self.pos_pinned, 4, stream)?;
+            dst_meta.copy_from_region_async(&self.meta_pinned, meta_bytes.len(), stream)?;
+        }
+        self.upload_done.record(stream)?;
+        self.in_flight = true;
+        Ok(())
+    }
+
     fn used_bytes(&self) -> usize {
         self.arena.used_bytes()
     }
@@ -301,7 +355,7 @@ struct DecodeGraphCache {
     logits: Option<CapturedDecodeGraph>,
     verify: Option<CudaGraph>,
     verify_warmed: bool,
-    verify_tree: Option<CudaGraph>,
+    verify_tree: Option<CapturedDecodeGraph>,
     verify_tree_warmed: bool,
 }
 
@@ -408,12 +462,7 @@ impl Qwen4Runtime {
         let unified = plan.placements.iter().any(|p| p.pool == Pool::Unified);
         let (weights, expert_cache) = LoadedWeights::load(&model, plan)?;
         let mut ops = KernelOps::load()?;
-        if let Some(layers) = config
-            .iq_experts
-            .as_ref()
-            .filter(|layers| layers.iter().any(|f| f.is_w3()))
-        {
-            let residual_verify = layers.iter().any(|f| f.is_w3() && f.w3_residual_verify);
+        if let Some(residual_verify) = config.w3_routed_residual_verify() {
             ops.enable_w3(residual_verify)?;
         }
         let linear = LinearDispatcher::new(config.dense_fp4_residual_m8)?;
@@ -422,7 +471,9 @@ impl Qwen4Runtime {
         // Prefill projects its final row. Decode and public block verification
         // can each require multiple output rows.
         let logits_rows = max_batch.max(MAX_VERIFY_TOKENS).min(scratch_tokens);
-        let stage_kv_precision = (plan.kv_residency == KvResidency::PinnedHostWithVramIndexer)
+        let stage_kv_precision = plan
+            .kv_residency
+            .has_pinned_kv()
             .then_some(plan.kv_precision);
         let scratch = ForwardScratch::new(
             &config,
@@ -1175,10 +1226,7 @@ impl Qwen4Runtime {
                 }
                 CapturedDecodeGraph::Single(_) => unreachable!("PLE uses SplitPle graph"),
             }
-            self.enqueue_ple_prefetch_slot(0, 1, pos)?;
-            if let Some(ring) = &self.ple_ring {
-                self.stream.wait_event(&ring.ple_ready)?;
-            }
+            self.enqueue_ple_prefetch_slot(0, 1, pos, true)?;
             let graph = if fused_greedy {
                 self.graphs.greedy.as_ref().expect("just captured")
             } else {
@@ -1198,7 +1246,7 @@ impl Qwen4Runtime {
             // In unified-memory mode, PLE lives in `UnifiedCoherentArena` and gathers
             // directly on `self.stream` right before replaying the single decode graph (F4).
             if self.weights.unified_ple.is_some() {
-                self.enqueue_ple_prefetch_slot(0, 1, pos)?;
+                self.enqueue_ple_prefetch_slot(0, 1, pos, false)?;
             }
             let graph = if fused_greedy {
                 self.graphs.greedy.as_ref().expect("just captured")
@@ -1992,7 +2040,6 @@ impl Qwen4Runtime {
                             mtp_block_table,
                             None,
                             None,
-                            None,
                             &self.scratch,
                             1,
                             mtp_pos as u32,
@@ -2604,7 +2651,6 @@ impl Qwen4Runtime {
                     Some(self.slots[slot_indices[0]].kv_block_table.device_ptr()),
                     qsa_idx_tail,
                     self.spec_ring.as_ref().map(|ring| (ring, layer_idx)),
-                    self.scratch.qsa_kv_stage.as_ref(),
                     &self.scratch,
                     batch,
                     start_positions[0] as u32,
@@ -2867,6 +2913,7 @@ impl Qwen4Runtime {
                                     scores_stride,
                                     grid_blocks: comp_grid,
                                     topk_blocks: indexer.max_blocks,
+                                    long_prefill: false,
                                 },
                             )?;
                         } else if let Some(ikn) = w.idx_k_norm {
@@ -2920,8 +2967,13 @@ impl Qwen4Runtime {
                                 },
                             )?;
                         }
+                        let stage = self
+                            .scratch
+                            .qsa_kv_stage
+                            .as_ref()
+                            .filter(|_| kv_layer.kv_on_pinned_host());
                         let (k_p, v_p, ks_p, vs_p, sb_p, bt_p, stage_orig) = if let Some(stage) =
-                            &self.scratch.qsa_kv_stage
+                            stage
                         {
                             let (kv_row, sc_row) =
                                 kv_row_and_scale_bytes(*kv_heads, *head_dim, kv_layer.kv_precision);
@@ -3330,7 +3382,7 @@ impl Qwen4Runtime {
             )?;
         }
 
-        self.enqueue_ple_prefetch_slot(slot, t, start_pos)?;
+        self.enqueue_ple_prefetch_slot(slot, t, start_pos, false)?;
 
         for layer_idx in 0..self.config.layers.len() {
             let is_ple_layer = self.weights.layers[layer_idx].ple.is_some();
@@ -3801,7 +3853,6 @@ impl Qwen4Runtime {
                     block_table,
                     qsa_idx_tail,
                     None,
-                    self.scratch.qsa_kv_stage.as_ref(),
                     &self.scratch,
                     t,
                     start_pos as u32,
@@ -3927,7 +3978,13 @@ impl Qwen4Runtime {
         Ok(())
     }
 
-    fn enqueue_ple_prefetch_slot(&mut self, slot: usize, t: usize, start_pos: usize) -> Result<()> {
+    fn enqueue_ple_prefetch_slot(
+        &mut self,
+        slot: usize,
+        t: usize,
+        start_pos: usize,
+        on_main_stream: bool,
+    ) -> Result<()> {
         if let Some(uple) = &self.weights.unified_ple {
             let history = &self.slots[slot].token_history;
             let mut triples = Vec::with_capacity(t * 12);
@@ -3969,14 +4026,13 @@ impl Qwen4Runtime {
             PleSource::Official(official) => {
                 self.scratch.host_ple_bf16.clear();
                 let history = &self.slots[slot].token_history;
-                for step in 0..t {
-                    official.append_row_for_token(
-                        &self.model,
-                        history,
-                        start_pos + step,
-                        &mut self.scratch.host_ple_bf16,
-                    );
-                }
+                official.append_prefill_rows(
+                    &self.model,
+                    history,
+                    start_pos,
+                    t,
+                    &mut self.scratch.host_ple_bf16,
+                );
             }
             PleSource::Legacy {
                 table_name,
@@ -4019,7 +4075,7 @@ impl Qwen4Runtime {
                 }
             }
         }
-        self.submit_ple_staging_copy()
+        self.submit_ple_staging_copy(on_main_stream)
     }
 
     fn enqueue_ple_prefetch_batch(
@@ -4109,10 +4165,10 @@ impl Qwen4Runtime {
                 }
             }
         }
-        self.submit_ple_staging_copy()
+        self.submit_ple_staging_copy(false)
     }
 
-    fn submit_ple_staging_copy(&mut self) -> Result<()> {
+    fn submit_ple_staging_copy(&mut self, on_main_stream: bool) -> Result<()> {
         let Some(ring) = &mut self.ple_ring else {
             return Ok(());
         };
@@ -4126,6 +4182,20 @@ impl Qwen4Runtime {
         // SAFETY: `slot_copy_done[slot]` has completed so no DMA reads `ring.slots[slot]`.
         unsafe {
             ring.slots[slot].write_host_mapped(&self.scratch.host_ple_bf16)?;
+        }
+        if on_main_stream {
+            // Same-stream H2D avoids the ~250 us Windows WDDM cross-stream event barrier
+            // for small decode/tree PLE batches (<= 64 KiB takes ~1.3 us on PCIe 5.0).
+            unsafe {
+                self.scratch.ple_gathered.copy_from_region_async(
+                    &ring.slots[slot],
+                    copy_bytes,
+                    &self.stream,
+                )?;
+            }
+            ring.slot_copy_done[slot].record(&self.stream)?;
+            ring.slot_in_flight[slot] = true;
+            return Ok(());
         }
         if ring.has_consumed {
             ring.copy_stream.wait_event(&ring.ple_consumed)?;
@@ -4236,18 +4306,32 @@ fn run_gated_up_mix(
         if (rows == 8 || rows == 16)
             && config.hyper_branches == 4
             && config.hidden_size == 2048
-            && up.format == WeightFormat::Bf16
             && up.in_features == 256
             && up.out_features == 8192
         {
-            return Ok(ops.hc_upmix8_rows(
-                stream,
-                up.data,
-                input,
-                normalized,
-                output,
-                rows as u32,
-            )?);
+            if up.format == WeightFormat::Fp8Block128
+                && let Some(scales) = up.scales
+            {
+                return Ok(ops.hc_upmix_fp8_rows(
+                    stream,
+                    up.data,
+                    scales,
+                    input,
+                    normalized,
+                    output,
+                    rows as u32,
+                )?);
+            }
+            if up.format == WeightFormat::Bf16 {
+                return Ok(ops.hc_upmix8_rows(
+                    stream,
+                    up.data,
+                    input,
+                    normalized,
+                    output,
+                    rows as u32,
+                )?);
+            }
         }
         let projected = scratch.hc_mix_up.device_ptr();
         linear.forward(stream, up, input, projected, rows)?;
@@ -4888,7 +4972,6 @@ fn run_qsa_mixer(
     block_table: Option<DevicePtr>,
     qsa_idx_tail: Option<DevicePtr>,
     spec_idx_tail_backups: Option<(&SpeculativeRollbackRing, usize)>,
-    qsa_kv_stage: Option<&QsaKvStage>,
     scratch: &ForwardScratch,
     t: usize,
     start_pos: u32,
@@ -4921,6 +5004,10 @@ fn run_qsa_mixer(
     };
     let k_scale_ptr = kv_layer.k_scales.as_ref().map(Region::device_ptr);
     let v_scale_ptr = kv_layer.v_scales.as_ref().map(Region::device_ptr);
+    let qsa_kv_stage = scratch
+        .qsa_kv_stage
+        .as_ref()
+        .filter(|_| kv_layer.kv_on_pinned_host());
 
     // SAFETY: QSA caches and scratch buffers are sized for `max_context` and `t <= scratch.max_tokens`.
     unsafe {
@@ -5154,6 +5241,7 @@ fn run_qsa_mixer(
                         scores_stride,
                         grid_blocks: comp_grid,
                         topk_blocks: indexer.max_blocks,
+                        long_prefill: !for_graph && t > MAX_VERIFY_TOKENS,
                     },
                 )?;
             } else if let Some(ikn) = w.idx_k_norm {
@@ -5476,6 +5564,18 @@ fn run_moe_ffn(
     // 2. Zero-sync async route logging for tiered expert promotion after the step finishes
     // (safe inside captured CUDA Graphs; tiled prefills use the GPU frequency histogram instead).
     let tile_shape = t >= 4 && routed_experts <= 512 && !(verify && t <= 16);
+    let w3_tiled_max = if tile_shape
+        && matches!(moe.expert_format, super::weights::RoutedFormat::W3(_))
+        && ops.has_w3_fp4()
+        && h == 2048
+        && expert_inter == 512
+        && active_experts == 8
+    {
+        ion_kernels::ops::KernelOps::w3_tiled_max_tokens(scratch.logits.bytes())
+    } else {
+        0
+    };
+    let use_w3_tiled = w3_tiled_max >= 16;
     let use_tiles = tile_shape && !matches!(moe.expert_format, super::weights::RoutedFormat::W3(_));
     let use_prefill_hist =
         tile_shape && expert_cache.is_some_and(TieredExpertCache::has_prefill_hist);
@@ -5518,6 +5618,7 @@ fn run_moe_ffn(
     };
 
     let gate_format = moe.expert_format.kernel_tag();
+    let up_format = moe.up_format.map(|format| format as u32);
     let down_format = moe.down_format.kernel_tag();
     // 4. Routed experts: grouped-token 8-token tiled kernels for prefill / speculative verify
     // (`t >= 4`, reading each active expert once across all tokens routed to it), or
@@ -5574,6 +5675,7 @@ fn run_moe_ffn(
                     hidden: h,
                     inter: expert_inter,
                     format_tag: gate_format,
+                    up_format_tag: up_format,
                 },
             )?;
             ops.moe_tiled_down_accum_quant(
@@ -5627,6 +5729,7 @@ fn run_moe_ffn(
                 hidden: h,
                 inter: expert_inter,
                 format_tag: gate_format,
+                up_format_tag: up_format,
             };
             let down = MoeGroupedDownQuantArgs {
                 expert_data_ptrs: moe.down_data_ptrs,
@@ -5650,7 +5753,51 @@ fn run_moe_ffn(
             let down_bytes = t * active_experts as usize * h as usize * 2;
             let iq_scratch =
                 down_bytes + t * active_experts as usize * expert_inter as usize / 32 * 36;
-            if matches!(moe.expert_format, super::weights::RoutedFormat::W3(_)) {
+            if use_w3_tiled {
+                for start in (0..t).step_by(w3_tiled_max) {
+                    let sub_t = (t - start).min(w3_tiled_max);
+                    let sub_t_u32 = sub_t as u32;
+                    let sub_items = sub_t_u32 * active_experts;
+                    let sub_max_tiles = sub_items.min(routed_experts + sub_items / 8);
+                    let route_off = start * active_experts as usize * 4;
+                    ops.moe_build_expert_tiles(
+                        stream,
+                        MoeBuildTilesArgs {
+                            topk_ids: scratch.topk_ids.device_ptr().offset(route_off),
+                            sorted_routes: scratch.moe_sorted_routes.device_ptr(),
+                            tile_experts: scratch.moe_tile_experts.device_ptr(),
+                            tile_starts: scratch.moe_tile_starts.device_ptr(),
+                            tile_lens: scratch.moe_tile_lens.device_ptr(),
+                            tile_count: scratch.moe_tile_count.device_ptr(),
+                            out_expert_counts: None,
+                            total_items: sub_items,
+                            num_experts: routed_experts,
+                        },
+                    )?;
+                    let sub_down = MoeGroupedDownQuantArgs {
+                        tokens: sub_t_u32,
+                        topk_weights: down.topk_weights.offset(route_off),
+                        shared_out: down.shared_out.offset(start * h as usize * 2),
+                        shared_gate_logit: down.shared_gate_logit.offset(start * 2),
+                        out: down.out.offset(start * h as usize * 2),
+                        ..down
+                    };
+                    ops.w3_moe_tiled(
+                        stream,
+                        moe.gu_data_ptrs,
+                        gate_format,
+                        scratch.x_norm.device_ptr().offset(start * h as usize * 2),
+                        &sub_down,
+                        scratch.moe_sorted_routes.device_ptr(),
+                        scratch.moe_tile_experts.device_ptr(),
+                        scratch.moe_tile_starts.device_ptr(),
+                        scratch.moe_tile_lens.device_ptr(),
+                        scratch.moe_tile_count.device_ptr(),
+                        &scratch.logits,
+                        sub_max_tiles,
+                    )?;
+                }
+            } else if matches!(moe.expert_format, super::weights::RoutedFormat::W3(_)) {
                 ops.w3_moe(stream, gate_up, down, &scratch.logits, verify)?;
             } else if t <= 8
                 && (1..=8).contains(&active_experts)

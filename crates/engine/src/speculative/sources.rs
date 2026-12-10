@@ -256,7 +256,25 @@ impl HybridDraftSource {
 impl DraftSource for HybridDraftSource {
     fn draft_block(&mut self, ctx: &mut DraftContext<'_>, depth: usize) -> Result<DraftBlock> {
         if ctx.runtime.has_dflash() {
-            if let Some(rows) = self.dflash_sam(ctx, depth) {
+            let sam_rows = self.dflash_sam(ctx, depth);
+            if ctx.runtime.tree_verify_enabled()
+                && depth >= 7
+                && !(ctx.runtime.stochastic_dflash_enabled()
+                    && ctx.sampling.temperature > 0.0
+                    && ctx.sampling.top_k != 1)
+                && let Some(tree) =
+                    ctx.runtime
+                        .draft_dflash_tree(ctx.seq_id, ctx.last_token, 1.0)?
+            {
+                let merged = if let Some(rows) = sam_rows {
+                    let sam_tokens: Vec<u32> = rows.iter().map(|r| r.token).collect();
+                    tree.merge_branch(&sam_tokens)
+                } else {
+                    tree
+                };
+                return Ok(DraftBlock::Tree(merged));
+            }
+            if let Some(rows) = sam_rows {
                 return Ok(DraftBlock::Tokens(rows));
             }
             if ctx.runtime.stochastic_dflash_enabled()
@@ -268,14 +286,6 @@ impl DraftSource for HybridDraftSource {
                         .draft_dflash_sparse(ctx.seq_id, ctx.last_token, ctx.sampling)?;
                 rows.truncate(depth);
                 return Ok(DraftBlock::Sparse(rows));
-            }
-            if ctx.runtime.tree_verify_enabled()
-                && depth >= 7
-                && let Some(tree) =
-                    ctx.runtime
-                        .draft_dflash_tree(ctx.seq_id, ctx.last_token, 1.0)?
-            {
-                return Ok(DraftBlock::Tree(tree));
             }
             let tokens = ctx.runtime.draft_dflash(ctx.seq_id, ctx.last_token)?;
             return Ok(DraftBlock::Tokens(

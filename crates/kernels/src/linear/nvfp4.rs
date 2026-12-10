@@ -12,7 +12,7 @@ use ion_hal::{DevicePtr, LaunchConfig, Module, Stream};
 use super::residual_fp4::ResidualFp4;
 use super::{
     DEQUANT_SCRATCH_BYTES, DequantGemm, LinearBackend, LinearWeights, PREFILL_GEMM_MIN_TOKENS,
-    WeightFormat,
+    SharedDequantGemm, WeightFormat,
 };
 use crate::error::Result;
 use crate::images;
@@ -23,7 +23,7 @@ use crate::images;
 pub struct Nvfp4Gemv {
     residual: Option<ResidualFp4>,
     module: OnceCell<Module>,
-    prefill: OnceCell<DequantGemm>,
+    prefill: SharedDequantGemm,
     direct_only: bool,
 }
 
@@ -32,10 +32,18 @@ impl Nvfp4Gemv {
         Self::default()
     }
 
+    pub fn with_shared_dequant(prefill: SharedDequantGemm) -> Self {
+        Self {
+            prefill,
+            ..Self::default()
+        }
+    }
+
     /// Prepare the target checkpoint's optional eight-row activation format before graph capture.
-    pub fn with_residual_fp4() -> Result<Self> {
+    pub fn with_residual_fp4(prefill: SharedDequantGemm) -> Result<Self> {
         Ok(Self {
             residual: Some(ResidualFp4::new()?),
+            prefill,
             ..Self::default()
         })
     }
@@ -59,12 +67,7 @@ impl Nvfp4Gemv {
     }
 
     fn prefill_gemm(&self) -> Option<&DequantGemm> {
-        if let Some(pg) = self.prefill.get() {
-            return Some(pg);
-        }
-        let created = DequantGemm::new().ok()?;
-        let _ = self.prefill.set(created);
-        self.prefill.get()
+        self.prefill.get_or_init()
     }
 }
 
@@ -152,11 +155,43 @@ impl LinearBackend for Nvfp4Gemv {
             && bf16_bytes <= DEQUANT_SCRATCH_BYTES
             && let Some(pg) = self.prefill_gemm()
         {
-            let deq = module.function(if tiled {
-                c"ion_nvfp4_tile_dequant_bf16"
+            let (deq_name, cfg) = if tiled && n % 16 == 0 && k % 32 == 0 {
+                let k_tiles = k >> 5;
+                (
+                    c"ion_nvfp4_tile_dequant_bf16_warp",
+                    LaunchConfig {
+                        grid: [k_tiles.div_ceil(4), n >> 4, 1],
+                        block: [128, 1, 1],
+                        shared_mem_bytes: 0,
+                    },
+                )
+            } else if !tiled && k % 16 == 0 && (w_p & 7) == 0 {
+                let k16 = k >> 4;
+                let block = k16.next_power_of_two().clamp(32, 256);
+                (
+                    c"ion_nvfp4_dequant_bf16_vec16",
+                    LaunchConfig {
+                        grid: [k16.div_ceil(block), n, 1],
+                        block: [block, 1, 1],
+                        shared_mem_bytes: 0,
+                    },
+                )
             } else {
-                c"ion_nvfp4_dequant_bf16"
-            })?;
+                let pairs = (n as u64) * ((k >> 1) as u64);
+                (
+                    if tiled {
+                        c"ion_nvfp4_tile_dequant_bf16"
+                    } else {
+                        c"ion_nvfp4_dequant_bf16"
+                    },
+                    LaunchConfig {
+                        grid: [pairs.div_ceil(256) as u32, 1, 1],
+                        block: [256, 1, 1],
+                        shared_mem_bytes: 0,
+                    },
+                )
+            };
+            let deq = module.function(deq_name)?;
             let mut out_bf16_p = pg.bf16_buf.device_ptr().0;
             // When one tensor scale covers the whole matrix, dequantize `fp4 * fp8_scale`
             // losslessly into BF16 (4 mantissa bits fit exactly in BF16's 7) and apply
@@ -176,12 +211,6 @@ impl LinearBackend for Nvfp4Gemv {
                 (&raw mut n).cast::<c_void>(),
                 (&raw mut k).cast::<c_void>(),
             ];
-            let pairs = (n as u64) * ((k >> 1) as u64);
-            let cfg = LaunchConfig {
-                grid: [pairs.div_ceil(256) as u32, 1, 1],
-                block: [256, 1, 1],
-                shared_mem_bytes: 0,
-            };
             // SAFETY: `bf16_buf` holds at least `n * k * 2` bytes; all buffers stay live on `stream`.
             unsafe {
                 deq.launch(stream, cfg, &mut params)?;

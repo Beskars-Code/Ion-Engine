@@ -228,17 +228,45 @@ impl BpeModel {
         for step in &self.pre_tokenizers {
             chunks = apply_pretokenizer_step(chunks, step);
         }
-        for chunk in chunks {
-            let mut symbols: Vec<String> = chunk
-                .as_bytes()
-                .iter()
-                .map(|&b| self.byte_to_char[b as usize].to_string())
-                .collect();
-            self.apply_bpe(&mut symbols);
-            for sym in symbols {
-                if let Some(&id) = self.vocab.get(&sym) {
-                    ids.push(id);
-                }
+        if chunks.len() < 64 {
+            for chunk in &chunks {
+                self.encode_chunk(chunk, ids);
+            }
+            return;
+        }
+
+        // Borrow chunk text and reuse IDs already in the output. Keep the cache
+        // local to this span and bound both its entries and the keys we hash.
+        const CACHE_ENTRIES: usize = 8_192;
+        const CACHE_KEY_BYTES: usize = 64;
+        let mut cached = HashMap::<&str, std::ops::Range<usize>>::new();
+        for chunk in &chunks {
+            if chunk.len() > CACHE_KEY_BYTES {
+                self.encode_chunk(chunk, ids);
+                continue;
+            }
+            if let Some(range) = cached.get(chunk.as_str()) {
+                ids.extend_from_within(range.clone());
+                continue;
+            }
+            let start = ids.len();
+            self.encode_chunk(chunk, ids);
+            if cached.len() < CACHE_ENTRIES {
+                cached.insert(chunk, start..ids.len());
+            }
+        }
+    }
+
+    fn encode_chunk(&self, chunk: &str, ids: &mut Vec<u32>) {
+        let mut symbols: Vec<String> = chunk
+            .as_bytes()
+            .iter()
+            .map(|&b| self.byte_to_char[b as usize].to_string())
+            .collect();
+        self.apply_bpe(&mut symbols);
+        for sym in symbols {
+            if let Some(&id) = self.vocab.get(&sym) {
+                ids.push(id);
             }
         }
     }

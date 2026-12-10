@@ -47,6 +47,7 @@ MIXED_SHARD = "ion-w2-w3-mixed-experts.safetensors"
 # Default Qwen4-35B-A3B RCO sensitivity profile derived from ISTA-DASLab GSQ-RCO IQ3_XXS
 # (effective bits per weight assigned by Riemannian Constrained Optimization per projection).
 IQ_BPW = {
+    "IQ1_S": 1.5625,
     "IQ1_M": 1.75,
     "IQ2_XXS": 2.25,
     "IQ2_XS": 2.50,

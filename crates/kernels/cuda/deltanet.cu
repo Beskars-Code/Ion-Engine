@@ -30,11 +30,70 @@ extern "C" __global__ void ion_gdn_conv1d_silu(
     uint64_t snapshot_stride_bytes
 ) {
     uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= qkv_dim) return;
+    if (c >= qkv_dim || tokens == 0u) return;
 
     uint32_t tail_len = conv_k - 1;
     __nv_bfloat16* tail = conv_tail + static_cast<uint64_t>(c) * tail_len;
     const __nv_bfloat16* w = conv_w + static_cast<uint64_t>(c) * conv_k;
+
+    if (conv_k == 4u && snapshots == nullptr) {
+        const float w0 = __bfloat162float(w[0]);
+        const float w1 = __bfloat162float(w[1]);
+        const float w2 = __bfloat162float(w[2]);
+        const float w3 = __bfloat162float(w[3]);
+
+        __nv_bfloat16 t0 = tail[0];
+        __nv_bfloat16 t1 = tail[1];
+        __nv_bfloat16 t2 = tail[2];
+        float f0 = __bfloat162float(t0);
+        float f1 = __bfloat162float(t1);
+        float f2 = __bfloat162float(t2);
+
+        const uint64_t stride = qkv_dim;
+        const __nv_bfloat16* in_p = qkv_in + c;
+        __nv_bfloat16* out_p = qkv_out + c;
+
+        uint32_t t = 0u;
+        for (; t + 3u < tokens; t += 4u) {
+            const __nv_bfloat16 x0 = in_p[0];
+            const __nv_bfloat16 x1 = in_p[stride];
+            const __nv_bfloat16 x2 = in_p[2u * stride];
+            const __nv_bfloat16 x3 = in_p[3u * stride];
+            const float fx0 = __bfloat162float(x0);
+            const float fx1 = __bfloat162float(x1);
+            const float fx2 = __bfloat162float(x2);
+            const float fx3 = __bfloat162float(x3);
+            out_p[0] = __float2bfloat16(silu_f32(((f0 * w0 + f1 * w1) + f2 * w2) + fx0 * w3));
+            out_p[stride] = __float2bfloat16(silu_f32(((f1 * w0 + f2 * w1) + fx0 * w2) + fx1 * w3));
+            out_p[2u * stride] = __float2bfloat16(silu_f32(((f2 * w0 + fx0 * w1) + fx1 * w2) + fx2 * w3));
+            out_p[3u * stride] = __float2bfloat16(silu_f32(((fx0 * w0 + fx1 * w1) + fx2 * w2) + fx3 * w3));
+            t0 = x1;
+            t1 = x2;
+            t2 = x3;
+            f0 = fx1;
+            f1 = fx2;
+            f2 = fx3;
+            in_p += 4u * stride;
+            out_p += 4u * stride;
+        }
+        for (; t < tokens; ++t) {
+            const __nv_bfloat16 x_bf = *in_p;
+            const float fx = __bfloat162float(x_bf);
+            *out_p = __float2bfloat16(silu_f32(((f0 * w0 + f1 * w1) + f2 * w2) + fx * w3));
+            t0 = t1;
+            t1 = t2;
+            t2 = x_bf;
+            f0 = f1;
+            f1 = f2;
+            f2 = fx;
+            in_p += stride;
+            out_p += stride;
+        }
+        tail[0] = t0;
+        tail[1] = t1;
+        tail[2] = t2;
+        return;
+    }
 
     for (uint32_t t = 0; t < tokens; ++t) {
         __nv_bfloat16 x_t = qkv_in[static_cast<uint64_t>(t) * qkv_dim + c];
@@ -206,6 +265,178 @@ extern "C" __global__ void ion_gdn_recurrence(
         }
         __syncthreads();
     }
+}
+
+// Register-resident 8-way split-V GDN prefill recurrence (`head_dim == 128`).
+// Grid: (v_heads, 8, 1) -> 256 CTAs (3.05 waves on 84 SMs); Block: (16, 8, 1) -> each thread
+// holds 16 contiguous K rows of one V column (`col_s[16]`), halving register pressure while
+// eliminating all per-token global state reads/writes. Writes BF16 pre-norm `o_t` to `out`
+// for `ion_gdn_rms_gate128` to apply RMSNorm + output gate in-place.
+extern "C" __global__ void ion_gdn_recurrence_reg128(
+    const __nv_bfloat16* __restrict__ qkv_conv,
+    const __nv_bfloat16* __restrict__ ab_raw,
+    const float* __restrict__ a_log,
+    const float* __restrict__ dt_bias,
+    float* __restrict__ rec_state,
+    __nv_bfloat16* __restrict__ out,
+    uint32_t tokens,
+    uint32_t qk_heads,
+    uint32_t v_heads,
+    float eps
+) {
+    constexpr uint32_t dim = 128u;
+    const uint32_t v_head = blockIdx.x;
+    const uint32_t v_tile = blockIdx.y;
+    if (v_head >= v_heads || v_tile >= 8u) return;
+
+    const uint32_t v_sub = threadIdx.x;
+    const uint32_t chunk = threadIdx.y;
+    const uint32_t tid = chunk * 16u + v_sub;
+    const uint32_t warp = tid >> 5;
+    const uint32_t wlane = tid & 31u;
+    const uint32_t v_col = v_tile * 16u + v_sub;
+    const uint32_t row0 = chunk * 16u;
+
+    const uint32_t qk_head = v_head / (v_heads / qk_heads);
+    const uint32_t qk_dim = qk_heads * dim;
+    const uint32_t v_dim = v_heads * dim;
+    const uint32_t qkv_stride = 2u * qk_dim + v_dim;
+
+    float* state_head = rec_state + static_cast<size_t>(v_head) * dim * dim;
+    float col_s[16];
+    #pragma unroll
+    for (uint32_t j = 0u; j < 16u; ++j) {
+        col_s[j] = state_head[static_cast<size_t>(row0 + j) * dim + v_col];
+    }
+
+    __shared__ float s_q_raw[2][dim];
+    __shared__ float s_k_raw[2][dim];
+    __shared__ float s_v[2][16];
+    __shared__ float s_part_vp[8][16];
+    __shared__ float s_part_ov[2][8][16];
+    __shared__ float s_red_q[2][4];
+    __shared__ float s_red_k[2][4];
+    __shared__ float s_alpha[2];
+    __shared__ float s_beta[2];
+
+    const float a_log_h = a_log[v_head];
+    const float dt_bias_h = dt_bias[v_head];
+
+    for (uint32_t t = 0u; t < tokens; ++t) {
+        const uint32_t b = t & 1u;
+        const __nv_bfloat16* step_qkv = qkv_conv + static_cast<size_t>(t) * qkv_stride;
+        float a_raw = 0.0f;
+        float b_raw = 0.0f;
+        if (tid == 0u) {
+            const __nv_bfloat16* ab = ab_raw + static_cast<size_t>(t) * (2u * v_heads);
+            a_raw = __bfloat162float(ab[v_head]);
+            b_raw = __bfloat162float(ab[v_heads + v_head]);
+        }
+        const float q_raw = __bfloat162float(step_qkv[qk_head * dim + tid]);
+        const float k_raw = __bfloat162float(step_qkv[qk_dim + qk_head * dim + tid]);
+        s_q_raw[b][tid] = q_raw;
+        s_k_raw[b][tid] = k_raw;
+        if (chunk == 0u) {
+            s_v[b][v_sub] = __bfloat162float(step_qkv[2u * qk_dim + v_head * dim + v_col]);
+        }
+
+        float q2 = q_raw * q_raw;
+        float k2 = k_raw * k_raw;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            q2 += __shfl_xor_sync(0xffffffffu, q2, off);
+            k2 += __shfl_xor_sync(0xffffffffu, k2, off);
+        }
+        if (wlane == 0u) {
+            s_red_q[b][warp] = q2;
+            s_red_k[b][warp] = k2;
+        }
+        if (tid == 0u) {
+            s_alpha[b] = expf(-expf(a_log_h) * softplus_f32(a_raw + dt_bias_h));
+            s_beta[b] = sigmoid_f32(b_raw);
+        }
+        __syncthreads();
+
+        const float q_tot = (s_red_q[b][0] + s_red_q[b][1]) + (s_red_q[b][2] + s_red_q[b][3]);
+        const float k_tot = (s_red_k[b][0] + s_red_k[b][1]) + (s_red_k[b][2] + s_red_k[b][3]);
+        const float q_inv = rsqrtf(q_tot + eps) * 0.08838834764831845f;
+        const float k_inv = rsqrtf(k_tot + eps);
+        const float alpha = s_alpha[b];
+        const float beta = s_beta[b];
+
+        float rk[16];
+        float vp = 0.0f;
+        #pragma unroll
+        for (uint32_t j = 0u; j < 16u; ++j) {
+            rk[j] = s_k_raw[b][row0 + j] * k_inv;
+            vp = fmaf(__fmul_rn(alpha, col_s[j]), rk[j], vp);
+        }
+        s_part_vp[chunk][v_sub] = vp;
+        __syncthreads();
+
+        const float v_pred =
+            ((s_part_vp[0][v_sub] + s_part_vp[1][v_sub]) + (s_part_vp[2][v_sub] + s_part_vp[3][v_sub]))
+            + ((s_part_vp[4][v_sub] + s_part_vp[5][v_sub]) + (s_part_vp[6][v_sub] + s_part_vp[7][v_sub]));
+        const float delta = beta * (s_v[b][v_sub] - v_pred);
+
+        float ov = 0.0f;
+        #pragma unroll
+        for (uint32_t j = 0u; j < 16u; ++j) {
+            const float s_new = fmaf(alpha, col_s[j], __fmul_rn(delta, rk[j]));
+            col_s[j] = s_new;
+            ov = fmaf(s_new, s_q_raw[b][row0 + j] * q_inv, ov);
+        }
+        s_part_ov[b][chunk][v_sub] = ov;
+        __syncthreads();
+
+        if (chunk == 0u) {
+            const float o_val =
+                ((s_part_ov[b][0][v_sub] + s_part_ov[b][1][v_sub]) + (s_part_ov[b][2][v_sub] + s_part_ov[b][3][v_sub]))
+                + ((s_part_ov[b][4][v_sub] + s_part_ov[b][5][v_sub]) + (s_part_ov[b][6][v_sub] + s_part_ov[b][7][v_sub]));
+            out[static_cast<size_t>(t) * v_dim + v_head * dim + v_col] = __float2bfloat16(o_val);
+        }
+    }
+
+    #pragma unroll
+    for (uint32_t j = 0u; j < 16u; ++j) {
+        state_head[static_cast<size_t>(row0 + j) * dim + v_col] = col_s[j];
+    }
+}
+
+// In-place head RMSNorm + SiLU/Sigmoid output gate for split-V GDN (`head_dim == 128`).
+// Grid: (tokens, v_heads, 1), Block: (128, 1, 1).
+extern "C" __global__ void ion_gdn_rms_gate128(
+    const __nv_bfloat16* __restrict__ z_raw,
+    const __nv_bfloat16* __restrict__ norm_w,
+    __nv_bfloat16* __restrict__ out,
+    uint32_t tokens,
+    uint32_t v_heads,
+    float eps,
+    uint32_t use_sigmoid_gate
+) {
+    const uint32_t t = blockIdx.x;
+    const uint32_t v_head = blockIdx.y;
+    const uint32_t tid = threadIdx.x;
+    if (t >= tokens || v_head >= v_heads) return;
+
+    const size_t idx = (static_cast<size_t>(t) * v_heads + v_head) * 128u + tid;
+    const float o_f = __bfloat162float(out[idx]);
+    float o2 = o_f * o_f;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        o2 += __shfl_xor_sync(0xffffffffu, o2, off);
+    }
+    __shared__ float s_red[4];
+    if ((tid & 31u) == 0u) s_red[tid >> 5] = o2;
+    __syncthreads();
+
+    const float tot = (s_red[0] + s_red[1]) + (s_red[2] + s_red[3]);
+    const float inv_rms = rsqrtf(tot * (1.0f / 128.0f) + eps);
+    const float norm_val =
+        __bfloat162float(__float2bfloat16(o_f * inv_rms * __bfloat162float(norm_w[tid])));
+    const float z_val = __bfloat162float(z_raw[idx]);
+    const float gate_val = use_sigmoid_gate ? sigmoid_f32(z_val) : silu_f32(z_val);
+    out[idx] = __float2bfloat16(norm_val * gate_val);
 }
 
 // One CTA owns a V head and one lane owns a complete column of [K,V] state.
@@ -545,26 +776,33 @@ extern "C" __global__ void ion_gdn_verify_readonly128(
 }
 
 // Replay the exact FP32 update factors observed by read-only verification. Each
-// matrix cell is independent once k, delta and alpha have been saved for its row.
+// thread updates four consecutive value cells (`float4`, 16-byte coalesced) so
+// state read/write bandwidth approaches peak DRAM throughput.
 static __device__ __forceinline__ void commit_gdn_layer(float* state, __nv_bfloat16* tail,
     const float* updates, const __nv_bfloat16* raw, uint32_t rows, uint32_t heads,
     uint32_t channels, uint32_t kernel) {
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < heads * 128 * 128) {
-        const uint32_t head = i / (128 * 128);
-        const uint32_t key = (i / 128) % 128;
-        const uint32_t value = i % 128;
-        float cell = state[i];
-        for (uint32_t t = 0; t < rows; ++t) {
-            const float* record = updates + (t * heads + head) * 257;
-            cell = fmaf(record[256], cell, __fmul_rn(record[128 + value], record[key]));
+    if (i < heads * 128u * 32u) {
+        const uint32_t head = i >> 12;
+        const uint32_t key = (i >> 5) & 127u;
+        const uint32_t val4 = (i & 31u) << 2;
+        float4* state4 = reinterpret_cast<float4*>(state);
+        float4 cell = state4[i];
+        for (uint32_t t = 0u; t < rows; ++t) {
+            const float* record = updates + (t * heads + head) * 257u;
+            const float alpha = __ldg(&record[256]);
+            const float kv = __ldg(&record[key]);
+            cell.x = fmaf(alpha, cell.x, __fmul_rn(__ldg(&record[128u + val4 + 0u]), kv));
+            cell.y = fmaf(alpha, cell.y, __fmul_rn(__ldg(&record[128u + val4 + 1u]), kv));
+            cell.z = fmaf(alpha, cell.z, __fmul_rn(__ldg(&record[128u + val4 + 2u]), kv));
+            cell.w = fmaf(alpha, cell.w, __fmul_rn(__ldg(&record[128u + val4 + 3u]), kv));
         }
-        state[i] = cell;
+        state4[i] = cell;
     }
     if (i < channels) {
-        const uint32_t history = kernel - 1;
+        const uint32_t history = kernel - 1u;
         __nv_bfloat16* dst = tail + i * history;
-        for (uint32_t j = 0; j < history; ++j) {
+        for (uint32_t j = 0u; j < history; ++j) {
             const uint32_t pos = rows + j;
             dst[j] = pos < history ? dst[pos] : raw[(pos - history) * channels + i];
         }
@@ -596,13 +834,54 @@ extern "C" __global__ void ion_gdn_commit_layers(const __grid_constant__ GdnComm
 
 // Read-only tree causal conv1d + SiLU (`M <= 16`, `kernel <= 4`).
 // `conv_anc[t * 3 + j]` gives the source node index >= 0 or negative offset into `tail`.
+// Broadcasts `conv_anc[48]` via shared memory and keeps conv weights + tail history in
+// registers (zero local-memory spills) across 128 CTAs filling all 84 SMs.
 extern "C" __global__ void ion_gdn_conv_readonly_tree(
-    const __nv_bfloat16* raw, const __nv_bfloat16* weight, const __nv_bfloat16* tail,
-    __nv_bfloat16* out, const int32_t* conv_anc, uint32_t rows, uint32_t channels, uint32_t kernel
+    const __nv_bfloat16* __restrict__ raw,
+    const __nv_bfloat16* __restrict__ weight,
+    const __nv_bfloat16* __restrict__ tail,
+    __nv_bfloat16* __restrict__ out,
+    const int32_t* __restrict__ conv_anc,
+    uint32_t rows,
+    uint32_t channels,
+    uint32_t kernel
 ) {
+    __shared__ int32_t s_anc[48];
+    if (rows <= 16u && kernel == 4u) {
+        if (threadIdx.x < 48u) {
+            s_anc[threadIdx.x] = conv_anc[threadIdx.x];
+        }
+        __syncthreads();
+    }
     const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= channels) return;
     const uint32_t history = kernel - 1u;
+    if (rows <= 16u && kernel == 4u) {
+        const uint2 w_pack = *reinterpret_cast<const uint2*>(weight + static_cast<size_t>(c) * 4u);
+        const float2 w01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w_pack.x));
+        const float2 w23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w_pack.y));
+        const float th0 = __bfloat162float(tail[static_cast<size_t>(c) * 3u + 0u]);
+        const float th1 = __bfloat162float(tail[static_cast<size_t>(c) * 3u + 1u]);
+        const float th2 = __bfloat162float(tail[static_cast<size_t>(c) * 3u + 2u]);
+        for (uint32_t t = 0u; t < rows; ++t) {
+            const int32_t a0 = s_anc[t * 3u + 0u];
+            const int32_t a1 = s_anc[t * 3u + 1u];
+            const int32_t a2 = s_anc[t * 3u + 2u];
+            const float x0 = (a0 < 0)
+                ? (a0 == -3 ? th0 : (a0 == -2 ? th1 : th2))
+                : __bfloat162float(raw[static_cast<uint64_t>(a0) * channels + c]);
+            const float x1 = (a1 < 0)
+                ? (a1 == -3 ? th0 : (a1 == -2 ? th1 : th2))
+                : __bfloat162float(raw[static_cast<uint64_t>(a1) * channels + c]);
+            const float x2 = (a2 < 0)
+                ? (a2 == -3 ? th0 : (a2 == -2 ? th1 : th2))
+                : __bfloat162float(raw[static_cast<uint64_t>(a2) * channels + c]);
+            const float x3 = __bfloat162float(raw[static_cast<uint64_t>(t) * channels + c]);
+            float sum = fmaf(x0, w01.x, fmaf(x1, w01.y, fmaf(x2, w23.x, x3 * w23.y)));
+            out[static_cast<uint64_t>(t) * channels + c] = __float2bfloat16(silu_f32(sum));
+        }
+        return;
+    }
     for (uint32_t t = 0u; t < rows; ++t) {
         float sum = 0.0f;
         for (uint32_t j = 0u; j < history; ++j) {
@@ -618,24 +897,39 @@ extern "C" __global__ void ion_gdn_conv_readonly_tree(
     }
 }
 
-// 4x-parallel read-only GDN tree verification (`block = [128, 4, 1]`, `M <= 16`).
-// Follows DFS order using a tiny shared checkpoint stack (`tree_checkpoints[8][v_heads][128][128]`).
-// Nodes along the main spine incur zero restores; sibling branches restore their parent's slot.
+// 8-way split-V x 8-way split-K read-only GDN tree verification (`grid = [v_heads, 8, 1]`,
+// `block = [16, 8, 1]`, `M <= 16`). Launches 256 CTAs (3.05 full waves on 84 RTX 5080 SMs)
+// with half the register footprint (`col_s[16]`) and writes BF16 pre-norm `o_t` for
+// `ion_gdn_rms_gate128`.
 extern "C" __global__ void ion_gdn_verify_readonly128_tree(
-    const __nv_bfloat16* qkv_conv, const __nv_bfloat16* z_raw, const __nv_bfloat16* ab_raw,
-    const float* a_log, const float* dt_bias, const __nv_bfloat16* norm_w,
-    float* rec_state, __nv_bfloat16* out, uint32_t tokens, uint32_t qk_heads,
-    uint32_t v_heads, float eps, uint32_t sigmoid_gate,
-    uint8_t* updates, uint64_t update_stride,
-    float* tree_checkpoints, const int32_t* load_slots, const int32_t* save_slots
+    const __nv_bfloat16* __restrict__ qkv_conv,
+    const __nv_bfloat16* __restrict__ ab_raw,
+    const float* __restrict__ a_log,
+    const float* __restrict__ dt_bias,
+    float* __restrict__ rec_state,
+    __nv_bfloat16* __restrict__ out,
+    uint32_t tokens,
+    uint32_t qk_heads,
+    uint32_t v_heads,
+    float eps,
+    uint8_t* __restrict__ updates,
+    uint64_t update_stride,
+    float* __restrict__ tree_checkpoints,
+    const int32_t* __restrict__ load_slots,
+    const int32_t* __restrict__ save_slots
 ) {
     constexpr uint32_t dim = 128u;
     const uint32_t v_head = blockIdx.x;
-    if (v_head >= v_heads) return;
+    const uint32_t v_tile = blockIdx.y;
+    if (v_head >= v_heads || v_tile >= 8u) return;
 
-    const uint32_t col = threadIdx.x;
+    const uint32_t v_sub = threadIdx.x;
     const uint32_t chunk = threadIdx.y;
-    const uint32_t row0 = chunk * 32u;
+    const uint32_t tid = chunk * 16u + v_sub;
+    const uint32_t warp = tid >> 5;
+    const uint32_t wlane = tid & 31u;
+    const uint32_t v_col = v_tile * 16u + v_sub;
+    const uint32_t row0 = chunk * 16u;
     const uint32_t qk_head = v_head / (v_heads / qk_heads);
     const uint32_t qk_dim = qk_heads * dim;
     const uint32_t qkv_stride = (2u * qk_heads + v_heads) * dim;
@@ -643,137 +937,114 @@ extern "C" __global__ void ion_gdn_verify_readonly128_tree(
     const size_t head_elems = static_cast<size_t>(dim) * dim;
     const size_t ckpt_stride = static_cast<size_t>(v_heads) * head_elems;
     const size_t head_offset = static_cast<size_t>(v_head) * head_elems;
-    float col_s[32];
+    float col_s[16];
     #pragma unroll
-    for (uint32_t j = 0u; j < 32u; ++j) {
-        col_s[j] = rec_state[head_offset + static_cast<size_t>(row0 + j) * dim + col];
+    for (uint32_t j = 0u; j < 16u; ++j) {
+        col_s[j] = rec_state[head_offset + static_cast<size_t>(row0 + j) * dim + v_col];
     }
 
     __shared__ float s_q[dim];
     __shared__ float s_k[dim];
-    __shared__ float s_v[dim];
-    __shared__ float s_part[4][dim];
+    __shared__ float s_v[16];
+    __shared__ float s_part[8][16];
     __shared__ float s_red_q[4];
     __shared__ float s_red_k[4];
-    __shared__ float s_red_o[4];
     __shared__ float s_alpha;
     __shared__ float s_beta;
 
     const float a_log_h = a_log[v_head];
     const float dt_bias_h = dt_bias[v_head];
-    const float norm_w_c = (chunk == 0u) ? __bfloat162float(norm_w[col]) : 0.0f;
 
     for (uint32_t t = 0u; t < tokens; ++t) {
         const int32_t ld = load_slots[t];
         if (ld >= 0) {
             const float* src = tree_checkpoints + static_cast<size_t>(ld) * ckpt_stride + head_offset;
             #pragma unroll
-            for (uint32_t j = 0u; j < 32u; ++j) {
-                col_s[j] = src[static_cast<size_t>(row0 + j) * dim + col];
+            for (uint32_t j = 0u; j < 16u; ++j) {
+                col_s[j] = src[static_cast<size_t>(row0 + j) * dim + v_col];
             }
         }
 
         const __nv_bfloat16* qkv_t = qkv_conv + static_cast<size_t>(t) * qkv_stride;
-        float q_raw = 0.0f;
-        float k_raw = 0.0f;
+        const float q_raw = __bfloat162float(qkv_t[qk_head * dim + tid]);
+        const float k_raw = __bfloat162float(qkv_t[qk_dim + qk_head * dim + tid]);
         if (chunk == 0u) {
-            q_raw = __bfloat162float(qkv_t[qk_head * dim + col]);
-            k_raw = __bfloat162float(qkv_t[qk_dim + qk_head * dim + col]);
-            s_v[col] = __bfloat162float(qkv_t[2u * qk_dim + v_head * dim + col]);
-            float q2 = q_raw * q_raw;
-            float k2 = k_raw * k_raw;
-            #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) {
-                q2 += __shfl_xor_sync(0xffffffffu, q2, off);
-                k2 += __shfl_xor_sync(0xffffffffu, k2, off);
-            }
-            if ((col & 31u) == 0u) {
-                s_red_q[col >> 5] = q2;
-                s_red_k[col >> 5] = k2;
-            }
-            if (col == 0u) {
-                const __nv_bfloat16* ab_t = ab_raw + static_cast<size_t>(t) * 2u * v_heads;
-                float a_raw = __bfloat162float(ab_t[v_head]);
-                float b_raw = __bfloat162float(ab_t[v_heads + v_head]);
-                s_alpha = expf(-expf(a_log_h) * softplus_f32(a_raw + dt_bias_h));
-                s_beta = sigmoid_f32(b_raw);
-            }
+            s_v[v_sub] = __bfloat162float(qkv_t[2u * qk_dim + v_head * dim + v_col]);
+        }
+        float q2 = q_raw * q_raw;
+        float k2 = k_raw * k_raw;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            q2 += __shfl_xor_sync(0xffffffffu, q2, off);
+            k2 += __shfl_xor_sync(0xffffffffu, k2, off);
+        }
+        if (wlane == 0u) {
+            s_red_q[warp] = q2;
+            s_red_k[warp] = k2;
+        }
+        if (tid == 0u) {
+            const __nv_bfloat16* ab_t = ab_raw + static_cast<size_t>(t) * 2u * v_heads;
+            float a_raw = __bfloat162float(ab_t[v_head]);
+            float b_raw = __bfloat162float(ab_t[v_heads + v_head]);
+            s_alpha = expf(-expf(a_log_h) * softplus_f32(a_raw + dt_bias_h));
+            s_beta = sigmoid_f32(b_raw);
         }
         __syncthreads();
 
-        if (chunk == 0u) {
-            float q_tot = (s_red_q[0] + s_red_q[1]) + (s_red_q[2] + s_red_q[3]);
-            float k_tot = (s_red_k[0] + s_red_k[1]) + (s_red_k[2] + s_red_k[3]);
-            float q_inv = (1.0f / sqrtf(q_tot + eps)) * 0.08838834764831845f;
-            float k_inv = 1.0f / sqrtf(k_tot + eps);
-            s_q[col] = q_raw * q_inv;
-            s_k[col] = k_raw * k_inv;
-        }
+        const float q_tot = (s_red_q[0] + s_red_q[1]) + (s_red_q[2] + s_red_q[3]);
+        const float k_tot = (s_red_k[0] + s_red_k[1]) + (s_red_k[2] + s_red_k[3]);
+        s_q[tid] = q_raw * (rsqrtf(q_tot + eps) * 0.08838834764831845f);
+        s_k[tid] = k_raw * rsqrtf(k_tot + eps);
         __syncthreads();
 
         const float alpha = s_alpha;
         const float beta = s_beta;
         float vp = 0.0f;
         #pragma unroll
-        for (uint32_t j = 0u; j < 32u; ++j) {
+        for (uint32_t j = 0u; j < 16u; ++j) {
             vp = fmaf(__fmul_rn(alpha, col_s[j]), s_k[row0 + j], vp);
         }
-        s_part[chunk][col] = vp;
+        s_part[chunk][v_sub] = vp;
         __syncthreads();
 
         const float v_pred =
-            (s_part[0][col] + s_part[1][col]) + (s_part[2][col] + s_part[3][col]);
-        const float delta = beta * (s_v[col] - v_pred);
+            ((s_part[0][v_sub] + s_part[1][v_sub]) + (s_part[2][v_sub] + s_part[3][v_sub]))
+            + ((s_part[4][v_sub] + s_part[5][v_sub]) + (s_part[6][v_sub] + s_part[7][v_sub]));
+        const float delta = beta * (s_v[v_sub] - v_pred);
 
         if (chunk == 0u) {
             float* saved = reinterpret_cast<float*>(updates + static_cast<size_t>(t) * update_stride)
                 + static_cast<size_t>(v_head) * (2u * dim + 1u);
-            saved[col] = s_k[col];
-            saved[dim + col] = delta;
-            if (col == 0u) saved[2u * dim] = alpha;
+            saved[v_col] = s_k[v_col];
+            saved[dim + v_col] = delta;
+            if (v_tile == 0u && v_sub == 0u) saved[2u * dim] = alpha;
         }
 
         float ov = 0.0f;
         #pragma unroll
-        for (uint32_t j = 0u; j < 32u; ++j) {
+        for (uint32_t j = 0u; j < 16u; ++j) {
             const float s_new = fmaf(alpha, col_s[j], __fmul_rn(delta, s_k[row0 + j]));
             col_s[j] = s_new;
             ov = fmaf(s_new, s_q[row0 + j], ov);
         }
-        s_part[chunk][col] = ov;
+        s_part[chunk][v_sub] = ov;
         __syncthreads();
+
+        if (chunk == 0u) {
+            const float o_val =
+                ((s_part[0][v_sub] + s_part[1][v_sub]) + (s_part[2][v_sub] + s_part[3][v_sub]))
+                + ((s_part[4][v_sub] + s_part[5][v_sub]) + (s_part[6][v_sub] + s_part[7][v_sub]));
+            const uint64_t out_idx = static_cast<uint64_t>(t) * v_heads * dim + v_head * dim + v_col;
+            out[out_idx] = __float2bfloat16(o_val);
+        }
 
         const int32_t sv = save_slots[t];
         if (sv >= 0) {
             float* dst = tree_checkpoints + static_cast<size_t>(sv) * ckpt_stride + head_offset;
             #pragma unroll
-            for (uint32_t j = 0u; j < 32u; ++j) {
-                dst[static_cast<size_t>(row0 + j) * dim + col] = col_s[j];
+            for (uint32_t j = 0u; j < 16u; ++j) {
+                dst[static_cast<size_t>(row0 + j) * dim + v_col] = col_s[j];
             }
-        }
-
-        float o_bf16_f32 = 0.0f;
-        if (chunk == 0u) {
-            float o_val =
-                (s_part[0][col] + s_part[1][col]) + (s_part[2][col] + s_part[3][col]);
-            o_bf16_f32 = __bfloat162float(__float2bfloat16(o_val));
-            float o2 = o_bf16_f32 * o_bf16_f32;
-            #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) {
-                o2 += __shfl_xor_sync(0xffffffffu, o2, off);
-            }
-            if ((col & 31u) == 0u) s_red_o[col >> 5] = o2;
-        }
-        __syncthreads();
-
-        if (chunk == 0u) {
-            float o_tot = (s_red_o[0] + s_red_o[1]) + (s_red_o[2] + s_red_o[3]);
-            float inv_rms = rsqrtf(o_tot * (1.0f / 128.0f) + eps);
-            uint64_t out_idx = static_cast<uint64_t>(t) * v_heads * dim + v_head * dim + col;
-            float norm_val = __bfloat162float(__float2bfloat16(o_bf16_f32 * inv_rms * norm_w_c));
-            float z_val = __bfloat162float(z_raw[out_idx]);
-            float gate_val = sigmoid_gate ? sigmoid_f32(z_val) : silu_f32(z_val);
-            out[out_idx] = __float2bfloat16(norm_val * gate_val);
         }
         __syncthreads();
     }
@@ -784,24 +1055,31 @@ struct GdnAcceptedPath {
     uint32_t len;
 };
 
-// Replays ONLY the winning root-to-leaf accepted path into GDN state and conv tail.
+// Replays ONLY the winning root-to-leaf accepted path into GDN state and conv tail,
+// using 128-bit `float4` state transactions (4x fewer memory transactions and CTAs).
 extern "C" __global__ void ion_gdn_commit_layers_tree(
     const __grid_constant__ GdnCommitBatch batch, GdnAcceptedPath path
 ) {
     const GdnCommitLayer& layer = batch.layers[blockIdx.y];
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     const uint32_t rows = path.len;
-    if (i < layer.heads * 128u * 128u) {
-        const uint32_t head = i / (128u * 128u);
-        const uint32_t key = (i / 128u) % 128u;
-        const uint32_t value = i % 128u;
-        float cell = layer.state[i];
+    if (i < layer.heads * 128u * 32u) {
+        const uint32_t head = i >> 12;
+        const uint32_t key = (i >> 5) & 127u;
+        const uint32_t val4 = (i & 31u) << 2;
+        float4* state4 = reinterpret_cast<float4*>(layer.state);
+        float4 cell = state4[i];
         for (uint32_t r = 0u; r < rows; ++r) {
             const uint32_t node = path.nodes[r];
             const float* record = layer.updates + (node * layer.heads + head) * 257u;
-            cell = fmaf(record[256], cell, __fmul_rn(record[128u + value], record[key]));
+            const float alpha = __ldg(&record[256]);
+            const float kv = __ldg(&record[key]);
+            cell.x = fmaf(alpha, cell.x, __fmul_rn(__ldg(&record[128u + val4 + 0u]), kv));
+            cell.y = fmaf(alpha, cell.y, __fmul_rn(__ldg(&record[128u + val4 + 1u]), kv));
+            cell.z = fmaf(alpha, cell.z, __fmul_rn(__ldg(&record[128u + val4 + 2u]), kv));
+            cell.w = fmaf(alpha, cell.w, __fmul_rn(__ldg(&record[128u + val4 + 3u]), kv));
         }
-        layer.state[i] = cell;
+        state4[i] = cell;
     }
     if (i < layer.channels) {
         const uint32_t history = layer.kernel - 1u;

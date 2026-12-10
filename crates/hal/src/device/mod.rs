@@ -1,9 +1,12 @@
-//! Startup hardware probing. Every placement decision upstream starts from a
-//! [`DeviceProfile`], so new GPU generations only change what is probed here.
+//! Hardware probing and host memory operations.
+//!
+//! Every placement decision upstream starts from a [`DeviceProfile`].
 
 mod bandwidth;
 mod host;
 mod profile;
 
 pub use host::host_memory_bytes;
+#[cfg(windows)]
+pub use host::prefetch_readonly_rows;
 pub use profile::{DeviceProfile, MemoryKind, SmVersion};

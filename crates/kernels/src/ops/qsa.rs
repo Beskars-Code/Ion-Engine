@@ -8,6 +8,40 @@ use ion_hal::{DevicePtr, LaunchConfig, Stream};
 use super::{KernelOps, reduction_block};
 use crate::error::Result;
 
+/// Per-layer quantized KV tree commit descriptor passed by value via `__grid_constant__`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct QsaCommitQuantLayer {
+    pub k_in: u64,
+    pub v_in: u64,
+    pub idx_k_in: u64,
+    pub k_cache: u64,
+    pub v_cache: u64,
+    pub k_scales: u64,
+    pub v_scales: u64,
+    pub idx_k_cache: u64,
+    pub kv_heads: u32,
+    pub head_dim: u32,
+    pub idx_dim: u32,
+    pub kv_mode: u32,
+}
+const _: () = assert!(size_of::<QsaCommitQuantLayer>() == 80);
+
+/// Per-layer official QSA compressed indexer tree commit descriptor passed via `__grid_constant__`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct QsaCompressIdxLayer {
+    pub idx_k_in: u64,
+    pub idx_k_tail: u64,
+    pub idx_k_norm: u64,
+    pub idx_k_cache: u64,
+    pub idx_dim: u32,
+    pub rope_dim: u32,
+    pub block_size: u32,
+    pub reserved: u32,
+}
+const _: () = assert!(size_of::<QsaCompressIdxLayer>() == 48);
+
 pub struct HeadNormRopeArgs {
     pub x: DevicePtr,
     pub weight: DevicePtr,
@@ -131,6 +165,7 @@ pub struct QsaIndexCompressedArgs {
     pub scores_stride: u32,
     pub grid_blocks: u32,
     pub topk_blocks: u32,
+    pub long_prefill: bool,
 }
 
 pub struct QsaStageKvArgs {
@@ -589,9 +624,56 @@ impl KernelOps {
     /// # Safety
     /// All device pointers in `args` must remain live and properly sized until `stream` finishes.
     pub unsafe fn qsa_sparse_attn(&self, stream: &Stream, args: QsaSparseAttnArgs) -> Result<()> {
-        let func = self.qsa.function(c"ion_qsa_sparse_attn")?;
-        let block = reduction_block(args.head_dim);
-        let smem = (args.head_dim + block) * size_of::<f32>() as u32;
+        let use_nvfp4_prefill = args.tokens > 1
+            && args.pos_ptr.is_none()
+            && args.kv_mode == 2
+            && args.k_scales.is_some()
+            && args.v_scales.is_some()
+            && (args.q_heads, args.kv_heads, args.head_dim, args.block_size) == (16, 2, 256, 4);
+        let use_dense_tc = use_nvfp4_prefill
+            && args.stage_orig_blocks.is_none()
+            && args.tokens >= 64
+            && args.start_pos.saturating_add(args.tokens)
+                <= args
+                    .topk_blocks
+                    .saturating_sub(1)
+                    .saturating_mul(args.block_size);
+        let use_gqa8 = use_nvfp4_prefill && args.tokens >= 64;
+        let (name, grid_x, grid_y, block, smem) = if use_dense_tc {
+            (
+                c"ion_qsa_dense_attn_nvfp4_prefill_tc",
+                args.tokens.div_ceil(8),
+                2u32,
+                128,
+                0,
+            )
+        } else if use_gqa8 {
+            (
+                c"ion_qsa_sparse_attn_nvfp4_prefill_gqa8",
+                args.tokens,
+                2u32,
+                256,
+                0,
+            )
+        } else if use_nvfp4_prefill {
+            (
+                c"ion_qsa_sparse_attn_nvfp4_prefill",
+                args.tokens,
+                args.q_heads,
+                256,
+                0,
+            )
+        } else {
+            let block = reduction_block(args.head_dim);
+            (
+                c"ion_qsa_sparse_attn",
+                args.tokens,
+                args.q_heads,
+                block,
+                (args.head_dim + block) * size_of::<f32>() as u32,
+            )
+        };
+        let func = self.qsa.function(name)?;
         let (
             mut q,
             mut k_cache,
@@ -655,7 +737,7 @@ impl KernelOps {
             (&raw mut kv_mode).cast::<c_void>(),
         ];
         let cfg = LaunchConfig {
-            grid: [tokens, q_heads, 1],
+            grid: [grid_x, grid_y, 1],
             block: [block, 1, 1],
             shared_mem_bytes: smem,
         };
@@ -668,8 +750,14 @@ impl KernelOps {
     /// # Safety
     /// All device pointers in `args` must remain live and properly sized until `stream` finishes.
     pub unsafe fn qsa_flash_decode(&self, stream: &Stream, args: QsaFlashDecodeArgs) -> Result<()> {
+        let gqa8_nvfp4 = args.kv_mode == 2
+            && args.k_scales.is_some()
+            && args.v_scales.is_some()
+            && (args.q_heads, args.kv_heads, args.head_dim, args.block_size) == (16, 2, 256, 4);
         let split_256 = args.head_dim == 256 && args.rows <= 8;
-        let split_fn = self.qsa.function(if split_256 {
+        let split_fn = self.qsa.function(if gqa8_nvfp4 {
+            c"ion_qsa_flash_decode_split_256_nvfp4_gqa8"
+        } else if split_256 {
             c"ion_qsa_flash_decode_split_256"
         } else {
             c"ion_qsa_flash_decode_split"
@@ -749,9 +837,13 @@ impl KernelOps {
             (&raw mut selected_stride).cast::<c_void>(),
         ];
         let split_cfg = LaunchConfig {
-            grid: [q_heads, num_splits, args.rows],
-            block: [block, 1, 1],
-            shared_mem_bytes: if split_256 { 0 } else { smem },
+            grid: [
+                if gqa8_nvfp4 { kv_heads } else { q_heads },
+                num_splits,
+                args.rows,
+            ],
+            block: [if gqa8_nvfp4 { 256 } else { block }, 1, 1],
+            shared_mem_bytes: if gqa8_nvfp4 || split_256 { 0 } else { smem },
         };
         unsafe { split_fn.launch(stream, split_cfg, &mut split_params)? };
 
@@ -880,7 +972,15 @@ impl KernelOps {
         ancestor_masks: DevicePtr,
     ) -> Result<()> {
         debug_assert_eq!(args.head_dim, 256);
-        let split_fn = self.qsa.function(c"ion_qsa_flash_decode_split_256_tree")?;
+        let gqa8_nvfp4 = args.kv_mode == 2
+            && args.k_scales.is_some()
+            && args.v_scales.is_some()
+            && (args.q_heads, args.kv_heads, args.head_dim, args.block_size) == (16, 2, 256, 4);
+        let split_fn = self.qsa.function(if gqa8_nvfp4 {
+            c"ion_qsa_flash_decode_split_256_tree_nvfp4_gqa8"
+        } else {
+            c"ion_qsa_flash_decode_split_256_tree"
+        })?;
         let combine_fn = self.qsa.function(c"ion_qsa_flash_decode_combine")?;
         let block = 256u32;
 
@@ -963,7 +1063,11 @@ impl KernelOps {
             (&raw mut selected_stride).cast::<c_void>(),
         ];
         let split_cfg = LaunchConfig {
-            grid: [q_heads, num_splits, args.rows],
+            grid: [
+                if gqa8_nvfp4 { kv_heads } else { q_heads },
+                num_splits,
+                args.rows,
+            ],
             block: [block, 1, 1],
             shared_mem_bytes: 0,
         };
@@ -1103,6 +1207,49 @@ impl KernelOps {
         Ok(())
     }
 
+    /// Batched multi-layer quantized KV commit for accepted tree nodes (up to 16 layers per launch).
+    ///
+    /// # Safety
+    /// Every layer descriptor must satisfy `kv_cache_append_quant_tree`'s pointer contracts and
+    /// target disjoint KV buffers.
+    pub unsafe fn kv_cache_append_quant_layers_tree(
+        &self,
+        stream: &Stream,
+        layers: &[QsaCommitQuantLayer],
+        block_table: Option<DevicePtr>,
+        mut path: super::TreeAcceptedPath,
+        mut start_pos: u32,
+    ) -> Result<()> {
+        if path.len == 0 || layers.is_empty() {
+            return Ok(());
+        }
+        let func = self
+            .qsa
+            .function(c"ion_kv_cache_append_quant_layers_tree")?;
+        let mut bt = block_table.map_or(0u64, |p| p.0);
+        for chunk in layers.chunks(16) {
+            let max_kv_heads = chunk.iter().map(|l| l.kv_heads).max().unwrap_or(1);
+            let max_head_dim = chunk.iter().map(|l| l.head_dim).max().unwrap_or(32);
+            let block = reduction_block(max_head_dim);
+            let smem = (2 * max_head_dim + block) * size_of::<f32>() as u32;
+            let mut batch = [QsaCommitQuantLayer::default(); 16];
+            batch[..chunk.len()].copy_from_slice(chunk);
+            let mut params = [
+                batch.as_mut_ptr().cast::<c_void>(),
+                (&raw mut bt).cast::<c_void>(),
+                (&raw mut path).cast::<c_void>(),
+                (&raw mut start_pos).cast::<c_void>(),
+            ];
+            let cfg = LaunchConfig {
+                grid: [path.len, max_kv_heads, chunk.len() as u32],
+                block: [block, 1, 1],
+                shared_mem_bytes: smem,
+            };
+            unsafe { func.launch(stream, cfg, &mut params)? };
+        }
+        Ok(())
+    }
+
     /// Online official QSA indexer compression (`4` raw tokens -> `1` normed+RoPE'd BF16 group).
     ///
     /// # Safety
@@ -1210,6 +1357,53 @@ impl KernelOps {
         Ok(())
     }
 
+    /// Batched multi-layer official QSA indexer compression for accepted tree nodes (<= 16 layers/launch).
+    ///
+    /// # Safety
+    /// Every layer descriptor must satisfy `qsa_compress_idx_k_tree`'s pointer contracts and
+    /// target disjoint indexer buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn qsa_compress_idx_k_layers_tree(
+        &self,
+        stream: &Stream,
+        layers: &[QsaCompressIdxLayer],
+        block_table: Option<DevicePtr>,
+        mut path: super::TreeAcceptedPath,
+        mut start_pos: u32,
+        mut eps: f32,
+        mut rope_theta: f32,
+    ) -> Result<()> {
+        if path.len == 0 || layers.is_empty() {
+            return Ok(());
+        }
+        let func = self.qsa.function(c"ion_qsa_compress_idx_k_layers_tree")?;
+        let mut bt = block_table.map_or(0u64, |p| p.0);
+        for chunk in layers.chunks(16) {
+            let max_idx_dim = chunk.iter().map(|l| l.idx_dim).max().unwrap_or(32);
+            let min_blk = chunk.iter().map(|l| l.block_size.max(1)).min().unwrap_or(1);
+            let block = reduction_block(max_idx_dim);
+            let smem = (max_idx_dim + block) * size_of::<f32>() as u32;
+            let max_groups = (path.len / min_blk + 1).clamp(1, 16);
+            let mut batch = [QsaCompressIdxLayer::default(); 16];
+            batch[..chunk.len()].copy_from_slice(chunk);
+            let mut params = [
+                batch.as_mut_ptr().cast::<c_void>(),
+                (&raw mut bt).cast::<c_void>(),
+                (&raw mut path).cast::<c_void>(),
+                (&raw mut start_pos).cast::<c_void>(),
+                (&raw mut eps).cast::<c_void>(),
+                (&raw mut rope_theta).cast::<c_void>(),
+            ];
+            let cfg = LaunchConfig {
+                grid: [max_groups, chunk.len() as u32, 1],
+                block: [block, 1, 1],
+                shared_mem_bytes: smem,
+            };
+            unsafe { func.launch(stream, cfg, &mut params)? };
+        }
+        Ok(())
+    }
+
     /// Multi-row warp-tiled scoring over pre-compressed official QSA indexer keys + exact radix top-k.
     ///
     /// # Safety
@@ -1240,8 +1434,24 @@ impl KernelOps {
         args: QsaIndexCompressedArgs,
         prefix_only: bool,
     ) -> Result<()> {
+        let max_seq = if prefix_only {
+            args.start_pos
+        } else {
+            args.start_pos.saturating_add(args.tokens)
+        };
+        let groups = (max_seq / args.block_size).min(args.scores_stride);
+        let use_tensor_cores = args.long_prefill
+            && !prefix_only
+            && args.pos_ptr.is_none()
+            && args.tokens % 16 == 0
+            && args.idx_heads == 4
+            && args.idx_head_dim == 128
+            && args.block_size == 4
+            && groups >= 1024;
         let score_fn = self.qsa.function(if prefix_only {
             c"ion_qsa_block_scores_compressed_tree"
+        } else if use_tensor_cores {
+            c"ion_qsa_block_scores_compressed_prefill"
         } else {
             c"ion_qsa_block_scores_compressed"
         })?;
@@ -1263,6 +1473,7 @@ impl KernelOps {
             args.block_size,
         );
         let mut scores_stride = args.scores_stride;
+        let mut topk_blocks = args.topk_blocks;
         let mut score_params = [
             (&raw mut idx_q).cast::<c_void>(),
             (&raw mut idx_k_cache).cast::<c_void>(),
@@ -1275,19 +1486,23 @@ impl KernelOps {
             (&raw mut idx_head_dim).cast::<c_void>(),
             (&raw mut block_size).cast::<c_void>(),
             (&raw mut scores_stride).cast::<c_void>(),
+            (&raw mut topk_blocks).cast::<c_void>(),
         ];
         let score_cfg = LaunchConfig {
-            grid: [args.grid_blocks.max(1), 1, 1],
+            grid: if use_tensor_cores {
+                [groups.div_ceil(16), tokens / 16, 1]
+            } else {
+                [args.grid_blocks.max(1), 1, 1]
+            },
             block: [128, 1, 1],
             shared_mem_bytes: 0,
         };
-        unsafe { score_fn.launch(stream, score_cfg, &mut score_params)? };
+        // The official selector emits all complete groups and the tail without reading scores.
+        if args.pos_ptr.is_some() || groups > topk_blocks {
+            unsafe { score_fn.launch(stream, score_cfg, &mut score_params)? };
+        }
 
-        let (mut sel_blocks, mut sel_counts, mut topk_blocks) = (
-            args.selected_blocks.0,
-            args.selected_counts.0,
-            args.topk_blocks,
-        );
+        let (mut sel_blocks, mut sel_counts) = (args.selected_blocks.0, args.selected_counts.0);
         let mut select_params = [
             (&raw mut block_scores).cast::<c_void>(),
             (&raw mut sel_blocks).cast::<c_void>(),

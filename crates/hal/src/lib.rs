@@ -18,6 +18,8 @@ mod stream;
 
 pub use context::Context;
 pub use cublaslt::CublasLt;
+#[cfg(windows)]
+pub use device::prefetch_readonly_rows;
 pub use device::{DeviceProfile, MemoryKind, SmVersion, host_memory_bytes};
 pub use error::{HalError, Result};
 pub use graph::{CudaGraph, GraphCapture};

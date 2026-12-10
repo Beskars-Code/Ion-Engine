@@ -1,0 +1,1216 @@
+{
+  "date": "2026-12-09",
+  "gpu": "RTX 5080 16 GB",
+  "ion_git_base": "7d0d996",
+  "llama_cpp_build": "b13104 / 60caf033b",
+  "sampling": {
+    "temperature": 0.7,
+    "top_k": 40,
+    "top_p": 0.95,
+    "max_tokens": 1536,
+    "concurrency": 1
+  },
+  "timing": "One request at a time on localhost. Mixed decode counts all generated tokens, including thinking. Median is over five prompts x three seeds. Pooled is sum(tokens - 1) / sum(seconds after the first streamed token).",
+  "frozen_panel_sha256": "70ea6805d600c69a210562770127ddfb9b0df2a9983a9adbe57d67fe67db9369",
+  "panel_ids": [
+    "gsm-test-1148",
+    "gsm-test-0758",
+    "gsm-test-1170",
+    "gsm-test-0300",
+    "gsm-test-0260",
+    "gsm-test-1006",
+    "gsm-test-0908",
+    "gsm-test-1008",
+    "gsm-test-1271",
+    "gsm-test-0286",
+    "gsm-test-0903",
+    "gsm-test-0952",
+    "code-compressRuns",
+    "code-mergeBusy",
+    "code-scheduleTasks",
+    "code-decodeFields"
+  ],
+  "gsm8k_revision": "3101c7d5072418e28b9008a6636bde82a006892c",
+  "gsm8k_holdout_seed": 42,
+  "gsm8k_holdout_rows_zero_based": [
+    1136,
+    33,
+    1114,
+    508,
+    325,
+    1065,
+    517,
+    614,
+    530,
+    1177,
+    1318,
+    1010,
+    295,
+    551,
+    241,
+    659,
+    675,
+    1154,
+    1036,
+    540,
+    157,
+    871,
+    673,
+    251,
+    214,
+    550,
+    1309,
+    815,
+    1051,
+    612,
+    615,
+    603,
+    487,
+    762,
+    294,
+    1283,
+    725,
+    1017,
+    499,
+    1210,
+    716,
+    891,
+    627,
+    370,
+    170,
+    1109,
+    1277,
+    507
+  ],
+  "humaneval": {
+    "source_revision": "b9453e8f1865df0a0057a1383767caa400acfbcf",
+    "selection_seed_he20": 470201,
+    "max_tokens": 512,
+    "temperature": 0,
+    "reasoning_effort": "off",
+    "scoring": "pass@1, body-only, official tests executed under WASI"
+  },
+  "references": {
+    "daslab_gguf_revision": "5ad37d0645bfce69cab202c1077fad1243e25bed",
+    "daslab_backbone_sha256": "d7d93422aa6c6dc9b98aec2e641f4d623c01345e51a7252056694c794e09af11",
+    "external_ngram_sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+    "external_dflash_sha256": "6105d5449d575c797247cd624b72fe8c36f5507d371285ce1036a902edb8b4ca",
+    "qwen_fp8_revision": "96ea0a8503cae69ab63ba4710bce595e50d2998e",
+    "wikitext_revision": "b08601e04326c79dfdd32d625aee71d232d685c3"
+  },
+  "runs": [
+    {
+      "engine_and_draft": "native DFlash2",
+      "checkpoint": "ion-w2rco-1m",
+      "context": 1048576,
+      "routed_weight_bytes": 9932111872,
+      "indexed_tensor_bytes": 35922795982,
+      "spec_accept_threshold": 0.25,
+      "panel": {
+        "42": {
+          "passed": 14,
+          "total": 16,
+          "missed": [
+            "gsm-test-0952",
+            "code-scheduleTasks"
+          ]
+        },
+        "43": {
+          "passed": 14,
+          "total": 16,
+          "missed": [
+            "gsm-test-0952",
+            "code-scheduleTasks"
+          ]
+        },
+        "44": {
+          "passed": 14,
+          "total": 16,
+          "missed": [
+            "gsm-test-0952",
+            "code-scheduleTasks"
+          ]
+        }
+      },
+      "gsm8k_holdout": {
+        "passed": 42,
+        "total": 48,
+        "missed": [
+          "gsm-hold-33",
+          "gsm-hold-241",
+          "gsm-hold-675",
+          "gsm-hold-871",
+          "gsm-hold-550",
+          "gsm-hold-1309"
+        ]
+      },
+      "mixed_by_seed": {
+        "42": {
+          "requests": 5,
+          "median": 300.2,
+          "pooled": 308.4
+        },
+        "43": {
+          "requests": 5,
+          "median": 305.8,
+          "pooled": 295.8
+        },
+        "44": {
+          "requests": 5,
+          "median": 344.7,
+          "pooled": 324.2
+        }
+      },
+      "mixed_combined": {
+        "requests": 15,
+        "median": 305.8,
+        "pooled": 307.7
+      },
+      "humaneval_20": {
+        "passed": 15,
+        "tasks": 20,
+        "median_decode_tps": 507.5344020458569,
+        "pooled_decode_tps": 492.6702649561368
+      },
+      "humaneval_164": {
+        "passed": 135,
+        "tasks": 164,
+        "median_decode_tps": 469.45533101232786,
+        "pooled_decode_tps": 457.9052645787839
+      }
+    },
+    {
+      "engine_and_draft": "native DFlash2",
+      "checkpoint": "ion-w2alloc-8875-1m",
+      "context": 1048576,
+      "routed_weight_bytes": 9529458688,
+      "indexed_tensor_bytes": 35520142798,
+      "spec_accept_threshold": 0.25,
+      "replay": {
+        "source_index_sha256": [
+          "5ec4dbb7216a3e7fea3531cfd9cfa1195ade626e911dbb35632a6a29f448a337",
+          "d9d1af11e40e1eeea58fd0098e6f4fa5ffd4634e5965f6c0e9b329268c4d08a2"
+        ],
+        "routed_shard_sha256": "8aed0433ec1726cdc8cbd2053c85306b96005285f0d6bcb3845f5e3d993d2465",
+        "output_metadata_sha256": {
+          "ion_quantization.json": "112af59ae6a34d7a372e8bd6a09a7a5acf593db747add9ebba551e4b27ac3a7b",
+          "config.json": "e2ccefc0a6f0fcac5adf8fc5ff8f72550aa08c2316997c1bc2172ecfab74f5dc",
+          "model.safetensors.index.json": "bfa2ea2c0ea3e60dce07c47df60f0fed476136e72240f06b9390b3eef7d0c3d6"
+        }
+      },
+      "fitted_allocation": {
+        "sources": [
+          "ion-w2rco-1m",
+          "ion-w2fast-1m"
+        ],
+        "gate_up_down_source_indices_by_layer": [
+          "00",
+          "11",
+          "11",
+          "00",
+          "00",
+          "00",
+          "00",
+          "00",
+          "00",
+          "01",
+          "00",
+          "00",
+          "00",
+          "10",
+          "00",
+          "00",
+          "00",
+          "01",
+          "11",
+          "01",
+          "11",
+          "11",
+          "11",
+          "11",
+          "11",
+          "11",
+          "00",
+          "00",
+          "10",
+          "00",
+          "00",
+          "11",
+          "11",
+          "11",
+          "01",
+          "00",
+          "00",
+          "11",
+          "00",
+          "00"
+        ],
+        "score_table_sha256": "fb3c5fdbb2f6d3d9e912ef47c429452b7e48d050574eaeead161600102ab1696"
+      },
+      "panel": {
+        "42": {
+          "passed": 12,
+          "total": 16,
+          "missed": [
+            "gsm-test-0952",
+            "code-mergeBusy",
+            "code-scheduleTasks",
+            "code-decodeFields"
+          ]
+        },
+        "43": {
+          "passed": 12,
+          "total": 16,
+          "missed": [
+            "gsm-test-0952",
+            "code-mergeBusy",
+            "code-scheduleTasks",
+            "code-decodeFields"
+          ]
+        },
+        "44": {
+          "passed": 12,
+          "total": 16,
+          "missed": [
+            "gsm-test-0952",
+            "code-mergeBusy",
+            "code-scheduleTasks",
+            "code-decodeFields"
+          ]
+        }
+      },
+      "gsm8k_holdout": {
+        "passed": 42,
+        "total": 48,
+        "missed": [
+          "gsm-hold-530",
+          "gsm-hold-675",
+          "gsm-hold-871",
+          "gsm-hold-550",
+          "gsm-hold-1309",
+          "gsm-hold-615"
+        ]
+      },
+      "mixed_by_seed": {
+        "42": {
+          "requests": 5,
+          "median": 306.5,
+          "pooled": 315.5
+        },
+        "43": {
+          "requests": 5,
+          "median": 317.0,
+          "pooled": 313.6
+        },
+        "44": {
+          "requests": 5,
+          "median": 310.2,
+          "pooled": 306.8
+        }
+      },
+      "mixed_combined": {
+        "requests": 15,
+        "median": 313.5,
+        "pooled": 311.8
+      },
+      "humaneval_20": {
+        "passed": 15,
+        "tasks": 20,
+        "median_decode_tps": 494.46980447671933,
+        "pooled_decode_tps": 493.4031102608694
+      }
+    },
+    {
+      "engine_and_draft": "native DFlash2",
+      "checkpoint": "ion-w2route-8875-1m",
+      "context": 1048576,
+      "routed_weight_bytes": 9529458688,
+      "indexed_tensor_bytes": 35520142798,
+      "spec_accept_threshold": 0.25,
+      "replay": {
+        "source_index_sha256": [
+          "5ec4dbb7216a3e7fea3531cfd9cfa1195ade626e911dbb35632a6a29f448a337",
+          "d9d1af11e40e1eeea58fd0098e6f4fa5ffd4634e5965f6c0e9b329268c4d08a2"
+        ],
+        "routed_shard_sha256": "baed56af9287d72576df6a9bc7f20f7d33d720d2350b5eb89298a626b4086d3a",
+        "output_metadata_sha256": {
+          "ion_quantization.json": "de608220dd6c6ca14b1efd75b6b5c4c3a834f7c74bdde85a47b7220a5854dfe3",
+          "config.json": "13471bc7ce168218faf893ce7d2585041331ea0e5608ef71f6a3bf98cb5fc2e9",
+          "model.safetensors.index.json": "bfa2ea2c0ea3e60dce07c47df60f0fed476136e72240f06b9390b3eef7d0c3d6"
+        }
+      },
+      "fitted_allocation": {
+        "sources": [
+          "ion-w2rco-1m",
+          "ion-w2fast-1m"
+        ],
+        "gate_up_down_source_indices_by_layer": [
+          "01",
+          "00",
+          "01",
+          "00",
+          "10",
+          "10",
+          "00",
+          "11",
+          "01",
+          "00",
+          "00",
+          "00",
+          "10",
+          "10",
+          "01",
+          "00",
+          "01",
+          "10",
+          "00",
+          "00",
+          "00",
+          "00",
+          "10",
+          "10",
+          "10",
+          "10",
+          "11",
+          "11",
+          "11",
+          "10",
+          "10",
+          "11",
+          "00",
+          "10",
+          "01",
+          "11",
+          "00",
+          "11",
+          "00",
+          "00"
+        ],
+        "score_table_sha256": "5690134b5615ce36cf0fb28f77a9a75b443221304a25388157e0ae0671df372b"
+      },
+      "panel": {
+        "42": {
+          "passed": 12,
+          "total": 16,
+          "missed": [
+            "gsm-test-0952",
+            "code-mergeBusy",
+            "code-scheduleTasks",
+            "code-decodeFields"
+          ]
+        },
+        "43": {
+          "passed": 12,
+          "total": 16,
+          "missed": [
+            "gsm-test-0952",
+            "code-mergeBusy",
+            "code-scheduleTasks",
+            "code-decodeFields"
+          ]
+        },
+        "44": {
+          "passed": 12,
+          "total": 16,
+          "missed": [
+            "gsm-test-0952",
+            "code-mergeBusy",
+            "code-scheduleTasks",
+            "code-decodeFields"
+          ]
+        }
+      },
+      "gsm8k_holdout": {
+        "passed": 41,
+        "total": 48,
+        "missed": [
+          "gsm-hold-241",
+          "gsm-hold-675",
+          "gsm-hold-871",
+          "gsm-hold-550",
+          "gsm-hold-1309",
+          "gsm-hold-615",
+          "gsm-hold-716"
+        ]
+      },
+      "mixed_by_seed": {
+        "42": {
+          "requests": 5,
+          "median": 318.0,
+          "pooled": 315.4
+        },
+        "43": {
+          "requests": 5,
+          "median": 340.3,
+          "pooled": 308.8
+        },
+        "44": {
+          "requests": 5,
+          "median": 315.6,
+          "pooled": 301.7
+        }
+      },
+      "mixed_combined": {
+        "requests": 15,
+        "median": 318.0,
+        "pooled": 308.4
+      },
+      "humaneval_20": {
+        "passed": 16,
+        "tasks": 20,
+        "median_decode_tps": 498.3866191378844,
+        "pooled_decode_tps": 482.20143501385616
+      },
+      "humaneval_164": {
+        "passed": 131,
+        "tasks": 164,
+        "median_decode_tps": 496.55223629239873,
+        "pooled_decode_tps": 485.4408910450032
+      }
+    },
+    {
+      "engine_and_draft": "native DFlash2",
+      "checkpoint": "ion-w2route-9125-1m",
+      "context": 1048576,
+      "routed_weight_bytes": 9797894144,
+      "indexed_tensor_bytes": 35788578254,
+      "spec_accept_threshold": 0.25,
+      "replay": {
+        "source_index_sha256": [
+          "5ec4dbb7216a3e7fea3531cfd9cfa1195ade626e911dbb35632a6a29f448a337",
+          "d9d1af11e40e1eeea58fd0098e6f4fa5ffd4634e5965f6c0e9b329268c4d08a2"
+        ],
+        "routed_shard_sha256": "f0d8f780efefa298a9fc1f5f8894f427fd80095b1f6435323d67cc5808d9479c",
+        "output_metadata_sha256": {
+          "ion_quantization.json": "3b14901d411ce5d18548adbe74fe925da9aef4bb7a5da05ffd845df5de61c664",
+          "config.json": "0f9a2a72c1a808c4c0597d8fc74761e12b2e2ff895bfff2afcb8685a400c95fd",
+          "model.safetensors.index.json": "f68daf8273a01c6a7a221981068eb74724209c9be6bef8b6b05d38c964c9b3c5"
+        }
+      },
+      "fitted_allocation": {
+        "sources": [
+          "ion-w2rco-1m",
+          "ion-w2fast-1m"
+        ],
+        "gate_up_down_source_indices_by_layer": [
+          "01",
+          "00",
+          "01",
+          "01",
+          "10",
+          "10",
+          "00",
+          "11",
+          "01",
+          "00",
+          "00",
+          "00",
+          "10",
+          "10",
+          "01",
+          "00",
+          "01",
+          "10",
+          "00",
+          "00",
+          "00",
+          "00",
+          "10",
+          "10",
+          "10",
+          "10",
+          "11",
+          "00",
+          "11",
+          "10",
+          "00",
+          "10",
+          "00",
+          "10",
+          "10",
+          "11",
+          "00",
+          "11",
+          "00",
+          "00"
+        ],
+        "score_table_sha256": "5690134b5615ce36cf0fb28f77a9a75b443221304a25388157e0ae0671df372b"
+      },
+      "panel": {
+        "42": {
+          "passed": 12,
+          "total": 16,
+          "missed": [
+            "gsm-test-0952",
+            "code-mergeBusy",
+            "code-scheduleTasks",
+            "code-decodeFields"
+          ]
+        },
+        "43": {
+          "passed": 12,
+          "total": 16,
+          "missed": [
+            "gsm-test-0952",
+            "code-mergeBusy",
+            "code-scheduleTasks",
+            "code-decodeFields"
+          ]
+        },
+        "44": {
+          "passed": 13,
+          "total": 16,
+          "missed": [
+            "gsm-test-0952",
+            "code-scheduleTasks",
+            "code-decodeFields"
+          ]
+        }
+      },
+      "gsm8k_holdout": {
+        "passed": 42,
+        "total": 48,
+        "missed": [
+          "gsm-hold-241",
+          "gsm-hold-675",
+          "gsm-hold-871",
+          "gsm-hold-550",
+          "gsm-hold-1309",
+          "gsm-hold-615"
+        ]
+      },
+      "mixed_by_seed": {
+        "42": {
+          "requests": 5,
+          "median": 303.6,
+          "pooled": 300.1
+        },
+        "43": {
+          "requests": 5,
+          "median": 286.2,
+          "pooled": 298.5
+        },
+        "44": {
+          "requests": 5,
+          "median": 318.3,
+          "pooled": 308.5
+        }
+      },
+      "mixed_combined": {
+        "requests": 15,
+        "median": 303.6,
+        "pooled": 302.3
+      },
+      "humaneval_20": {
+        "passed": 15,
+        "tasks": 20,
+        "median_decode_tps": 508.9757479531223,
+        "pooled_decode_tps": 512.0755664710819
+      },
+      "humaneval_164": {
+        "passed": 131,
+        "tasks": 164,
+        "median_decode_tps": 511.9706405897925,
+        "pooled_decode_tps": 500.09817022693784
+      }
+    },
+    {
+      "engine_and_draft": "native DFlash2",
+      "checkpoint": "ion-daslab-iq2s-1m",
+      "context": 1048576,
+      "routed_weight_bytes": 10078912512,
+      "indexed_tensor_bytes": 36069596622,
+      "spec_accept_threshold": 0.25,
+      "panel": {
+        "42": {
+          "passed": 14,
+          "total": 16,
+          "missed": [
+            "gsm-test-0952",
+            "code-scheduleTasks"
+          ]
+        },
+        "43": {
+          "passed": 14,
+          "total": 16,
+          "missed": [
+            "gsm-test-0952",
+            "code-scheduleTasks"
+          ]
+        },
+        "44": {
+          "passed": 14,
+          "total": 16,
+          "missed": [
+            "gsm-test-0952",
+            "code-scheduleTasks"
+          ]
+        }
+      },
+      "gsm8k_holdout": {
+        "passed": 44,
+        "total": 48,
+        "missed": [
+          "gsm-hold-241",
+          "gsm-hold-675",
+          "gsm-hold-1309",
+          "gsm-hold-507"
+        ]
+      },
+      "mixed_by_seed": {
+        "42": {
+          "requests": 5,
+          "median": 177.5,
+          "pooled": 158.4
+        },
+        "43": {
+          "requests": 5,
+          "median": 167.0,
+          "pooled": 155.3
+        },
+        "44": {
+          "requests": 5,
+          "median": 179.7,
+          "pooled": 162.1
+        }
+      },
+      "mixed_combined": {
+        "requests": 15,
+        "median": 177.5,
+        "pooled": 158.5
+      },
+      "humaneval_20": {
+        "passed": 16,
+        "tasks": 20,
+        "median_decode_tps": 250.27241799440122,
+        "pooled_decode_tps": 241.77891425141434
+      }
+    },
+    {
+      "engine_and_draft": "llama.cpp MTP",
+      "checkpoint": "DASLab GSQ-RCO IQ2_S",
+      "context": 32768,
+      "panel": {
+        "42": {
+          "passed": 14,
+          "total": 16,
+          "missed": [
+            "code-scheduleTasks",
+            "code-decodeFields"
+          ]
+        },
+        "43": {
+          "passed": 14,
+          "total": 16,
+          "missed": [
+            "gsm-test-0952",
+            "code-scheduleTasks"
+          ]
+        },
+        "44": {
+          "passed": 13,
+          "total": 16,
+          "missed": [
+            "gsm-test-0952",
+            "code-mergeBusy",
+            "code-scheduleTasks"
+          ]
+        }
+      },
+      "gsm8k_holdout": {
+        "passed": 45,
+        "total": 48,
+        "missed": [
+          "gsm-hold-241",
+          "gsm-hold-675",
+          "gsm-hold-1309"
+        ]
+      },
+      "mixed_by_seed": {
+        "42": {
+          "requests": 5,
+          "median": 179.6,
+          "pooled": 167.4
+        },
+        "43": {
+          "requests": 5,
+          "median": 187.9,
+          "pooled": 170.3
+        },
+        "44": {
+          "requests": 5,
+          "median": 189.1,
+          "pooled": 179.2
+        }
+      },
+      "mixed_combined": {
+        "requests": 15,
+        "median": 180.2,
+        "pooled": 172.1
+      },
+      "humaneval_20": {
+        "passed": 16,
+        "tasks": 20,
+        "median_decode_tps": 210.3211106986707,
+        "pooled_decode_tps": 203.47089781648404
+      }
+    },
+    {
+      "engine_and_draft": "llama.cpp DFlash2",
+      "checkpoint": "DASLab GSQ-RCO IQ2_S",
+      "context": 32768,
+      "panel": {
+        "42": {
+          "passed": 16,
+          "total": 16,
+          "missed": []
+        },
+        "43": {
+          "passed": 13,
+          "total": 16,
+          "missed": [
+            "gsm-test-0952",
+            "code-mergeBusy",
+            "code-scheduleTasks"
+          ]
+        },
+        "44": {
+          "passed": 13,
+          "total": 16,
+          "missed": [
+            "gsm-test-0952",
+            "code-mergeBusy",
+            "code-scheduleTasks"
+          ]
+        }
+      },
+      "gsm8k_holdout": {
+        "passed": 47,
+        "total": 48,
+        "missed": [
+          "gsm-hold-1309"
+        ]
+      },
+      "mixed_by_seed": {
+        "42": {
+          "requests": 5,
+          "median": 186.8,
+          "pooled": 169.8
+        },
+        "43": {
+          "requests": 5,
+          "median": 160.2,
+          "pooled": 148.7
+        },
+        "44": {
+          "requests": 5,
+          "median": 168.1,
+          "pooled": 156.1
+        }
+      },
+      "mixed_combined": {
+        "requests": 15,
+        "median": 168.1,
+        "pooled": 157.8
+      },
+      "humaneval_20": {
+        "passed": 15,
+        "tasks": 20,
+        "median_decode_tps": 248.81277025414806,
+        "pooled_decode_tps": 260.02453788774676
+      }
+    }
+  ],
+  "reasoning_off_diagnostics": [
+    {
+      "checkpoint": "ion-w2rco-1m",
+      "seed": 42,
+      "panel": {
+        "passed": 12,
+        "total": 16,
+        "missed": [
+          "gsm-test-0300",
+          "gsm-test-1271",
+          "gsm-test-0952",
+          "code-mergeBusy"
+        ]
+      },
+      "gsm8k_holdout": {
+        "passed": 35,
+        "total": 48,
+        "missed": [
+          "gsm-hold-530",
+          "gsm-hold-1177",
+          "gsm-hold-241",
+          "gsm-hold-659",
+          "gsm-hold-675",
+          "gsm-hold-550",
+          "gsm-hold-1309",
+          "gsm-hold-612",
+          "gsm-hold-294",
+          "gsm-hold-725",
+          "gsm-hold-891",
+          "gsm-hold-1109",
+          "gsm-hold-1277"
+        ]
+      },
+      "mixed": {
+        "requests": 5,
+        "median": 351.2,
+        "pooled": 309.6
+      }
+    },
+    {
+      "checkpoint": "ion-w2route-8875-1m",
+      "seed": 42,
+      "panel": {
+        "passed": 9,
+        "total": 16,
+        "missed": [
+          "gsm-test-1148",
+          "gsm-test-1170",
+          "gsm-test-0300",
+          "gsm-test-0260",
+          "gsm-test-1271",
+          "gsm-test-0903",
+          "gsm-test-0952"
+        ]
+      },
+      "gsm8k_holdout": {
+        "passed": 28,
+        "total": 48,
+        "missed": [
+          "gsm-hold-1114",
+          "gsm-hold-1065",
+          "gsm-hold-530",
+          "gsm-hold-241",
+          "gsm-hold-675",
+          "gsm-hold-540",
+          "gsm-hold-871",
+          "gsm-hold-550",
+          "gsm-hold-1309",
+          "gsm-hold-1051",
+          "gsm-hold-612",
+          "gsm-hold-615",
+          "gsm-hold-487",
+          "gsm-hold-294",
+          "gsm-hold-1283",
+          "gsm-hold-499",
+          "gsm-hold-716",
+          "gsm-hold-891",
+          "gsm-hold-1109",
+          "gsm-hold-507"
+        ]
+      },
+      "mixed": {
+        "requests": 5,
+        "median": 344.4,
+        "pooled": 323.4
+      }
+    },
+    {
+      "checkpoint": "ion-w2route-9125-1m",
+      "seed": 42,
+      "panel": {
+        "passed": 10,
+        "total": 16,
+        "missed": [
+          "gsm-test-1170",
+          "gsm-test-0300",
+          "gsm-test-0908",
+          "gsm-test-1271",
+          "gsm-test-0903",
+          "gsm-test-0952"
+        ]
+      },
+      "gsm8k_holdout": {
+        "passed": 33,
+        "total": 48,
+        "missed": [
+          "gsm-hold-1114",
+          "gsm-hold-1065",
+          "gsm-hold-295",
+          "gsm-hold-241",
+          "gsm-hold-1154",
+          "gsm-hold-550",
+          "gsm-hold-1309",
+          "gsm-hold-615",
+          "gsm-hold-487",
+          "gsm-hold-294",
+          "gsm-hold-725",
+          "gsm-hold-716",
+          "gsm-hold-891",
+          "gsm-hold-627",
+          "gsm-hold-1109"
+        ]
+      },
+      "mixed": {
+        "requests": 5,
+        "median": 354.8,
+        "pooled": 322.6
+      }
+    }
+  ],
+  "checkpoint_template_high_diagnostics": [
+    {
+      "checkpoint": "ion-w2rco-1m",
+      "seed": 42,
+      "panel": {
+        "passed": 13,
+        "total": 16,
+        "missed": [
+          "gsm-test-0952",
+          "code-scheduleTasks",
+          "code-decodeFields"
+        ]
+      },
+      "gsm8k_holdout": {
+        "passed": 44,
+        "total": 48,
+        "missed": [
+          "gsm-hold-675",
+          "gsm-hold-871",
+          "gsm-hold-550",
+          "gsm-hold-1309"
+        ]
+      },
+      "mixed": {
+        "requests": 5,
+        "median": 326.0,
+        "pooled": 307.2
+      }
+    },
+    {
+      "checkpoint": "ion-w2route-8875-1m",
+      "seed": 42,
+      "panel": {
+        "passed": 11,
+        "total": 16,
+        "missed": [
+          "gsm-test-0260",
+          "gsm-test-0952",
+          "code-mergeBusy",
+          "code-scheduleTasks",
+          "code-decodeFields"
+        ]
+      },
+      "gsm8k_holdout": {
+        "passed": 40,
+        "total": 48,
+        "missed": [
+          "gsm-hold-325",
+          "gsm-hold-675",
+          "gsm-hold-157",
+          "gsm-hold-871",
+          "gsm-hold-550",
+          "gsm-hold-1309",
+          "gsm-hold-615",
+          "gsm-hold-716"
+        ]
+      },
+      "mixed": {
+        "requests": 5,
+        "median": 305.7,
+        "pooled": 309.3
+      }
+    },
+    {
+      "checkpoint": "ion-w2route-9125-1m",
+      "seed": 42,
+      "panel": {
+        "passed": 13,
+        "total": 16,
+        "missed": [
+          "gsm-test-0260",
+          "gsm-test-0952",
+          "code-scheduleTasks"
+        ]
+      },
+      "gsm8k_holdout": {
+        "passed": 44,
+        "total": 48,
+        "missed": [
+          "gsm-hold-675",
+          "gsm-hold-871",
+          "gsm-hold-550",
+          "gsm-hold-1309"
+        ]
+      },
+      "mixed": {
+        "requests": 5,
+        "median": 306.0,
+        "pooled": 320.9
+      }
+    }
+  ],
+  "schedule_tasks_baseline": [
+    {
+      "seed": 42,
+      "max_tokens": 3072,
+      "reasoning": "default",
+      "generated": 3072,
+      "finish": "length",
+      "passed": false
+    },
+    {
+      "seed": 42,
+      "max_tokens": 1536,
+      "reasoning": "off",
+      "generated": 290,
+      "finish": "stop",
+      "passed": true
+    }
+  ],
+  "historical_panel": {
+    "llama_cpp_mtp": "skipped in original harness",
+    "llama_cpp_dflash2": {
+      "passed": 16,
+      "tasks": 16,
+      "seed": 42
+    },
+    "native_balanced": {
+      "passed": 14,
+      "tasks": 16,
+      "seed": 42
+    },
+    "original_mtp_report_sha256": "fd8df3e90c464df1076c65abe35b77f6c9ee75c474b792a6eb3cd8f5400972b7",
+    "original_dflash2_report_sha256": "fcf99e532693c5c358ee740d5208128fd4217eef3ce0e79fa6d8ac2c4c78d3a2"
+  },
+  "native_524288": {
+    "model": "ion-w2rco-1m",
+    "draft": "draft-dflash2-nvfp4",
+    "context": 524288,
+    "max_batch": 1,
+    "spec_accept_threshold": 0.2,
+    "vram_budget_mib": 15550,
+    "kv_layers_in_vram": 9,
+    "sparse_attention_layers": 10,
+    "routed_experts_in_vram": 10240,
+    "startup_gpu_bytes": 15705926400,
+    "pinned_host_bytes": 1596457472,
+    "binary_sha256": "2f6a76dc436b7be969ba871ab3259599cff276e6ef5aa81adcec6fd33dac0988",
+    "mixed_actual_prompt_token_range": [
+      32,
+      56
+    ],
+    "mixed_by_seed": {
+      "42": {
+        "requests": 5,
+        "median": 361.2,
+        "pooled": 374.2
+      },
+      "43": {
+        "requests": 5,
+        "median": 353.7,
+        "pooled": 349.3
+      },
+      "44": {
+        "requests": 5,
+        "median": 377.8,
+        "pooled": 367.5
+      }
+    },
+    "mixed_combined": {
+      "requests": 15,
+      "median": 361.2,
+      "pooled": 362.5
+    },
+    "panel_by_seed": {
+      "42": {
+        "passed": 14,
+        "total": 16,
+        "missed": [
+          "gsm-test-0952",
+          "code-scheduleTasks"
+        ]
+      },
+      "43": {
+        "passed": 13,
+        "total": 16,
+        "missed": [
+          "gsm-test-0952",
+          "code-mergeBusy",
+          "code-scheduleTasks"
+        ]
+      },
+      "44": {
+        "passed": 14,
+        "total": 16,
+        "missed": [
+          "gsm-test-0952",
+          "code-scheduleTasks"
+        ]
+      }
+    },
+    "gsm8k_holdout": {
+      "passed": 42,
+      "total": 48,
+      "missed": [
+        "gsm-hold-33",
+        "gsm-hold-241",
+        "gsm-hold-675",
+        "gsm-hold-871",
+        "gsm-hold-550",
+        "gsm-hold-1309"
+      ]
+    },
+    "humaneval20": {
+      "passed": 15,
+      "tasks": 20,
+      "median_decode_tps": 571.4347760667101,
+      "pooled_decode_tps": 557.9494015928865
+    },
+    "humaneval164": {
+      "passed": 135,
+      "tasks": 164,
+      "median_decode_tps": 549.5992845551943,
+      "pooled_decode_tps": 544.5755843419827
+    },
+    "final_window_comparison_seed42": {
+      "262144": 377.9,
+      "524288": 374.2,
+      "1048576": 360.8
+    },
+    "long_context": {
+      "archive_token_ids_before_chat_and_markers": 505124,
+      "archive_sha256": "aa0570745c6be07c36c56d4cc2288e13dac87586cc55f2cb699238597da18731",
+      "marker_fraction_by_characters": [
+        0.09,
+        0.5,
+        0.91
+      ],
+      "requests": {
+        "long": {
+          "prompt_tokens": 505275,
+          "output_tokens": 256,
+          "cached_tokens": 0,
+          "ttft_s": 1016.3554459000006,
+          "elapsed_s": 1017.6875851999939,
+          "decode_tok_s": 191.4214226705008,
+          "found": [
+            "QP-4917-V",
+            "LX-7831-C",
+            "BN-3658-A"
+          ],
+          "ordered_first_line": false,
+          "payload_sha256": "18c567f76e57eba02d4a8b8cae859b775b2cdb9e12b759f1f852316950916481"
+        },
+        "repeat": {
+          "prompt_tokens": 505275,
+          "output_tokens": 256,
+          "cached_tokens": 505216,
+          "ttft_s": 0.9381933000113349,
+          "elapsed_s": 3.1631824000069173,
+          "decode_tok_s": 114.6073030202738,
+          "found": [
+            "QP-4917-V",
+            "LX-7831-C",
+            "BN-3658-A"
+          ],
+          "ordered_first_line": false,
+          "payload_sha256": "18c567f76e57eba02d4a8b8cae859b775b2cdb9e12b759f1f852316950916481"
+        }
+      }
+    }
+  }
+}

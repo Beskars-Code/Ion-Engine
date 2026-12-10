@@ -54,6 +54,145 @@ impl KernelOps {
         Ok(())
     }
 
+    /// Returns true when the Blackwell FP4 Tensor-Core W2/W3 module is loaded.
+    pub fn has_w3_fp4(&self) -> bool {
+        self.w3.as_ref().is_some_and(|k| k.fp4.is_some())
+    }
+
+    /// Maximum tokens per sub-batch for `w3_moe_tiled` that fit inside `workspace_bytes`.
+    pub fn w3_tiled_max_tokens(workspace_bytes: usize) -> usize {
+        // Per token: shared BF16 projection buffer `[8, 2048]` (32,768 B, reused by gate_up and
+        // deterministic down) + down-packed a4r `[8, 512]` (4,640 B).
+        let per_tok = TOPK * HIDDEN * 2 + TOPK * INTER + TOPK * (INTER / 8) + TOPK * 4;
+        (workspace_bytes.saturating_sub(256) / per_tok).min(256)
+    }
+
+    /// Expert-grouped Blackwell FP4 Tensor-Core prefill for W2/W3 routed experts with
+    /// deterministic per-route down outputs and fused shared-expert epilogue (zero `atomicAdd`).
+    ///
+    /// # Safety
+    /// Tile buffers must come from `moe_build_expert_tiles` on the exact `down.tokens * 8` routes
+    /// of this sub-batch, and `workspace` must hold at least `down.tokens * 37_408 + 256` bytes.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn w3_moe_tiled(
+        &self,
+        stream: &Stream,
+        gate_data_ptrs: DevicePtr,
+        gate_format_tag: u32,
+        x_norm: DevicePtr,
+        down: &MoeGroupedDownQuantArgs,
+        sorted_routes: DevicePtr,
+        tile_experts: DevicePtr,
+        tile_starts: DevicePtr,
+        tile_lens: DevicePtr,
+        tile_count: DevicePtr,
+        workspace: &Region,
+        max_tiles: u32,
+    ) -> Result<()> {
+        let kernels = self
+            .w3
+            .as_ref()
+            .and_then(|k| k.fp4.as_ref())
+            .ok_or(KernelError::InvalidW3("w3_fp4 module not initialized"))?;
+        let tokens = down.tokens;
+        let rows = tokens as usize;
+        let routes = rows * TOPK;
+        let proj_bytes = (routes * HIDDEN * 2).next_multiple_of(256);
+        let (packed_values, packed_scales, row_scales_bytes) = packed_layout(rows);
+        let needed = proj_bytes + packed_values + packed_scales + row_scales_bytes;
+        let scratch = workspace.subregion(0, needed)?;
+        let temp_proj = scratch.device_ptr();
+        let values = temp_proj.offset(proj_bytes);
+        let scales = values.offset(packed_values);
+        let row_scales = scales.offset(packed_scales);
+
+        let gate_name = match gate_format_tag {
+            66 => c"tc_gate_w2_tiled",
+            65 => c"tc_gate_r_v2_tiled",
+            _ => c"tc_gate_r_tiled",
+        };
+        let down_name = match down.format_tag {
+            66 => c"tc_down_w2_tiled",
+            65 => c"tc_down_r_v2_tiled",
+            _ => c"tc_down_r_tiled",
+        };
+        let mut gate_rows = tokens;
+        let mut gate_width = HIDDEN as u32;
+        let mut down_rows = routes as u32;
+        let mut pack_gate = [
+            (&raw const x_norm.0).cast_mut().cast::<c_void>(),
+            (&raw const values.0).cast_mut().cast(),
+            (&raw const scales.0).cast_mut().cast(),
+            (&raw const row_scales.0).cast_mut().cast(),
+            (&raw mut gate_rows).cast::<c_void>(),
+            (&raw mut gate_width).cast::<c_void>(),
+        ];
+        let mut swiglu_pack = [
+            (&raw const temp_proj.0).cast_mut().cast::<c_void>(),
+            (&raw const values.0).cast_mut().cast(),
+            (&raw const scales.0).cast_mut().cast(),
+            (&raw const row_scales.0).cast_mut().cast(),
+            (&raw mut down_rows).cast::<c_void>(),
+        ];
+        let shared_bytes = 16 * 128;
+        let mut n_tok = tokens;
+        let mut n_routes = routes as u32;
+        let mut gate_params = [
+            (&raw const gate_data_ptrs.0).cast_mut().cast::<c_void>(),
+            (&raw const values.0).cast_mut().cast(),
+            (&raw const scales.0).cast_mut().cast(),
+            (&raw const row_scales.0).cast_mut().cast(),
+            (&raw const sorted_routes.0).cast_mut().cast(),
+            (&raw const tile_experts.0).cast_mut().cast(),
+            (&raw const tile_starts.0).cast_mut().cast(),
+            (&raw const tile_lens.0).cast_mut().cast(),
+            (&raw const tile_count.0).cast_mut().cast(),
+            (&raw const temp_proj.0).cast_mut().cast(),
+            (&raw mut n_tok).cast::<c_void>(),
+            (&raw mut n_routes).cast::<c_void>(),
+        ];
+        let mut down_params = [
+            (&raw const down.expert_data_ptrs.0)
+                .cast_mut()
+                .cast::<c_void>(),
+            (&raw const values.0).cast_mut().cast(),
+            (&raw const scales.0).cast_mut().cast(),
+            (&raw const row_scales.0).cast_mut().cast(),
+            (&raw const sorted_routes.0).cast_mut().cast(),
+            (&raw const tile_experts.0).cast_mut().cast(),
+            (&raw const tile_starts.0).cast_mut().cast(),
+            (&raw const tile_lens.0).cast_mut().cast(),
+            (&raw const tile_count.0).cast_mut().cast(),
+            (&raw const temp_proj.0).cast_mut().cast(),
+            (&raw mut n_tok).cast::<c_void>(),
+            (&raw mut n_routes).cast::<c_void>(),
+        ];
+        unsafe {
+            kernels.function(c"ion_pack_a4r")?.launch(
+                stream,
+                launch(tokens, 1, 256, 0),
+                &mut pack_gate,
+            )?;
+            kernels.function(gate_name)?.launch(
+                stream,
+                launch((2 * INTER) as u32 / 16, max_tiles, 128, shared_bytes),
+                &mut gate_params,
+            )?;
+            kernels.function(c"tc_swiglu_pack_a4r")?.launch(
+                stream,
+                launch(down_rows, 1, 256, 0),
+                &mut swiglu_pack,
+            )?;
+            kernels.function(down_name)?.launch(
+                stream,
+                launch(HIDDEN as u32 / 16, max_tiles, 128, shared_bytes),
+                &mut down_params,
+            )?;
+            self.finish_short_moe_down(stream, down, temp_proj)?;
+        }
+        Ok(())
+    }
+
     /// Runs the routed projections and their shared-expert epilogue.
     ///
     /// # Safety

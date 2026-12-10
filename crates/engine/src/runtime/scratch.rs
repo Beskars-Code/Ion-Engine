@@ -325,13 +325,8 @@ impl ForwardScratch {
         let d = ScratchDims::from_config(config, max_context);
 
         let w3_workspace = config
-            .iq_experts
-            .as_ref()
-            .filter(|layers| layers.iter().any(|f| f.is_w3()))
-            .map_or(0, |layers| {
-                let res = layers.iter().any(|f| f.is_w3() && f.w3_residual_verify);
-                ion_kernels::ops::w3_workspace_bytes(t, res)
-            });
+            .w3_routed_residual_verify()
+            .map_or(0, |res| ion_kernels::ops::w3_workspace_bytes(t, res));
         let sizes = [
             t * 4,                                                                  // 0: token_ids
             4,                                                                      // 1: decode_pos

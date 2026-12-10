@@ -50,6 +50,8 @@ pub struct ServerStatusSnapshot {
     pub requests_total: u64,
     pub active_requests: u64,
     pub active_batch_size: u64,
+    #[serde(default)]
+    pub prefill_tokens_total: u64,
     pub prompt_tokens_total: u64,
     pub generated_tokens_total: u64,
     pub prefix_cache_hits_total: u64,
@@ -564,6 +566,15 @@ fn execute_scheduled_batch(
             return;
         }
     };
+    if !batch.prefill.is_empty() {
+        metrics.record_prefill(
+            batch
+                .prefill
+                .iter()
+                .map(|chunk| chunk.tokens.len() as u64)
+                .sum(),
+        );
+    }
     snapshot_prefill_boundaries(state, live_jobs, batch);
     let mut to_close = dispatch_emitted_tokens(state, live_jobs, &step_out.tokens);
     snapshot_completed_turns(state, live_jobs, &to_close);
@@ -658,11 +669,10 @@ fn snapshot_prefill_boundaries(
         if end >= job.prompt_tokens.len() {
             continue;
         }
-        let already_cached = state
+        if state
             .cache
-            .lookup_prefix(&job.prompt_tokens[..=end])
-            .is_some_and(|hit| hit.tokens >= end);
-        if already_cached {
+            .contains_prefix_snapshot(&job.prompt_tokens[..end])
+        {
             continue;
         }
         if let Ok(snap) = state.cache.snapshot(chunk.id) {

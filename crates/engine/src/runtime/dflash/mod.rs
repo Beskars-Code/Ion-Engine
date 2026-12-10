@@ -364,14 +364,13 @@ impl Dflash {
                 Some(tree_temp),
             )?
         };
-        let mut raw_ids = [0u8; 16 * 4];
-        let mut raw_parents = [0u8; 16 * 4];
+        const IDS_BYTES: usize = size_of::<[u32; 16]>();
+        const { assert!(offset_of!(Buffers, tree_parents) == offset_of!(Buffers, tree_ids) + IDS_BYTES) };
+        let mut raw_tree = [0u8; IDS_BYTES + size_of::<[i32; 16]>()];
         self.buffers
-            .subregion(offset_of!(Buffers, tree_ids), 16 * 4)?
-            .read_to_host_on_stream(&mut raw_ids, stream)?;
-        self.buffers
-            .subregion(offset_of!(Buffers, tree_parents), 16 * 4)?
-            .read_to_host_on_stream(&mut raw_parents, stream)?;
+            .subregion(offset_of!(Buffers, tree_ids), raw_tree.len())?
+            .read_to_host_on_stream(&mut raw_tree, stream)?;
+        let (raw_ids, raw_parents) = raw_tree.split_at(IDS_BYTES);
         let mut ids = [0u32; 16];
         let mut parents = [0i32; 16];
         for i in 0..16 {

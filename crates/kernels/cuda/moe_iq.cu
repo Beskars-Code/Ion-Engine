@@ -11,7 +11,8 @@ namespace ion_iq {
 using bf16 = __nv_bfloat16;
 
 enum Format : uint32_t {
-    IQ2_XXS = 16, IQ2_XS = 17, IQ3_XXS = 18, IQ3_S = 21, IQ2_S = 22, IQ1_M = 29
+    RUNTIME_FORMAT = 0, IQ2_XXS = 16, IQ2_XS = 17, IQ3_XXS = 18, IQ1_S = 19,
+    IQ3_S = 21, IQ2_S = 22, IQ1_M = 29
 };
 
 __device__ __forceinline__ unsigned block_bytes(uint32_t format) {
@@ -19,6 +20,7 @@ __device__ __forceinline__ unsigned block_bytes(uint32_t format) {
         case IQ2_XXS: return 66;
         case IQ2_XS: return 74;
         case IQ3_XXS: return 98;
+        case IQ1_S: return 50;
         case IQ3_S: return 110;
         case IQ2_S: return 82;
         case IQ1_M: return 56;
@@ -70,6 +72,13 @@ __device__ __forceinline__ IqGroup decode_group(uint32_t format, const uint8_t* 
         const uint8_t* qs = block + 2;
         const float d = __half2float(__ushort_as_half(word(block)));
         switch (format) {
+            case IQ1_S: {
+                const unsigned hi = word(qs + 32 + 2 * group);
+                grid = iq1s_grid[qs[lane] | (((hi >> (3 * part)) & 7) << 8)];
+                bias = hi & 0x8000 ? -0.125f : 0.125f;
+                scale = d * float(2 * ((hi >> 12) & 7) + 1);
+                break;
+            }
             case IQ2_XXS: {
                 const uint8_t* sub = qs + 8 * group;
                 const uint32_t aux = word_pair(sub + 4);
@@ -168,8 +177,14 @@ __device__ __forceinline__ void gate_up(
         inputs[m] = x + size_t(routes[m] / topk) * hidden;
     }
     float gate[Batch], up[Batch];
-    project_row(expert, row, format, hidden, inputs, count, gate);
-    project_row(expert, inter + row, format, hidden, inputs, count, up);
+    const unsigned gate_format = format & 0xffu, up_format = format >> 8;
+    project_row(expert, row, gate_format, hidden, inputs, count, gate);
+    if (up_format) {
+        const size_t gate_bytes = size_t(inter) * (hidden / 256) * block_bytes(gate_format);
+        project_row(expert + gate_bytes, row, up_format, hidden, inputs, count, up);
+    } else {
+        project_row(expert, inter + row, gate_format, hidden, inputs, count, up);
+    }
     if (threadIdx.x % 32 == 0) {
         #pragma unroll
         for (unsigned m = 0; m < Batch; ++m) {
@@ -358,10 +373,10 @@ __device__ __forceinline__ unsigned pop_route(unsigned& lo, unsigned& hi) {
 // One warp owns an output row. Decode each packed group once and use it for
 // every route to the expert. Switching GGML type outside both hot loops keeps
 // block strides and format-specific decode math compile-time constants.
-template <Format F, bool GateUp, bool Q8>
+template <Format Gate, bool GateUp, bool Q8, Format Up = Gate>
 __device__ __forceinline__ void short_projection(
     const uint8_t* const* experts, const void* x, const unsigned* ids, bf16* out,
-    unsigned routes, unsigned topk
+    unsigned routes, unsigned topk, unsigned formats = 0
 ) {
     constexpr unsigned K = GateUp ? 2048 : 512;
     constexpr unsigned Out = GateUp ? 512 : 2048;
@@ -370,15 +385,18 @@ __device__ __forceinline__ void short_projection(
     const unsigned low = __ballot_sync(0xffffffffu, lane < routes && ids[lane] == expert);
     const unsigned high = __ballot_sync(0xffffffffu, lane + 32 < routes && ids[lane + 32] == expert);
     if (first != (low ? __ffs(low) - 1 : 32 + __ffs(high) - 1)) return;
-    const unsigned stride = block_bytes(F);
-    const uint8_t* data = experts[expert] + row * (K / 256) * stride;
+    const unsigned gate_format = Gate == RUNTIME_FORMAT ? formats & 0xffu : Gate;
+    const unsigned up_format = Up == RUNTIME_FORMAT ? formats >> 8 : Up;
+    const unsigned gate_stride = block_bytes(gate_format), up_stride = block_bytes(up_format);
+    const uint8_t* data = experts[expert] + row * (K / 256) * gate_stride;
+    [[maybe_unused]] const uint8_t* up_data =
+        experts[expert] + (Out * gate_stride + row * up_stride) * (K / 256);
     float sums[8] = {};
     [[maybe_unused]] float ups[8] = {};
     for (unsigned b = 0; b < K / 256; ++b) {
-        const uint8_t* src = data + b * stride;
-        const auto g = decode_group(F, src, lane);
+        const auto g = decode_group(gate_format, data + b * gate_stride, lane);
         [[maybe_unused]] IqGroup u;
-        if constexpr (GateUp) u = decode_group(F, src + Out * (K / 256) * stride, lane);
+        if constexpr (GateUp) u = decode_group(up_format, up_data + b * up_stride, lane);
         [[maybe_unused]] float wf[8], wu[8];
         [[maybe_unused]] int g0, g1, u0, u1;
         if constexpr (Q8) {
@@ -405,7 +423,8 @@ __device__ __forceinline__ void short_projection(
                 float dp = float(__dp4a(g1, q1, __dp4a(g0, q0, 0)));
                 [[maybe_unused]] float up;
                 if constexpr (GateUp) up = float(__dp4a(u1, q1, __dp4a(u0, q0, 0)));
-                if constexpr (F == IQ1_M) {
+                if constexpr (Gate == IQ1_M || Gate == IQ1_S || Gate == RUNTIME_FORMAT ||
+                              (GateUp && (Up == IQ1_M || Up == IQ1_S || Up == RUNTIME_FORMAT))) {
                     const float sum = float(__dp4a(0x01010101, q1, __dp4a(0x01010101, q0, 0)));
                     dp += g.bias * sum;
                     if constexpr (GateUp) up += u.bias * sum;
@@ -461,6 +480,7 @@ __device__ __forceinline__ void dispatch_short(
         ION_IQ_PROJECTION(IQ2_XS);
         ION_IQ_PROJECTION(IQ2_S);
         ION_IQ_PROJECTION(IQ3_XXS);
+        ION_IQ_PROJECTION(IQ1_S);
         ION_IQ_PROJECTION(IQ3_S);
         ION_IQ_PROJECTION(IQ1_M);
     }
@@ -478,3 +498,17 @@ ION_IQ_ENTRY(ion_iq_exact_down, false, false)
 ION_IQ_ENTRY(ion_iq_q8_gate_up, true, true)
 ION_IQ_ENTRY(ion_iq_q8_down, false, true)
 #undef ION_IQ_ENTRY
+
+extern "C" __global__ void ion_iq_exact_gate_up_mixed(
+    const uint8_t* const* experts, const void* x, const unsigned* ids,
+    bf16* out, unsigned routes, unsigned topk, unsigned formats
+) {
+    short_projection<RUNTIME_FORMAT, true, false>(experts, x, ids, out, routes, topk, formats);
+}
+
+extern "C" __global__ void ion_iq_q8_gate_up_mixed(
+    const uint8_t* const* experts, const void* x, const unsigned* ids,
+    bf16* out, unsigned routes, unsigned topk, unsigned formats
+) {
+    short_projection<RUNTIME_FORMAT, true, true>(experts, x, ids, out, routes, topk, formats);
+}

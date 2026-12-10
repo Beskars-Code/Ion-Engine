@@ -1,6 +1,7 @@
 // Core BF16 elementwise, normalization, HyperConnections, and activation kernels (M0).
 
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 #include <math.h>
 #include <stdint.h>
 
@@ -691,6 +692,270 @@ extern "C" __global__ void ion_hc_upmix8(
             dot = fmaf(__bfloat162float(weights[(b * 2048u + feature) * 256u + k]),
                        __bfloat162float(input[row * 256u + k]), dot);
         const float gate = __bfloat162float(__float2bfloat16(dot));
+#endif
+        sum = fmaf(sigmoid_f32(gate), __bfloat162float(normalized[(row * 4u + b) * 2048u + feature]), sum);
+    }
+    output[row * 2048u + feature] = __float2bfloat16(sum * 0.25f);
+}
+
+// Single-wave 16-row branch gate projection + residual mix (`rows == 16`, `gridY = 1`):
+// reads the `[4, 2048, 256]` BF16 up-projection weights ONCE across all 16 tree nodes.
+// Grid: [128, 1, 1], Block: [128, 1, 1].
+extern "C" __global__ void ion_hc_upmix16(
+    const __nv_bfloat16* weights, const __nv_bfloat16* input,
+    const __nv_bfloat16* normalized, __nv_bfloat16* output
+) {
+    const unsigned feature = blockIdx.x * 16u + threadIdx.x % 16u;
+    const unsigned local_row = threadIdx.x / 16u;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const unsigned lane = threadIdx.x % 32u, branch = threadIdx.x / 32u;
+    const unsigned group = lane / 4u, pair = lane % 4u;
+    const auto* tile = weights + (branch * 2048u + blockIdx.x * 16u + group) * 256u;
+    float d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+    float e0 = 0, e1 = 0, e2 = 0, e3 = 0;
+    #pragma unroll
+    for (unsigned k = 0; k < 256u; k += 16u) {
+        const unsigned offset = k + 2u * pair;
+        const unsigned a0 = *reinterpret_cast<const unsigned*>(tile + offset);
+        const unsigned a1 = *reinterpret_cast<const unsigned*>(tile + 8u * 256u + offset);
+        const unsigned a2 = *reinterpret_cast<const unsigned*>(tile + offset + 8u);
+        const unsigned a3 = *reinterpret_cast<const unsigned*>(tile + 8u * 256u + offset + 8u);
+        const unsigned b0_lo = *reinterpret_cast<const unsigned*>(input + group * 256u + offset);
+        const unsigned b1_lo = *reinterpret_cast<const unsigned*>(input + group * 256u + offset + 8u);
+        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+            : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0_lo), "r"(b1_lo));
+        const unsigned b0_hi = *reinterpret_cast<const unsigned*>(input + (8u + group) * 256u + offset);
+        const unsigned b1_hi = *reinterpret_cast<const unsigned*>(input + (8u + group) * 256u + offset + 8u);
+        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+            : "+f"(e0), "+f"(e1), "+f"(e2), "+f"(e3)
+            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0_hi), "r"(b1_hi));
+    }
+    __shared__ __nv_bfloat16 gates[4][16][16];
+    gates[branch][group][2u * pair] = __float2bfloat16(d0);
+    gates[branch][group][2u * pair + 1u] = __float2bfloat16(d1);
+    gates[branch][group + 8u][2u * pair] = __float2bfloat16(d2);
+    gates[branch][group + 8u][2u * pair + 1u] = __float2bfloat16(d3);
+    gates[branch][group][8u + 2u * pair] = __float2bfloat16(e0);
+    gates[branch][group][8u + 2u * pair + 1u] = __float2bfloat16(e1);
+    gates[branch][group + 8u][8u + 2u * pair] = __float2bfloat16(e2);
+    gates[branch][group + 8u][8u + 2u * pair + 1u] = __float2bfloat16(e3);
+    __syncthreads();
+#endif
+    #pragma unroll
+    for (unsigned half = 0u; half < 2u; ++half) {
+        const unsigned row = half * 8u + local_row;
+        float sum = 0.0f;
+        #pragma unroll
+        for (unsigned b = 0; b < 4u; ++b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            const float gate = __bfloat162float(gates[b][threadIdx.x % 16u][row]);
+#else
+            float dot = 0.0f;
+            for (unsigned k = 0; k < 256u; ++k)
+                dot = fmaf(__bfloat162float(weights[(b * 2048u + feature) * 256u + k]),
+                           __bfloat162float(input[row * 256u + k]), dot);
+            const float gate = __bfloat162float(__float2bfloat16(dot));
+#endif
+            sum = fmaf(sigmoid_f32(gate), __bfloat162float(normalized[(row * 4u + b) * 2048u + feature]), sum);
+        }
+        output[row * 2048u + feature] = __float2bfloat16(sum * 0.25f);
+    }
+}
+
+static __device__ __forceinline__ unsigned hc_fp8_pair(unsigned fp8) {
+    __nv_fp8_e4m3 v0, v1;
+    v0.__x = static_cast<uint8_t>(fp8);
+    v1.__x = static_cast<uint8_t>(fp8 >> 8);
+    const __nv_bfloat162 pair = __floats2bfloat162_rn(static_cast<float>(v0), static_cast<float>(v1));
+    return *reinterpret_cast<const unsigned*>(&pair);
+}
+
+// Single-wave FP8 Block-128 HyperConnections branch-gate projection + residual mix (`M = 16`):
+// reads half the weight bytes (167.8 MB/step vs 335.5 MB/step BF16) via 64-bit `uint2` weight
+// loads and 128-bit `uint4` input loads with hardware FP8->BF16 conversion (zero SMEM LUT).
+// Grid: [128, 1, 1], Block: [128, 1, 1].
+extern "C" __global__ void ion_hc_upmix16_fp8(
+    const uint8_t* __restrict__ weights,
+    const float* __restrict__ scales,
+    const __nv_bfloat16* __restrict__ input,
+    const __nv_bfloat16* __restrict__ normalized,
+    __nv_bfloat16* __restrict__ output
+) {
+    const unsigned feature = blockIdx.x * 16u + (threadIdx.x & 15u);
+    const unsigned local_row = threadIdx.x >> 4;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const unsigned lane = threadIdx.x & 31u, branch = threadIdx.x >> 5;
+    const unsigned group = lane >> 2, pair = lane & 3u;
+    const uint8_t* tile = weights + (branch * 2048u + blockIdx.x * 16u + group) * 256u;
+    const unsigned scale_row = branch * 16u + (blockIdx.x >> 3);
+    const float sc0 = scales[scale_row * 2u];
+    const float sc1 = scales[scale_row * 2u + 1u];
+
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    float e0 = 0.0f, e1 = 0.0f, e2 = 0.0f, e3 = 0.0f;
+    #pragma unroll
+    for (unsigned blk = 0u; blk < 2u; ++blk) {
+        float td0 = 0.0f, td1 = 0.0f, td2 = 0.0f, td3 = 0.0f;
+        float te0 = 0.0f, te1 = 0.0f, te2 = 0.0f, te3 = 0.0f;
+        const unsigned k0 = blk * 128u;
+        #pragma unroll
+        for (unsigned k = 0u; k < 128u; k += 32u) {
+            const unsigned offset = k0 + k + pair * 8u;
+            const uint2 wa = *reinterpret_cast<const uint2*>(tile + offset);
+            const uint2 wb = *reinterpret_cast<const uint2*>(tile + 8u * 256u + offset);
+            const unsigned p0 = hc_fp8_pair(wa.x), q0 = hc_fp8_pair(wb.x);
+            const unsigned p1 = hc_fp8_pair(wa.x >> 16), q1 = hc_fp8_pair(wb.x >> 16);
+            const unsigned p2 = hc_fp8_pair(wa.y), q2 = hc_fp8_pair(wb.y);
+            const unsigned p3 = hc_fp8_pair(wa.y >> 16), q3 = hc_fp8_pair(wb.y >> 16);
+            const uint4 b_lo = *reinterpret_cast<const uint4*>(input + group * 256u + offset);
+            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                : "+f"(td0), "+f"(td1), "+f"(td2), "+f"(td3)
+                : "r"(p0), "r"(q0), "r"(p1), "r"(q1), "r"(b_lo.x), "r"(b_lo.y));
+            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                : "+f"(td0), "+f"(td1), "+f"(td2), "+f"(td3)
+                : "r"(p2), "r"(q2), "r"(p3), "r"(q3), "r"(b_lo.z), "r"(b_lo.w));
+            const uint4 b_hi = *reinterpret_cast<const uint4*>(input + (8u + group) * 256u + offset);
+            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                : "+f"(te0), "+f"(te1), "+f"(te2), "+f"(te3)
+                : "r"(p0), "r"(q0), "r"(p1), "r"(q1), "r"(b_hi.x), "r"(b_hi.y));
+            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                : "+f"(te0), "+f"(te1), "+f"(te2), "+f"(te3)
+                : "r"(p2), "r"(q2), "r"(p3), "r"(q3), "r"(b_hi.z), "r"(b_hi.w));
+        }
+        const float sc = (blk == 0u) ? sc0 : sc1;
+        d0 = fmaf(td0, sc, d0);
+        d1 = fmaf(td1, sc, d1);
+        d2 = fmaf(td2, sc, d2);
+        d3 = fmaf(td3, sc, d3);
+        e0 = fmaf(te0, sc, e0);
+        e1 = fmaf(te1, sc, e1);
+        e2 = fmaf(te2, sc, e2);
+        e3 = fmaf(te3, sc, e3);
+    }
+    __shared__ __nv_bfloat16 gates[4][16][16];
+    gates[branch][group][2u * pair] = __float2bfloat16(d0);
+    gates[branch][group][2u * pair + 1u] = __float2bfloat16(d1);
+    gates[branch][group + 8u][2u * pair] = __float2bfloat16(d2);
+    gates[branch][group + 8u][2u * pair + 1u] = __float2bfloat16(d3);
+    gates[branch][group][8u + 2u * pair] = __float2bfloat16(e0);
+    gates[branch][group][8u + 2u * pair + 1u] = __float2bfloat16(e1);
+    gates[branch][group + 8u][8u + 2u * pair] = __float2bfloat16(e2);
+    gates[branch][group + 8u][8u + 2u * pair + 1u] = __float2bfloat16(e3);
+    __syncthreads();
+#endif
+    #pragma unroll
+    for (unsigned half = 0u; half < 2u; ++half) {
+        const unsigned row = half * 8u + local_row;
+        float sum = 0.0f;
+        #pragma unroll
+        for (unsigned b = 0u; b < 4u; ++b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            const float gate = __bfloat162float(gates[b][threadIdx.x & 15u][row]);
+#else
+            const unsigned r = b * 2048u + feature;
+            const unsigned srow = r >> 7;
+            float d_lo = 0.0f, d_hi = 0.0f;
+            for (unsigned k = 0u; k < 128u; ++k) {
+                __nv_fp8_e4m3 v; v.__x = weights[r * 256u + k];
+                d_lo = fmaf(static_cast<float>(v), __bfloat162float(input[row * 256u + k]), d_lo);
+            }
+            for (unsigned k = 128u; k < 256u; ++k) {
+                __nv_fp8_e4m3 v; v.__x = weights[r * 256u + k];
+                d_hi = fmaf(static_cast<float>(v), __bfloat162float(input[row * 256u + k]), d_hi);
+            }
+            const float gate = __bfloat162float(
+                __float2bfloat16(d_lo * scales[srow * 2u] + d_hi * scales[srow * 2u + 1u])
+            );
+#endif
+            sum = fmaf(sigmoid_f32(gate), __bfloat162float(normalized[(row * 4u + b) * 2048u + feature]), sum);
+        }
+        output[row * 2048u + feature] = __float2bfloat16(sum * 0.25f);
+    }
+}
+
+// 8-row FP8 Block-128 HyperConnections branch-gate projection + residual mix (`M = 8`).
+// Grid: [128, 1, 1], Block: [128, 1, 1].
+extern "C" __global__ void ion_hc_upmix8_fp8(
+    const uint8_t* __restrict__ weights,
+    const float* __restrict__ scales,
+    const __nv_bfloat16* __restrict__ input,
+    const __nv_bfloat16* __restrict__ normalized,
+    __nv_bfloat16* __restrict__ output
+) {
+    const unsigned feature = blockIdx.x * 16u + (threadIdx.x & 15u);
+    const unsigned row = threadIdx.x >> 4;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const unsigned lane = threadIdx.x & 31u, branch = threadIdx.x >> 5;
+    const unsigned group = lane >> 2, pair = lane & 3u;
+    const uint8_t* tile = weights + (branch * 2048u + blockIdx.x * 16u + group) * 256u;
+    const unsigned scale_row = branch * 16u + (blockIdx.x >> 3);
+    const float sc0 = scales[scale_row * 2u];
+    const float sc1 = scales[scale_row * 2u + 1u];
+
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    #pragma unroll
+    for (unsigned blk = 0u; blk < 2u; ++blk) {
+        float td0 = 0.0f, td1 = 0.0f, td2 = 0.0f, td3 = 0.0f;
+        const unsigned k0 = blk * 128u;
+        #pragma unroll
+        for (unsigned k = 0u; k < 128u; k += 32u) {
+            const unsigned offset = k0 + k + pair * 8u;
+            const uint2 wa = *reinterpret_cast<const uint2*>(tile + offset);
+            const uint2 wb = *reinterpret_cast<const uint2*>(tile + 8u * 256u + offset);
+            const unsigned p0 = hc_fp8_pair(wa.x), q0 = hc_fp8_pair(wb.x);
+            const unsigned p1 = hc_fp8_pair(wa.x >> 16), q1 = hc_fp8_pair(wb.x >> 16);
+            const unsigned p2 = hc_fp8_pair(wa.y), q2 = hc_fp8_pair(wb.y);
+            const unsigned p3 = hc_fp8_pair(wa.y >> 16), q3 = hc_fp8_pair(wb.y >> 16);
+            const uint4 b = *reinterpret_cast<const uint4*>(input + group * 256u + offset);
+            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                : "+f"(td0), "+f"(td1), "+f"(td2), "+f"(td3)
+                : "r"(p0), "r"(q0), "r"(p1), "r"(q1), "r"(b.x), "r"(b.y));
+            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                : "+f"(td0), "+f"(td1), "+f"(td2), "+f"(td3)
+                : "r"(p2), "r"(q2), "r"(p3), "r"(q3), "r"(b.z), "r"(b.w));
+        }
+        const float sc = (blk == 0u) ? sc0 : sc1;
+        d0 = fmaf(td0, sc, d0);
+        d1 = fmaf(td1, sc, d1);
+        d2 = fmaf(td2, sc, d2);
+        d3 = fmaf(td3, sc, d3);
+    }
+    __shared__ __nv_bfloat16 gates[4][16][8];
+    gates[branch][group][2u * pair] = __float2bfloat16(d0);
+    gates[branch][group][2u * pair + 1u] = __float2bfloat16(d1);
+    gates[branch][group + 8u][2u * pair] = __float2bfloat16(d2);
+    gates[branch][group + 8u][2u * pair + 1u] = __float2bfloat16(d3);
+    __syncthreads();
+#endif
+    float sum = 0.0f;
+    #pragma unroll
+    for (unsigned b = 0u; b < 4u; ++b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        const float gate = __bfloat162float(gates[b][threadIdx.x & 15u][row]);
+#else
+        const unsigned r = b * 2048u + feature;
+        const unsigned srow = r >> 7;
+        float d_lo = 0.0f, d_hi = 0.0f;
+        for (unsigned k = 0u; k < 128u; ++k) {
+            __nv_fp8_e4m3 v; v.__x = weights[r * 256u + k];
+            d_lo = fmaf(static_cast<float>(v), __bfloat162float(input[row * 256u + k]), d_lo);
+        }
+        for (unsigned k = 128u; k < 256u; ++k) {
+            __nv_fp8_e4m3 v; v.__x = weights[r * 256u + k];
+            d_hi = fmaf(static_cast<float>(v), __bfloat162float(input[row * 256u + k]), d_hi);
+        }
+        const float gate = __bfloat162float(
+            __float2bfloat16(d_lo * scales[srow * 2u] + d_hi * scales[srow * 2u + 1u])
+        );
 #endif
         sum = fmaf(sigmoid_f32(gate), __bfloat162float(normalized[(row * 4u + b) * 2048u + feature]), sum);
     }

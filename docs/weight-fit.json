@@ -1,0 +1,1286 @@
+{
+  "date": "2026-12-09",
+  "base_ion_commit": "7d0d996",
+  "ion_binary_sha256": "38152fc2c4afcdb5332217d594e83ac8a5981999e214a43a88b613d69cdae02b",
+  "gpu": "RTX 5080 16 GB",
+  "parent": "ion-w2route-9125-1m",
+  "fork": "ion-w2fit-9125-1m",
+  "parent_routed_sha256": "f0d8f780efefa298a9fc1f5f8894f427fd80095b1f6435323d67cc5808d9479c",
+  "fork_routed_sha256": "e8e08460f8c1d997fcaa99095b9929732df51dfa7ef2ac1b403ae5f8ffe23752",
+  "routed_tensor_bytes": 9797894144,
+  "delta": {
+    "bytes": 847021945,
+    "file": "down.xor.gz",
+    "sha256": "4a0bc7d29f64d6467eafc4157853f93bf8c52143577714c62e4f19858db630e1"
+  },
+  "changed_down_layers": 40,
+  "teacher": {
+    "repository": "Qwen/Qwen4-35B-A3B-FP8",
+    "revision": "96ea0a8503cae69ab63ba4710bce595e50d2998e",
+    "format": "FP8",
+    "verified_source_shard_manifest_sha256": "cbb413d6be6fed828d93e877eb0b77c1aa6ba85a86ac5f9595229bcb6d3bcae4"
+  },
+  "fit_domain": {
+    "train": "128 Django files plus 32 WikiText articles",
+    "validation": "64 Rich/Flask files and 32 separate WikiText articles; four preset-selection expert IDs per layer, four other IDs for the audit, subject to sample availability",
+    "tokens_per_passage": 64
+  },
+  "fit": {
+    "chosen": "full",
+    "presets": {
+      "scales": [
+        4.0,
+        0
+      ],
+      "light": [
+        3.0,
+        8
+      ],
+      "full": [
+        1.5,
+        24
+      ]
+    },
+    "pilot": {
+      "baseline": {
+        "train": 0.21192010657201266,
+        "code": 0.2152255430373604,
+        "wiki": 0.2064927537775294
+      },
+      "scales": {
+        "train": 0.17580023385515203,
+        "code": 0.20297238944507673,
+        "wiki": 0.1985364980082073
+      },
+      "light": {
+        "train": 0.10586817555168866,
+        "code": 0.18742272315502528,
+        "wiki": 0.18862765170163115
+      },
+      "full": {
+        "train": 0.05819838990372193,
+        "code": 0.18484926761493312,
+        "wiki": 0.1878963832318685
+      }
+    },
+    "audit_metric": "mean of per-layer relative squared expert-output error, weighted by squared route probability within each domain and expert",
+    "audit_experts": 145,
+    "audit": {
+      "base": {
+        "train": 0.21261038630903117,
+        "code": 0.2173646166672782,
+        "wiki": 0.21341071873447937
+      },
+      "fitted": {
+        "train": 0.054005045781282346,
+        "code": 0.18465738680997862,
+        "wiki": 0.1991548511360694
+      }
+    },
+    "weights": {
+      "trained": 8934,
+      "samples": 1136947,
+      "changed_codes": 432247851,
+      "changed_scales": 104866599,
+      "changed_weights": 6827049379
+    }
+  },
+  "evaluation": {
+    "frozen_panel_sha256": "70ea6805d600c69a210562770127ddfb9b0df2a9983a9adbe57d67fe67db9369",
+    "gsm8k_revision": "3101c7d5072418e28b9008a6636bde82a006892c",
+    "gsm8k_holdout_seed": 42,
+    "gsm8k_holdout_rows_zero_based": [
+      1136,
+      33,
+      1114,
+      508,
+      325,
+      1065,
+      517,
+      614,
+      530,
+      1177,
+      1318,
+      1010,
+      295,
+      551,
+      241,
+      659,
+      675,
+      1154,
+      1036,
+      540,
+      157,
+      871,
+      673,
+      251,
+      214,
+      550,
+      1309,
+      815,
+      1051,
+      612,
+      615,
+      603,
+      487,
+      762,
+      294,
+      1283,
+      725,
+      1017,
+      499,
+      1210,
+      716,
+      891,
+      627,
+      370,
+      170,
+      1109,
+      1277,
+      507
+    ],
+    "humaneval": {
+      "source_revision": "b9453e8f1865df0a0057a1383767caa400acfbcf",
+      "selection_seed_he20": 470201,
+      "max_tokens": 512,
+      "temperature": 0,
+      "reasoning_effort": "off",
+      "scoring": "pass@1, body-only, official tests executed under WASI"
+    },
+    "sampling": {
+      "temperature": 0.7,
+      "top_k": 40,
+      "top_p": 0.95,
+      "max_tokens": 1536,
+      "concurrency": 1
+    },
+    "timing": "One request at a time on localhost. Mixed decode counts all generated tokens, including thinking. Median is over five prompts x three seeds. Pooled is sum(tokens - 1) / sum(seconds after the first streamed token)."
+  },
+  "baseline": {
+    "panel": {
+      "42": {
+        "passed": 12,
+        "total": 16,
+        "missed": [
+          "gsm-test-0952",
+          "code-mergeBusy",
+          "code-scheduleTasks",
+          "code-decodeFields"
+        ]
+      },
+      "43": {
+        "passed": 12,
+        "total": 16,
+        "missed": [
+          "gsm-test-0952",
+          "code-mergeBusy",
+          "code-scheduleTasks",
+          "code-decodeFields"
+        ]
+      },
+      "44": {
+        "passed": 13,
+        "total": 16,
+        "missed": [
+          "gsm-test-0952",
+          "code-scheduleTasks",
+          "code-decodeFields"
+        ]
+      }
+    },
+    "mixed": {
+      "42": {
+        "requests": 5,
+        "median": 299.3,
+        "pooled": 298.7
+      },
+      "43": {
+        "requests": 5,
+        "median": 292.2,
+        "pooled": 308.4
+      },
+      "44": {
+        "requests": 5,
+        "median": 322.0,
+        "pooled": 315.1
+      }
+    },
+    "mixed_all": {
+      "requests": 15,
+      "median": 299.3,
+      "pooled": 307.2
+    },
+    "holdout": {
+      "42": {
+        "passed": 42,
+        "total": 48,
+        "missed": [
+          "gsm-hold-241",
+          "gsm-hold-675",
+          "gsm-hold-871",
+          "gsm-hold-550",
+          "gsm-hold-1309",
+          "gsm-hold-615"
+        ]
+      }
+    },
+    "he20": {
+      "passed": 15,
+      "tasks": 20,
+      "median_decode_tps": 539.2964977928732,
+      "pooled_decode_tps": 524.3018602868835
+    },
+    "he164": {
+      "passed": 131,
+      "tasks": 164,
+      "median_decode_tps": 513.4268697108384,
+      "pooled_decode_tps": 360.9741482381513
+    },
+    "serve_command": [
+      "C:\\Users\\lafga\\Ion-Engine\\target\\release\\ion.exe",
+      "serve",
+      "Z:\\models\\qwen4-35b-a3b\\ion-w2route-9125-1m",
+      "--draft-model",
+      "Z:\\models\\qwen4-35b-a3b\\draft-dflash2-nvfp4",
+      "--context",
+      "1048576",
+      "--max-batch",
+      "1",
+      "--preload-ple",
+      "--spec-accept-threshold",
+      "0.25",
+      "--listen",
+      "127.0.0.1:18392"
+    ],
+    "timing_files_sha256": {
+      "fit-parent.jsonl": "668893207503f524cd776dfb5f87a453f4559eda15030153ca40529a01ea5be9",
+      "fit-parent-he20.jsonl": "57e40032f51f1d17c56c3153a35846529a8d3257768562b4d9d2c6ee9490dbdd",
+      "fit-parent-full-r2-he164.jsonl": "324e3c68990bbf9fbd1f0d79ccf6191304340129f3816375144f4970ce46141e"
+    }
+  },
+  "candidate": {
+    "panel": {
+      "42": {
+        "passed": 11,
+        "total": 16,
+        "missed": [
+          "gsm-test-1008",
+          "gsm-test-0952",
+          "code-mergeBusy",
+          "code-scheduleTasks",
+          "code-decodeFields"
+        ]
+      },
+      "43": {
+        "passed": 11,
+        "total": 16,
+        "missed": [
+          "gsm-test-1008",
+          "gsm-test-0952",
+          "code-mergeBusy",
+          "code-scheduleTasks",
+          "code-decodeFields"
+        ]
+      },
+      "44": {
+        "passed": 11,
+        "total": 16,
+        "missed": [
+          "gsm-test-1008",
+          "gsm-test-0952",
+          "code-mergeBusy",
+          "code-scheduleTasks",
+          "code-decodeFields"
+        ]
+      }
+    },
+    "mixed": {
+      "42": {
+        "requests": 5,
+        "median": 354.6,
+        "pooled": 333.4
+      },
+      "43": {
+        "requests": 5,
+        "median": 322.1,
+        "pooled": 323.9
+      },
+      "44": {
+        "requests": 5,
+        "median": 315.4,
+        "pooled": 316.3
+      }
+    },
+    "mixed_all": {
+      "requests": 15,
+      "median": 322.1,
+      "pooled": 324.5
+    },
+    "holdout": {
+      "42": {
+        "passed": 41,
+        "total": 48,
+        "missed": [
+          "gsm-hold-241",
+          "gsm-hold-675",
+          "gsm-hold-157",
+          "gsm-hold-871",
+          "gsm-hold-550",
+          "gsm-hold-1309",
+          "gsm-hold-170"
+        ]
+      }
+    },
+    "he20": {
+      "passed": 15,
+      "tasks": 20,
+      "median_decode_tps": 508.09569668938207,
+      "pooled_decode_tps": 510.5022233840497
+    },
+    "he164": {
+      "passed": 127,
+      "tasks": 164,
+      "median_decode_tps": 506.82737752680214,
+      "pooled_decode_tps": 511.28830619477185
+    },
+    "serve_command": [
+      "C:\\Users\\lafga\\Ion-Engine\\target\\release\\ion.exe",
+      "serve",
+      "Z:\\models\\qwen4-35b-a3b\\ion-w2fit-9125-1m",
+      "--draft-model",
+      "Z:\\models\\qwen4-35b-a3b\\draft-dflash2-nvfp4",
+      "--context",
+      "1048576",
+      "--max-batch",
+      "1",
+      "--preload-ple",
+      "--spec-accept-threshold",
+      "0.25",
+      "--listen",
+      "127.0.0.1:18392"
+    ],
+    "timing_files_sha256": {
+      "fit-native.jsonl": "74137afdcbfeadc3ac6854b32cacfc561c2d64b4eec928a0e84551e079cc6806",
+      "fit-native-he20.jsonl": "c51caa301fbc3043b53815aaf2c7785b9bdaf0e255e16cd869f2097ee83afd4f",
+      "fit-native-he164.jsonl": "1720bbada6a52b25105de812d28d7384b82a44962277b21ac2a8b1f90817a886"
+    }
+  },
+  "paired_results": {
+    "panel-seed42": {
+      "cases": 16,
+      "both_pass": 11,
+      "both_fail": 4,
+      "gained": [],
+      "lost": [
+        "gsm-test-1008"
+      ]
+    },
+    "panel-seed43": {
+      "cases": 16,
+      "both_pass": 11,
+      "both_fail": 4,
+      "gained": [],
+      "lost": [
+        "gsm-test-1008"
+      ]
+    },
+    "panel-seed44": {
+      "cases": 16,
+      "both_pass": 11,
+      "both_fail": 3,
+      "gained": [],
+      "lost": [
+        "gsm-test-1008",
+        "code-mergeBusy"
+      ]
+    },
+    "holdout-seed42": {
+      "cases": 48,
+      "both_pass": 40,
+      "both_fail": 5,
+      "gained": [
+        "gsm-hold-615"
+      ],
+      "lost": [
+        "gsm-hold-157",
+        "gsm-hold-170"
+      ]
+    },
+    "he20": {
+      "cases": 20,
+      "both_pass": 14,
+      "both_fail": 4,
+      "gained": [
+        "HumanEval/162"
+      ],
+      "lost": [
+        "HumanEval/32"
+      ]
+    },
+    "he164": {
+      "cases": 164,
+      "both_pass": 118,
+      "both_fail": 24,
+      "gained": [
+        "HumanEval/19",
+        "HumanEval/24",
+        "HumanEval/114",
+        "HumanEval/117",
+        "HumanEval/134",
+        "HumanEval/135",
+        "HumanEval/150",
+        "HumanEval/155",
+        "HumanEval/162"
+      ],
+      "lost": [
+        "HumanEval/4",
+        "HumanEval/15",
+        "HumanEval/32",
+        "HumanEval/62",
+        "HumanEval/75",
+        "HumanEval/78",
+        "HumanEval/90",
+        "HumanEval/92",
+        "HumanEval/112",
+        "HumanEval/137",
+        "HumanEval/139",
+        "HumanEval/144",
+        "HumanEval/147"
+      ]
+    }
+  },
+  "target_only_humaneval_20": {
+    "parent": {
+      "passed": 17,
+      "tasks": 20,
+      "median_decode_tps": 118.21045571723945,
+      "pooled_decode_tps": 117.92074009124691
+    },
+    "candidate": {
+      "passed": 15,
+      "tasks": 20,
+      "median_decode_tps": 117.1186514866325,
+      "pooled_decode_tps": 117.3144850996399
+    }
+  },
+  "compact": {
+    "name": "ion-w2fit-8875-1m",
+    "parent": "ion-w2route-8875-1m",
+    "routed_tensor_bytes": 9529458688,
+    "parent_routed_sha256": "baed56af9287d72576df6a9bc7f20f7d33d720d2350b5eb89298a626b4086d3a",
+    "routed_sha256": "a99af0db4d9805c014311dcc5f644bd6092305fb51e7a0e63cec2217d7abea21",
+    "delta": {
+      "bytes": 830682325,
+      "file": "down.xor.gz",
+      "sha256": "3eb725dc72243e3a1b012929f11e6d8d6513858bb0611b9d8c9da7eb6f37ba5f"
+    },
+    "calibration": {
+      "source": "ion-w2route-8875-1m",
+      "teacher_fit_preset_frozen_from": "ion-w2route-9125-1m",
+      "activation_capture_parent": "ion-w2route-9125-1m (code) and ion-w2rco-1m (WikiText)",
+      "recomputed_layers": [
+        3,
+        27,
+        30,
+        31,
+        34
+      ],
+      "identical_layers_reused": 35,
+      "chosen_before_end_to_end_scoring": true
+    },
+    "weights": {
+      "trained": 8934,
+      "samples": 1136947,
+      "changed_codes": 432592471,
+      "changed_scales": 107195986,
+      "changed_weights": 6970100811
+    },
+    "audit": {
+      "base": {
+        "train": 0.22616687242184383,
+        "code": 0.23046714657948747,
+        "wiki": 0.22781011300751253
+      },
+      "fitted": {
+        "train": 0.057040763133044584,
+        "code": 0.19632641522113226,
+        "wiki": 0.2140633490705394
+      }
+    },
+    "audit_experts": 145,
+    "baseline": {
+      "panel": {
+        "42": {
+          "passed": 12,
+          "total": 16,
+          "missed": [
+            "gsm-test-0952",
+            "code-mergeBusy",
+            "code-scheduleTasks",
+            "code-decodeFields"
+          ]
+        },
+        "43": {
+          "passed": 12,
+          "total": 16,
+          "missed": [
+            "gsm-test-0952",
+            "code-mergeBusy",
+            "code-scheduleTasks",
+            "code-decodeFields"
+          ]
+        },
+        "44": {
+          "passed": 12,
+          "total": 16,
+          "missed": [
+            "gsm-test-0952",
+            "code-mergeBusy",
+            "code-scheduleTasks",
+            "code-decodeFields"
+          ]
+        }
+      },
+      "mixed": {
+        "42": {
+          "requests": 5,
+          "median": 317.7,
+          "pooled": 321.7
+        },
+        "43": {
+          "requests": 5,
+          "median": 345.4,
+          "pooled": 315.4
+        },
+        "44": {
+          "requests": 5,
+          "median": 334.7,
+          "pooled": 321.6
+        }
+      },
+      "mixed_all": {
+        "requests": 15,
+        "median": 334.7,
+        "pooled": 319.6
+      },
+      "holdout": {
+        "42": {
+          "passed": 41,
+          "total": 48,
+          "missed": [
+            "gsm-hold-241",
+            "gsm-hold-675",
+            "gsm-hold-871",
+            "gsm-hold-550",
+            "gsm-hold-1309",
+            "gsm-hold-615",
+            "gsm-hold-716"
+          ]
+        }
+      },
+      "he20": {
+        "passed": 16,
+        "tasks": 20,
+        "median_decode_tps": 518.5859462814716,
+        "pooled_decode_tps": 505.00425223559733
+      },
+      "he164": {
+        "passed": 131,
+        "tasks": 164,
+        "median_decode_tps": 490.501367537585,
+        "pooled_decode_tps": 463.5883078258268
+      },
+      "serve_command": [
+        "C:\\Users\\lafga\\Ion-Engine\\target\\release\\ion.exe",
+        "serve",
+        "Z:\\models\\qwen4-35b-a3b\\ion-w2route-8875-1m",
+        "--draft-model",
+        "Z:\\models\\qwen4-35b-a3b\\draft-dflash2-nvfp4",
+        "--context",
+        "1048576",
+        "--max-batch",
+        "1",
+        "--preload-ple",
+        "--spec-accept-threshold",
+        "0.25",
+        "--listen",
+        "127.0.0.1:18392"
+      ],
+      "timing_files_sha256": {
+        "fit-compact-parent.jsonl": "dbdf0f816c23d530872ec7024da3f075af4bf9b92931444a95a12bb0864e6a51",
+        "fit-compact-parent-he20.jsonl": "a402b9f8eef865ec447fbf5482cc494a70f7f165b750e2c549828ae1c0b19472",
+        "fit-compact-parent-he164.jsonl": "a552b95d02fa0585f45b1ca7f677c5ecb031136e5e319b0d5d7bad5f35b99520"
+      }
+    },
+    "baseline_provenance": "Fresh full native run with the same executable, serving parameters, seeds and prompts.",
+    "candidate": {
+      "panel": {
+        "42": {
+          "passed": 12,
+          "total": 16,
+          "missed": [
+            "gsm-test-1006",
+            "gsm-test-0952",
+            "code-scheduleTasks",
+            "code-decodeFields"
+          ]
+        },
+        "43": {
+          "passed": 13,
+          "total": 16,
+          "missed": [
+            "gsm-test-0952",
+            "code-scheduleTasks",
+            "code-decodeFields"
+          ]
+        },
+        "44": {
+          "passed": 12,
+          "total": 16,
+          "missed": [
+            "gsm-test-0952",
+            "code-mergeBusy",
+            "code-scheduleTasks",
+            "code-decodeFields"
+          ]
+        }
+      },
+      "mixed": {
+        "42": {
+          "requests": 5,
+          "median": 320.7,
+          "pooled": 335.5
+        },
+        "43": {
+          "requests": 5,
+          "median": 330.3,
+          "pooled": 323.1
+        },
+        "44": {
+          "requests": 5,
+          "median": 307.8,
+          "pooled": 284.3
+        }
+      },
+      "mixed_all": {
+        "requests": 15,
+        "median": 320.7,
+        "pooled": 312.5
+      },
+      "holdout": {
+        "42": {
+          "passed": 40,
+          "total": 48,
+          "missed": [
+            "gsm-hold-241",
+            "gsm-hold-675",
+            "gsm-hold-157",
+            "gsm-hold-871",
+            "gsm-hold-550",
+            "gsm-hold-1309",
+            "gsm-hold-615",
+            "gsm-hold-170"
+          ]
+        }
+      },
+      "he20": {
+        "passed": 16,
+        "tasks": 20,
+        "median_decode_tps": 528.1854237668598,
+        "pooled_decode_tps": 514.8682938409185
+      },
+      "he164": {
+        "passed": 127,
+        "tasks": 164,
+        "median_decode_tps": 520.5569278439107,
+        "pooled_decode_tps": 447.6363200233699
+      },
+      "serve_command": [
+        "C:\\Users\\lafga\\Ion-Engine\\target\\release\\ion.exe",
+        "serve",
+        "Z:\\models\\qwen4-35b-a3b\\ion-w2fit-8875-1m",
+        "--draft-model",
+        "Z:\\models\\qwen4-35b-a3b\\draft-dflash2-nvfp4",
+        "--context",
+        "1048576",
+        "--max-batch",
+        "1",
+        "--preload-ple",
+        "--spec-accept-threshold",
+        "0.25",
+        "--listen",
+        "127.0.0.1:18392"
+      ],
+      "timing_files_sha256": {
+        "fit-compact.jsonl": "330b30aa0a8ee0792d6e6d1556e7dffc59dbc1c474519d73b7a59ce59d7b4244",
+        "fit-compact-he20.jsonl": "1a06ece0b98cde3db05d5038a0c86f41ceef21daa102c7c763873dee9a4b2cf8",
+        "fit-compact-he164.jsonl": "ae671fd1e82e7fdee197f0fd481eac6cfa967931828eacd0843a529fd3df07c4"
+      }
+    },
+    "paired_results": {
+      "panel-seed42": {
+        "cases": 16,
+        "gained": [
+          "code-mergeBusy"
+        ],
+        "lost": [
+          "gsm-test-1006"
+        ]
+      },
+      "panel-seed43": {
+        "cases": 16,
+        "gained": [
+          "code-mergeBusy"
+        ],
+        "lost": []
+      },
+      "panel-seed44": {
+        "cases": 16,
+        "gained": [],
+        "lost": []
+      },
+      "holdout-seed42": {
+        "cases": 48,
+        "gained": [
+          "gsm-hold-716"
+        ],
+        "lost": [
+          "gsm-hold-157",
+          "gsm-hold-170"
+        ]
+      },
+      "he20": {
+        "cases": 20,
+        "gained": [
+          "HumanEval/3",
+          "HumanEval/162"
+        ],
+        "lost": [
+          "HumanEval/158",
+          "HumanEval/32"
+        ]
+      },
+      "he164": {
+        "cases": 164,
+        "gained": [
+          "HumanEval/3",
+          "HumanEval/17",
+          "HumanEval/40",
+          "HumanEval/86",
+          "HumanEval/99",
+          "HumanEval/103",
+          "HumanEval/114",
+          "HumanEval/135",
+          "HumanEval/137",
+          "HumanEval/146",
+          "HumanEval/155",
+          "HumanEval/162"
+        ],
+        "lost": [
+          "HumanEval/19",
+          "HumanEval/32",
+          "HumanEval/33",
+          "HumanEval/38",
+          "HumanEval/55",
+          "HumanEval/57",
+          "HumanEval/62",
+          "HumanEval/67",
+          "HumanEval/69",
+          "HumanEval/78",
+          "HumanEval/90",
+          "HumanEval/109",
+          "HumanEval/112",
+          "HumanEval/126",
+          "HumanEval/139",
+          "HumanEval/158"
+        ]
+      }
+    }
+  },
+  "late_layers": {
+    "name": "ion-w2fit-late-8875-1m",
+    "parent": "ion-w2route-8875-1m",
+    "routed_sha256": "eea24c01bcefd0370b29273968788b1c7695e48cbe1f5abb85cb917381644ed7",
+    "delta": {
+      "bytes": 184385226,
+      "file": "down.xor.gz",
+      "sha256": "4ada57e00686dc108ff5501270f44410e14e42dc3aa9467c220d695c89bc1f05"
+    },
+    "fit": {
+      "fit": "same packed output weights as the compact fit, applied only in the last eight of forty layers",
+      "layers": [
+        32,
+        33,
+        34,
+        35,
+        36,
+        37,
+        38,
+        39
+      ],
+      "weights": {
+        "trained": 1762,
+        "changed_codes": 85709445,
+        "changed_scales": 18001163,
+        "changed_weights": 1182054603
+      },
+      "selection": "fixed last fifth of layers after the full 9.125 GiB variant lost end-to-end cases; no searched layer mask"
+    },
+    "candidate": {
+      "panel": {
+        "42": {
+          "passed": 12,
+          "total": 16,
+          "missed": [
+            "gsm-test-0952",
+            "code-mergeBusy",
+            "code-scheduleTasks",
+            "code-decodeFields"
+          ]
+        },
+        "43": {
+          "passed": 13,
+          "total": 16,
+          "missed": [
+            "gsm-test-0952",
+            "code-scheduleTasks",
+            "code-decodeFields"
+          ]
+        },
+        "44": {
+          "passed": 12,
+          "total": 16,
+          "missed": [
+            "gsm-test-0952",
+            "code-mergeBusy",
+            "code-scheduleTasks",
+            "code-decodeFields"
+          ]
+        }
+      },
+      "mixed": {
+        "42": {
+          "requests": 5,
+          "median": 332.7,
+          "pooled": 328.2
+        },
+        "43": {
+          "requests": 5,
+          "median": 340.0,
+          "pooled": 328.5
+        },
+        "44": {
+          "requests": 5,
+          "median": 341.4,
+          "pooled": 329.2
+        }
+      },
+      "mixed_all": {
+        "requests": 15,
+        "median": 340.0,
+        "pooled": 328.6
+      },
+      "holdout": {
+        "42": {
+          "passed": 41,
+          "total": 48,
+          "missed": [
+            "gsm-hold-325",
+            "gsm-hold-241",
+            "gsm-hold-675",
+            "gsm-hold-871",
+            "gsm-hold-550",
+            "gsm-hold-1309",
+            "gsm-hold-615"
+          ]
+        }
+      },
+      "he20": {
+        "passed": 13,
+        "tasks": 20,
+        "median_decode_tps": 482.94380100689136,
+        "pooled_decode_tps": 442.1571173733198
+      },
+      "he164": {
+        "passed": 129,
+        "tasks": 164,
+        "median_decode_tps": 416.5160083619922,
+        "pooled_decode_tps": 306.7967657726067
+      },
+      "serve_command": [
+        "C:\\Users\\lafga\\Ion-Engine\\target\\release\\ion.exe",
+        "serve",
+        "Z:\\models\\qwen4-35b-a3b\\ion-w2fit-late-8875-1m",
+        "--draft-model",
+        "Z:\\models\\qwen4-35b-a3b\\draft-dflash2-nvfp4",
+        "--context",
+        "1048576",
+        "--max-batch",
+        "1",
+        "--preload-ple",
+        "--spec-accept-threshold",
+        "0.25",
+        "--listen",
+        "127.0.0.1:18392"
+      ],
+      "timing_files_sha256": {
+        "fit-late.jsonl": "a4eec2917c7ac1d73a49a2ee9b0b5fedfefdcd8a5334918fcf25dbf5e145fc31",
+        "fit-late-he20.jsonl": "01e03170996c551a4a1c5edb481bcccfdc79a8c5213a66044dd9dedabe0513c0",
+        "fit-late-he164.jsonl": "1d1cdd35faa24ebe188b9578f49ce5dc33988dec7574d7853560e26269e46345"
+      }
+    },
+    "paired_results": {
+      "panel-seed42": {
+        "cases": 16,
+        "gained": [],
+        "lost": []
+      },
+      "panel-seed43": {
+        "cases": 16,
+        "gained": [
+          "code-mergeBusy"
+        ],
+        "lost": []
+      },
+      "panel-seed44": {
+        "cases": 16,
+        "gained": [],
+        "lost": []
+      },
+      "holdout-seed42": {
+        "cases": 48,
+        "gained": [
+          "gsm-hold-716"
+        ],
+        "lost": [
+          "gsm-hold-325"
+        ]
+      },
+      "he20": {
+        "cases": 20,
+        "gained": [],
+        "lost": [
+          "HumanEval/89",
+          "HumanEval/94",
+          "HumanEval/32"
+        ]
+      },
+      "he164": {
+        "cases": 164,
+        "gained": [
+          "HumanEval/65",
+          "HumanEval/75",
+          "HumanEval/86",
+          "HumanEval/137"
+        ],
+        "lost": [
+          "HumanEval/32",
+          "HumanEval/89",
+          "HumanEval/94",
+          "HumanEval/95",
+          "HumanEval/108",
+          "HumanEval/156"
+        ]
+      }
+    }
+  },
+  "heldout_next_token": {
+    "corpus": {
+      "tokens_json_sha256": "76bebec96be9d9d730bd10290408700e54ed3ec2ff090b8b301264d4d7526e27",
+      "passages_sha256": "7a6ea44f7cca8cdea3a8ed0811ac4c2fbaf760225670bc7d0238c8a497486be3",
+      "provenance_sha256": "5cc8442860f343cdb9046e727bcec35f21e8113f4525383adaa64106c348c6fa",
+      "binary_sha256": "d969330aab6720d6d4a8040a8a4e1a5eb7ac41c66db4a20f8aecea7bc5d8048f",
+      "probe_source_sha256": "9221e659eed3c7f94f3fc8cc66eaacbcee16f5481d2b288230f171c5c57903c3",
+      "domains": {
+        "wikitext": {
+          "documents": 32,
+          "ids_sha256_le_u32": "1328420381034a1778376381c04603c13ee60b64c1abe7d9a0a26538770e6be5",
+          "scored_tokens": 2016
+        },
+        "code": {
+          "documents": 32,
+          "ids_sha256_le_u32": "b544fdb3b50d3973fb119e12c9174811f5e7fe127459dc3f4bf0ff538e09c3e6",
+          "scored_tokens": 2016
+        }
+      }
+    },
+    "scores": {
+      "ion-w2fit-8875-1m": {
+        "domains": {
+          "code": {
+            "nll_per_token": 1.6947863975803377,
+            "perplexity": 5.445482672701055,
+            "sum_nll": 3416.6893775219605,
+            "tokens": 2016,
+            "top1_accuracy": 0.6448412698412699,
+            "top1_hits": 1300
+          },
+          "wikitext": {
+            "nll_per_token": 2.82193775929786,
+            "perplexity": 16.8093916886649,
+            "sum_nll": 5689.026522744485,
+            "tokens": 2016,
+            "top1_accuracy": 0.46378968253968256,
+            "top1_hits": 935
+          }
+        },
+        "raw_sha256": "9c1485e082cad3647769645763c0dd9b80f32ce14b0927a6f5354ea528b48664",
+        "paired_vs_parent": {
+          "code": {
+            "docs_improved": 18,
+            "documents": 32,
+            "candidate_minus_parent_nats_per_token": -0.025711610215878866,
+            "paired_document_bootstrap_95pct": [
+              -0.05777154546972413,
+              0.0018186263561987825
+            ]
+          },
+          "wikitext": {
+            "docs_improved": 27,
+            "documents": 32,
+            "candidate_minus_parent_nats_per_token": -0.11041142556257727,
+            "paired_document_bootstrap_95pct": [
+              -0.14766581009791632,
+              -0.07640608061231487
+            ]
+          }
+        }
+      },
+      "ion-w2fit-9125-1m": {
+        "domains": {
+          "code": {
+            "nll_per_token": 1.6822618560993674,
+            "perplexity": 5.377705822049088,
+            "sum_nll": 3391.4399018963245,
+            "tokens": 2016,
+            "top1_accuracy": 0.6438492063492064,
+            "top1_hits": 1298
+          },
+          "wikitext": {
+            "nll_per_token": 2.82012758212419,
+            "perplexity": 16.778991234931713,
+            "sum_nll": 5685.377205562367,
+            "tokens": 2016,
+            "top1_accuracy": 0.4722222222222222,
+            "top1_hits": 952
+          }
+        },
+        "raw_sha256": "433263e10b7f8624b7104850837476895236a147d0ca7900d38cc21c95805f56",
+        "paired_vs_parent": {
+          "code": {
+            "docs_improved": 24,
+            "documents": 32,
+            "candidate_minus_parent_nats_per_token": -0.02844905409918677,
+            "paired_document_bootstrap_95pct": [
+              -0.05062828537604452,
+              -0.007056278943785969
+            ]
+          },
+          "wikitext": {
+            "docs_improved": 27,
+            "documents": 32,
+            "candidate_minus_parent_nats_per_token": -0.11123862466353399,
+            "paired_document_bootstrap_95pct": [
+              -0.1468917396042461,
+              -0.07703922085665318
+            ]
+          }
+        }
+      },
+      "ion-w2fit-late-8875-1m": {
+        "domains": {
+          "code": {
+            "nll_per_token": 1.7180020133239833,
+            "perplexity": 5.573381789974044,
+            "sum_nll": 3463.4920588611503,
+            "tokens": 2016,
+            "top1_accuracy": 0.6403769841269841,
+            "top1_hits": 1291
+          },
+          "wikitext": {
+            "nll_per_token": 2.921601537118086,
+            "perplexity": 18.571005810999964,
+            "sum_nll": 5889.948698830061,
+            "tokens": 2016,
+            "top1_accuracy": 0.4513888888888889,
+            "top1_hits": 910
+          }
+        },
+        "raw_sha256": "1ed6b223b22ea3be23c53e13df728c2d04d31f4d37dec5ea8520741342895010",
+        "paired_vs_parent": {
+          "code": {
+            "docs_improved": 17,
+            "documents": 32,
+            "candidate_minus_parent_nats_per_token": -0.002495994472233188,
+            "paired_document_bootstrap_95pct": [
+              -0.013299480343758562,
+              0.008385201012358671
+            ]
+          },
+          "wikitext": {
+            "docs_improved": 21,
+            "documents": 32,
+            "candidate_minus_parent_nats_per_token": -0.010747647742350971,
+            "paired_document_bootstrap_95pct": [
+              -0.019943469418139473,
+              -0.0013886526237072289
+            ]
+          }
+        }
+      },
+      "ion-w2route-8875-1m": {
+        "domains": {
+          "code": {
+            "nll_per_token": 1.7204980077962164,
+            "perplexity": 5.587310295618811,
+            "sum_nll": 3468.523983717172,
+            "tokens": 2016,
+            "top1_accuracy": 0.6413690476190477,
+            "top1_hits": 1293
+          },
+          "wikitext": {
+            "nll_per_token": 2.9323491848604375,
+            "perplexity": 18.771676878998374,
+            "sum_nll": 5911.615956678642,
+            "tokens": 2016,
+            "top1_accuracy": 0.44642857142857145,
+            "top1_hits": 900
+          }
+        },
+        "raw_sha256": "099e9533b8b504bc7fb8a2ea8e4e154e64dbc6dc24202e101a4184e993af3164"
+      },
+      "ion-w2route-9125-1m": {
+        "domains": {
+          "code": {
+            "nll_per_token": 1.710710910198554,
+            "perplexity": 5.532893470207073,
+            "sum_nll": 3448.793194960285,
+            "tokens": 2016,
+            "top1_accuracy": 0.6393849206349206,
+            "top1_hits": 1289
+          },
+          "wikitext": {
+            "nll_per_token": 2.931366206787724,
+            "perplexity": 18.753233798295263,
+            "sum_nll": 5909.634272884052,
+            "tokens": 2016,
+            "top1_accuracy": 0.45436507936507936,
+            "top1_hits": 916
+          }
+        },
+        "raw_sha256": "e22b7e1c9d2debf8e78092c0a78b5b767ce198513d538bea75cfef0095267a07"
+      }
+    }
+  },
+  "standalone_replay": {
+    "ion-w2fit-9125-1m": {
+      "standalone_replay_verified": true,
+      "same_manifest_bytes": 20707,
+      "manifest_sha256": "f44c659926e0b141d17353a2c752711187f0a4f2b8cc691f41ef2f9c114092a9",
+      "routed_sha256": "e8e08460f8c1d997fcaa99095b9929732df51dfa7ef2ac1b403ae5f8ffe23752",
+      "independently_verified_routed_tensors": 80
+    },
+    "ion-w2fit-8875-1m": {
+      "standalone_replay_verified": true,
+      "same_manifest_bytes": 20888,
+      "manifest_sha256": "718ed47cf1ab524821a7070c4083e0d120511ab7fc1a7d7e6864f4b143e3b538",
+      "routed_sha256": "a99af0db4d9805c014311dcc5f644bd6092305fb51e7a0e63cec2217d7abea21",
+      "independently_verified_routed_tensors": 80
+    },
+    "ion-w2fit-late-8875-1m": {
+      "standalone_replay_verified": true,
+      "same_manifest_bytes": 20193,
+      "manifest_sha256": "96f12f030ddffaf5e5f7c727a3a877a06ff3975bc37df421b9c4e131fde8853e",
+      "routed_sha256": "eea24c01bcefd0370b29273968788b1c7695e48cbe1f5abb85cb917381644ed7",
+      "independently_verified_routed_tensors": 80
+    }
+  },
+  "throughput_note": "Other Ion image work used the RTX 5080 during parts of the full benchmark runs. Isolated timings use the frozen 20 Python tasks and the same 15 mixed requests, with another Ion process excluded before, after and during each accepted response. Decode starts after the first output token.",
+  "isolated_decode_tps": {
+    "ion-w2fit-8875-1m": {
+      "complete": true,
+      "accepted_requests": 35,
+      "discarded_contended_requests": 0,
+      "he20": {
+        "requests": 20,
+        "pooled": 482.778312337327,
+        "median": 518.4452572858045
+      },
+      "mixed": {
+        "requests": 15,
+        "pooled": 337.21936491240047,
+        "median": 347.6517303327798
+      },
+      "timing_jsonl_sha256": "debcf8eb7a413d1562a06552be4e2a8934012acd5db703d536a095042a7c26c7",
+      "maximum_request_wall_seconds": 5.37
+    },
+    "ion-w2fit-9125-1m": {
+      "complete": true,
+      "accepted_requests": 35,
+      "discarded_contended_requests": 0,
+      "he20": {
+        "requests": 20,
+        "pooled": 478.5772103000398,
+        "median": 490.7731353545256
+      },
+      "mixed": {
+        "requests": 15,
+        "pooled": 320.6106830486532,
+        "median": 317.73988124215896
+      },
+      "timing_jsonl_sha256": "a6936d5c6fea7b762ecc5193ef9b8572aa5b551cafdbf222e5b67c218f1ab03b",
+      "maximum_request_wall_seconds": 5.45
+    },
+    "ion-w2fit-late-8875-1m": {
+      "complete": true,
+      "accepted_requests": 35,
+      "discarded_contended_requests": 0,
+      "he20": {
+        "requests": 20,
+        "pooled": 504.1930622789568,
+        "median": 532.6126474555631
+      },
+      "mixed": {
+        "requests": 15,
+        "pooled": 333.84893364951256,
+        "median": 345.22160419042837
+      },
+      "timing_jsonl_sha256": "0c3f142525972b3f830bc0b8a36bf428760c739b2dc1c65c307b30132edf56d9",
+      "maximum_request_wall_seconds": 5.7
+    },
+    "ion-w2route-8875-1m": {
+      "complete": true,
+      "accepted_requests": 35,
+      "discarded_contended_requests": 0,
+      "he20": {
+        "requests": 20,
+        "pooled": 521.8602950562512,
+        "median": 534.203896777525
+      },
+      "mixed": {
+        "requests": 15,
+        "pooled": 316.8321788462911,
+        "median": 332.4540530192059
+      },
+      "timing_jsonl_sha256": "4cd3b6e55cfed3d32e779b3a6fe89a188e42bd2a5b073e986f68c05c95b5b95e",
+      "maximum_request_wall_seconds": 5.9
+    },
+    "ion-w2route-9125-1m": {
+      "complete": true,
+      "accepted_requests": 35,
+      "discarded_contended_requests": 0,
+      "he20": {
+        "requests": 20,
+        "pooled": 518.7827710889384,
+        "median": 527.7354527186201
+      },
+      "mixed": {
+        "requests": 15,
+        "pooled": 310.913694393362,
+        "median": 295.6468590527033
+      },
+      "timing_jsonl_sha256": "1829bccecf8d1c393636a79a83f4ce917cd37d8c420e622b974e5d15a87f33b5",
+      "maximum_request_wall_seconds": 5.65
+    }
+  }
+}

@@ -91,6 +91,72 @@ impl DraftTree {
         self.tokens.len().saturating_sub(1)
     }
 
+    /// Merges a suffix-matched continuation `branch` (tokens after root `0`, max depth 7) into
+    /// this tree while keeping total nodes `<= MAX_TREE_NODES` (16) and DFS topological order.
+    pub fn merge_branch(&self, branch: &[u32]) -> Self {
+        let mut cur = 0usize;
+        let mut matched = 0usize;
+        for &tok in branch.iter().take(7) {
+            let Some(child) = self.children[cur]
+                .iter()
+                .copied()
+                .find(|&c| self.tokens[c] == tok)
+            else {
+                break;
+            };
+            cur = child;
+            matched += 1;
+        }
+        let max_add = 7usize.saturating_sub(self.depths[cur] as usize);
+        let rem = &branch[matched..branch.len().min(matched + max_add)];
+        if rem.is_empty() {
+            return self.clone();
+        }
+        let budget = MAX_TREE_NODES.saturating_sub(rem.len());
+        let n = self.tokens.len();
+        let anc_mask = self.ancestor_masks[cur];
+        let mut keep = vec![false; n];
+        let mut kept = 0usize;
+        for (i, flag) in keep.iter_mut().enumerate() {
+            if (anc_mask & (1u32 << i)) != 0 {
+                *flag = true;
+                kept += 1;
+            }
+        }
+        for i in 0..n {
+            if kept >= budget {
+                break;
+            }
+            if !keep[i] && (self.parents[i] < 0 || keep[self.parents[i] as usize]) {
+                keep[i] = true;
+                kept += 1;
+            }
+        }
+        let mut remap = vec![usize::MAX; n];
+        let mut raw_tokens = Vec::with_capacity(kept + rem.len());
+        let mut raw_parents = Vec::with_capacity(kept + rem.len());
+        for i in 0..n {
+            if keep[i] {
+                remap[i] = raw_tokens.len();
+                raw_tokens.push(self.tokens[i]);
+                let p = if self.parents[i] < 0 {
+                    -1
+                } else {
+                    remap[self.parents[i] as usize] as i32
+                };
+                raw_parents.push(p);
+            }
+        }
+        let mut parent = remap[cur] as i32;
+        for &tok in rem {
+            let idx = raw_tokens.len() as i32;
+            raw_tokens.push(tok);
+            raw_parents.push(parent);
+            parent = idx;
+        }
+        Self::from_raw_nodes(&raw_tokens, &raw_parents).unwrap_or_else(|| self.clone())
+    }
+
     /// Walks the tree from root `0` using target draws `target_tokens[0..n]`
     /// (greedy argmax or exact independent target samples) under [`AcceptancePolicy`].
     /// Under [`AcceptancePolicy::Exact`] (default), output is 100% lossless.

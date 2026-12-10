@@ -6,7 +6,7 @@ use ion_hal::{
     DevicePtr, DiscreteVramArena, MemoryBackend, Region, TieredHostOffload, UnifiedCoherentArena,
 };
 use ion_kernels::linear::{LinearLayout, LinearWeights, WeightFormat};
-use ion_model::arch::{IqFormat, IqProjections};
+use ion_model::arch::{IqFormat, IqProjections, fp8_scale_shape};
 use ion_model::{Dtype, FfnSpec, MixerSpec, Model, ModelConfig, WeightClass};
 
 use super::expert_cache::{ColdExpert, LayerExpertTables, TieredExpertCache};
@@ -17,7 +17,6 @@ use crate::plan::{ExecutionPlan, Pool};
 mod nvfp4_tile;
 
 const ALIGN: usize = 256;
-const FP8_BLOCK_SIZE: usize = 128;
 
 pub enum HyperConnWeights {
     Legacy {
@@ -102,6 +101,7 @@ impl RoutedFormat {
 pub struct MoeWeights {
     pub router: LinearWeights,
     pub expert_format: RoutedFormat,
+    pub up_format: Option<IqFormat>,
     pub down_format: RoutedFormat,
     pub iq_q8_decode: bool,
     pub gu_data_ptrs: DevicePtr,
@@ -176,15 +176,27 @@ enum WeightArenas {
         vram: DiscreteVramArena,
         pinned: TieredHostOffload,
         tile_nvfp4: bool,
+        fp8_hyperconn: bool,
     },
-    Unified(UnifiedCoherentArena),
+    Unified {
+        arena: UnifiedCoherentArena,
+        fp8_hyperconn: bool,
+    },
 }
 
 impl WeightArenas {
+    fn fp8_hyperconn(&self) -> bool {
+        match self {
+            Self::Discrete { fp8_hyperconn, .. } | Self::Unified { fp8_hyperconn, .. } => {
+                *fp8_hyperconn
+            }
+        }
+    }
+
     fn reserve(&mut self, pool: Pool, bytes: usize) -> Result<Region> {
         let len = bytes.max(ALIGN);
         match self {
-            Self::Unified(arena) => Ok(arena.reserve(len, ALIGN)?),
+            Self::Unified { arena, .. } => Ok(arena.reserve(len, ALIGN)?),
             Self::Discrete { vram, pinned, .. } => match pool {
                 Pool::PinnedHost => Ok(pinned.reserve(len, ALIGN)?),
                 _ => Ok(vram.reserve(len, ALIGN)?),
@@ -195,14 +207,14 @@ impl WeightArenas {
     fn vram_used_bytes(&self) -> usize {
         match self {
             Self::Discrete { vram, .. } => vram.used_bytes(),
-            Self::Unified(arena) => arena.used_bytes(),
+            Self::Unified { arena, .. } => arena.used_bytes(),
         }
     }
 
     fn pinned_used_bytes(&self) -> usize {
         match self {
             Self::Discrete { pinned, .. } => pinned.used_bytes(),
-            Self::Unified(_) => 0,
+            Self::Unified { .. } => 0,
         }
     }
 }
@@ -302,8 +314,10 @@ impl LoadedWeights {
         };
 
         let inv = model.inventory();
-        let dense_bytes_per_token =
-            inv.bytes_of(WeightClass::Dense) + inv.bytes_of(WeightClass::LmHead);
+        let dense_bytes_per_token = inv
+            .bytes_of(WeightClass::Dense)
+            .saturating_sub(plan.fp8_hc_saved_bytes)
+            + inv.bytes_of(WeightClass::LmHead);
         let routed_expert_bytes = inv
             .bytes_of(WeightClass::RoutedExpert)
             .checked_div(plan.experts.total_experts)
@@ -394,7 +408,9 @@ fn allocate_arenas(
     let slack = (model.weights.len() + 64) * ALIGN + ptr_table_bytes;
 
     let embed_bytes = inv.bytes_of(WeightClass::Embedding);
-    let dense_bytes = inv.bytes_of(WeightClass::Dense);
+    let dense_bytes = inv
+        .bytes_of(WeightClass::Dense)
+        .saturating_sub(plan.fp8_hc_saved_bytes);
     let lm_head_bytes = inv.bytes_of(WeightClass::LmHead);
     let routed_total = inv.bytes_of(WeightClass::RoutedExpert);
     let mtp_bytes = if pool_for(plan, WeightClass::Mtp) != Pool::NotLoaded {
@@ -409,9 +425,10 @@ fn allocate_arenas(
             (embed_bytes + dense_bytes + routed_total + lm_head_bytes + mtp_bytes + ple_bytes)
                 as usize
                 + slack;
-        return Ok(WeightArenas::Unified(UnifiedCoherentArena::new(
-            total.max(ALIGN),
-        )?));
+        return Ok(WeightArenas::Unified {
+            arena: UnifiedCoherentArena::new(total.max(ALIGN))?,
+            fp8_hyperconn: plan.fp8_hyperconn,
+        });
     }
 
     if tiered_experts {
@@ -423,6 +440,7 @@ fn allocate_arenas(
             vram: DiscreteVramArena::new(vram_bytes.max(ALIGN))?,
             pinned: TieredHostOffload::new(pinned_bytes.max(ALIGN))?,
             tile_nvfp4: plan.tile_nvfp4,
+            fp8_hyperconn: plan.fp8_hyperconn,
         });
     }
 
@@ -432,6 +450,7 @@ fn allocate_arenas(
         vram: DiscreteVramArena::new(vram_bytes.max(ALIGN))?,
         pinned: TieredHostOffload::new(pinned_bytes.max(ALIGN))?,
         tile_nvfp4: plan.tile_nvfp4,
+        fp8_hyperconn: plan.fp8_hyperconn,
     })
 }
 
@@ -505,24 +524,22 @@ fn load_gated_mixer(
             &format!("{prefix}.hc_norm.weight"),
             &[bh as u64],
         )?,
-        in_down: upload_linear(
+        in_down: upload_hyperconn_linear(
             model,
             arenas,
             pool,
             &format!("{prefix}.input_mix_weight_down.weight"),
             r,
             bh,
-        )?
-        .0,
-        in_up: upload_linear(
+        )?,
+        in_up: upload_hyperconn_linear(
             model,
             arenas,
             pool,
             &format!("{prefix}.input_mix_weight_up.weight"),
             bh,
             r,
-        )?
-        .0,
+        )?,
     })
 }
 
@@ -961,7 +978,7 @@ fn load_layer_at_prefix(
                 config
                     .iq_experts
                     .as_ref()
-                    .map(|formats| formats[idx as usize])
+                    .and_then(|formats| formats[idx as usize].packed())
             }),
         )?,
     };
@@ -999,24 +1016,22 @@ fn load_gated_residual(
             &format!("{prefix}.hc_norm.weight"),
             &[bh as u64],
         )?,
-        in_down: upload_linear(
+        in_down: upload_hyperconn_linear(
             model,
             arenas,
             pool,
             &format!("{prefix}.input_mix_weight_down.weight"),
             r,
             bh,
-        )?
-        .0,
-        in_up: upload_linear(
+        )?,
+        in_up: upload_hyperconn_linear(
             model,
             arenas,
             pool,
             &format!("{prefix}.input_mix_weight_up.weight"),
             bh,
             r,
-        )?
-        .0,
+        )?,
         block_inject: upload_linear(
             model,
             arenas,
@@ -1313,6 +1328,7 @@ fn load_qsa(
 
 struct RoutedExpertTables {
     expert_format: RoutedFormat,
+    up_format: Option<IqFormat>,
     down_format: RoutedFormat,
     iq_q8_decode: bool,
     has_scales: bool,
@@ -1334,6 +1350,7 @@ impl RoutedExpertTables {
     fn with_capacity(routed_experts: usize) -> Self {
         Self {
             expert_format: RoutedFormat::Linear(WeightFormat::Bf16),
+            up_format: None,
             down_format: RoutedFormat::Linear(WeightFormat::Bf16),
             iq_q8_decode: false,
             has_scales: false,
@@ -1426,7 +1443,7 @@ fn load_routed_experts(
 ) -> Result<RoutedExpertTables> {
     let fused_gu = format!("{p}.mlp.experts.gate_up_proj");
     if iq.is_some() || model.weights.contains(&fused_gu) {
-        return load_fused_3d_routed_experts(
+        return load_fused_routed_experts(
             model,
             arenas,
             p,
@@ -1467,9 +1484,9 @@ fn load_routed_experts(
     Ok(out)
 }
 
-/// Uploads each fused tensor once and builds expert pointers from its physical row stride.
+/// Uploads each fused tensor once and builds expert pointers from its physical expert stride.
 #[allow(clippy::too_many_arguments)]
-fn load_fused_3d_routed_experts(
+fn load_fused_routed_experts(
     model: &Model,
     arenas: &mut WeightArenas,
     p: &str,
@@ -1491,8 +1508,8 @@ fn load_fused_3d_routed_experts(
             ["gate_up_proj", "down_proj"],
             Dtype::Bf16,
             [
-                [routed_experts as u64, (2 * expert_inter) as u64, h as u64],
-                [routed_experts as u64, h as u64, expert_inter as u64],
+                vec![routed_experts as u64, (2 * expert_inter) as u64, h as u64],
+                vec![routed_experts as u64, h as u64, expert_inter as u64],
             ],
             2,
         ),
@@ -1511,7 +1528,7 @@ fn load_fused_3d_routed_experts(
         return Err(EngineError::InvalidWeight {
             name: gu_name,
             detail: format!(
-                "expected {dtype:?} 3D fused experts, got {:?}/{:?}",
+                "expected {dtype:?} fused experts, got {:?}/{:?}",
                 gu_info.dtype, dn_info.dtype
             ),
         });
@@ -1545,6 +1562,7 @@ fn load_fused_3d_routed_experts(
         } else {
             RoutedFormat::Ggml(formats.gate_up)
         };
+        out.up_format = formats.up;
         out.down_format = if formats.is_w3() {
             RoutedFormat::W3(formats.down)
         } else {
@@ -1697,6 +1715,7 @@ fn load_moe(
     let moe = MoeWeights {
         router,
         expert_format: routed.expert_format,
+        up_format: routed.up_format,
         down_format: routed.down_format,
         iq_q8_decode: routed.iq_q8_decode,
         gu_data_ptrs: gu_data_reg.device_ptr(),
@@ -1829,6 +1848,129 @@ fn resolve_nvfp4_parts<'a>(
     }))
 }
 
+/// Uploads a HyperConnections `in_down` (`[256, 8192]`) or `in_up` (`[8192, 256]`) matrix,
+/// quantizing BF16 weights on the fly to FP8 E4M3fn Block-128 when `arenas.fp8_hyperconn()` is set.
+fn upload_hyperconn_linear(
+    model: &Model,
+    arenas: &mut WeightArenas,
+    pool: Pool,
+    name: &str,
+    out_features: usize,
+    in_features: usize,
+) -> Result<LinearWeights> {
+    if arenas.fp8_hyperconn()
+        && matches!((out_features, in_features), (256, 8192) | (8192, 256))
+        && let Some((info, bytes)) = model.weights.tensor(name)
+        && info.dtype == Dtype::Bf16
+        && info.shape == [out_features as u64, in_features as u64]
+    {
+        let (fp8_data, scale_bytes) =
+            quantize_bf16_to_fp8_block128(bytes, out_features, in_features);
+        let data_reg = arenas.reserve(pool, fp8_data.len())?;
+        data_reg.write_from_host(&fp8_data)?;
+        let scale_reg = arenas.reserve(pool, scale_bytes.len())?;
+        scale_reg.write_from_host(&scale_bytes)?;
+        return Ok(LinearWeights {
+            layout: LinearLayout::RowMajor,
+            format: WeightFormat::Fp8Block128,
+            out_features,
+            in_features,
+            data: data_reg.device_ptr(),
+            scales: Some(scale_reg.device_ptr()),
+            zeros_or_meta: None,
+            tensor_scale: 1.0,
+            tensor_scale_hi: 1.0,
+        });
+    }
+    Ok(upload_linear(model, arenas, pool, name, out_features, in_features)?.0)
+}
+
+#[inline]
+fn f32_to_fp8_e4m3fn(v: f32) -> u8 {
+    if !v.is_finite() {
+        return 0x7E;
+    }
+    let clamped = v.clamp(-448.0, 448.0);
+    let sign = if clamped.is_sign_negative() {
+        0x80u8
+    } else {
+        0u8
+    };
+    let a = clamped.abs();
+    if a == 0.0 {
+        return 0;
+    }
+    if a < 0.015625 {
+        let q = (a * 512.0).round_ties_even() as u8;
+        return sign | q.min(8);
+    }
+    let bits = a.to_bits();
+    let mut exp = (((bits >> 23) & 0xFF) as i32) - 127 + 7;
+    let mant = bits & 0x007F_FFFF;
+    let mut m3 = mant >> 20;
+    let rem = mant & 0x000F_FFFF;
+    if rem > 0x0008_0000 || (rem == 0x0008_0000 && (m3 & 1) != 0) {
+        m3 += 1;
+        if m3 == 8 {
+            m3 = 0;
+            exp += 1;
+        }
+    }
+    if exp > 15 || (exp == 15 && m3 > 6) {
+        return sign | 0x7E;
+    }
+    sign | ((exp as u8) << 3) | (m3 as u8)
+}
+
+/// Quantizes a row-major `[rows, cols]` BF16 matrix (`rows % 128 == 0, cols % 128 == 0`)
+/// into FP8 E4M3fn weights `[rows, cols]` + FP32 `scale_inv[rows / 128, cols / 128]`.
+fn quantize_bf16_to_fp8_block128(
+    bf16_bytes: &[u8],
+    rows: usize,
+    cols: usize,
+) -> (Vec<u8>, Vec<u8>) {
+    let r_blocks = rows / 128;
+    let c_blocks = cols / 128;
+    let mut out_fp8 = vec![0u8; rows * cols];
+    let mut scales_f32 = vec![0.0f32; r_blocks * c_blocks];
+    for rb in 0..r_blocks {
+        let r0 = rb * 128;
+        for cb in 0..c_blocks {
+            let c0 = cb * 128;
+            let mut max_abs = 0.0f32;
+            for r in r0..r0 + 128 {
+                let row_off = (r * cols + c0) * 2;
+                let slice = &bf16_bytes[row_off..row_off + 256];
+                for pair in slice.chunks_exact(2) {
+                    let bits = u32::from(u16::from_le_bytes([pair[0], pair[1]])) << 16;
+                    let a = f32::from_bits(bits).abs();
+                    if a > max_abs {
+                        max_abs = a;
+                    }
+                }
+            }
+            let scale = (max_abs / 448.0).max(1e-12);
+            let inv_scale = 1.0 / scale;
+            scales_f32[rb * c_blocks + cb] = scale;
+            for r in r0..r0 + 128 {
+                let src_off = (r * cols + c0) * 2;
+                let dst_off = r * cols + c0;
+                let src_slice = &bf16_bytes[src_off..src_off + 256];
+                let dst_slice = &mut out_fp8[dst_off..dst_off + 128];
+                for (dst, pair) in dst_slice.iter_mut().zip(src_slice.chunks_exact(2)) {
+                    let bits = u32::from(u16::from_le_bytes([pair[0], pair[1]])) << 16;
+                    *dst = f32_to_fp8_e4m3fn(f32::from_bits(bits) * inv_scale);
+                }
+            }
+        }
+    }
+    let mut scale_bytes = Vec::with_capacity(scales_f32.len() * 4);
+    for s in scales_f32 {
+        scale_bytes.extend_from_slice(&s.to_le_bytes());
+    }
+    (out_fp8, scale_bytes)
+}
+
 #[allow(clippy::type_complexity)]
 fn upload_linear(
     model: &Model,
@@ -1913,15 +2055,14 @@ fn upload_linear(
                     .weights
                     .tensor(&scale_name)
                     .ok_or_else(|| EngineError::MissingWeight(scale_name.clone()))?;
-                let sr = out_features.div_ceil(FP8_BLOCK_SIZE) as u64;
-                let sc = in_features.div_ceil(FP8_BLOCK_SIZE) as u64;
+                let shape = fp8_scale_shape(out_features as u64, in_features as u64);
                 if s_info.dtype != Dtype::F32 {
                     return Err(EngineError::InvalidWeight {
                         name: scale_name,
                         detail: format!("expected F32, got {:?}", s_info.dtype),
                     });
                 }
-                check_shape_and_bytes(&scale_name, &s_info.shape, &[sr, sc], s_bytes.len(), 4)?;
+                check_shape_and_bytes(&scale_name, &s_info.shape, &shape, s_bytes.len(), 4)?;
 
                 let data_reg = arenas.reserve(pool, bytes.len())?;
                 data_reg.write_from_host(bytes)?;
@@ -2203,10 +2344,9 @@ fn upload_gate_up_linear(
                 .weights
                 .tensor(&u_sc_name)
                 .ok_or_else(|| EngineError::MissingWeight(u_sc_name.clone()))?;
-            let sr = inter.div_ceil(FP8_BLOCK_SIZE) as u64;
-            let sc = in_features.div_ceil(FP8_BLOCK_SIZE) as u64;
-            check_shape_and_bytes(&g_sc_name, &gs_info.shape, &[sr, sc], gs_bytes.len(), 4)?;
-            check_shape_and_bytes(&u_sc_name, &us_info.shape, &[sr, sc], us_bytes.len(), 4)?;
+            let shape = fp8_scale_shape(inter as u64, in_features as u64);
+            check_shape_and_bytes(&g_sc_name, &gs_info.shape, &shape, gs_bytes.len(), 4)?;
+            check_shape_and_bytes(&u_sc_name, &us_info.shape, &shape, us_bytes.len(), 4)?;
             let mut combined = Vec::with_capacity(g_bytes.len() + u_bytes.len());
             combined.extend_from_slice(g_bytes);
             combined.extend_from_slice(u_bytes);

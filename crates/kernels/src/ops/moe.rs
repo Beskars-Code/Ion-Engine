@@ -69,6 +69,7 @@ pub struct MoeGroupedGateUpQuantArgs {
     pub hidden: u32,
     pub inter: u32,
     pub format_tag: u32,
+    pub up_format_tag: Option<u32>,
 }
 
 pub struct MoeGroupedDownQuantArgs {
@@ -119,6 +120,7 @@ pub struct MoeTiledGateUpQuantArgs {
     pub hidden: u32,
     pub inter: u32,
     pub format_tag: u32,
+    pub up_format_tag: Option<u32>,
 }
 
 pub struct MoeTiledDownQuantArgs {
@@ -143,9 +145,10 @@ pub struct MoeTiledDownQuantArgs {
 
 impl KernelOps {
     fn expert_projection_module(&self, format: u32) -> &ion_hal::Module {
-        match format {
-            16 | 17 | 18 | 21 | 22 | 29 => &self.moe_iq,
-            _ => &self.moe,
+        if is_ggml_iq(format) {
+            &self.moe_iq
+        } else {
+            &self.moe
         }
     }
 
@@ -392,7 +395,7 @@ impl KernelOps {
             args.topk,
             args.hidden,
             args.inter,
-            args.format_tag,
+            gate_up_format_tag(args.format_tag, args.up_format_tag),
         );
         let mut params = [
             (&raw mut data_p).cast::<c_void>(),
@@ -591,8 +594,12 @@ impl KernelOps {
             args.tile_count.0,
             args.exp_act.0,
         );
-        let (mut topk, mut hidden, mut inter, mut fmt) =
-            (args.topk, args.hidden, args.inter, args.format_tag);
+        let (mut topk, mut hidden, mut inter, mut fmt) = (
+            args.topk,
+            args.hidden,
+            args.inter,
+            gate_up_format_tag(args.format_tag, args.up_format_tag),
+        );
         let mut params = [
             (&raw mut data_p).cast::<c_void>(),
             (&raw mut scale_p).cast::<c_void>(),
@@ -880,21 +887,23 @@ impl KernelOps {
         } else {
             args.x_norm
         };
+        let kernel = match (q8, args.up_format_tag.is_some()) {
+            (true, true) => c"ion_iq_q8_gate_up_mixed",
+            (true, false) => c"ion_iq_q8_gate_up",
+            (false, true) => c"ion_iq_exact_gate_up_mixed",
+            (false, false) => c"ion_iq_exact_gate_up",
+        };
         unsafe {
             self.launch_short_iq(
                 stream,
-                if q8 {
-                    c"ion_iq_q8_gate_up"
-                } else {
-                    c"ion_iq_exact_gate_up"
-                },
+                kernel,
                 args.expert_data_ptrs,
                 input,
                 args.topk_ids,
                 args.exp_act,
                 args.tokens,
                 args.topk,
-                args.format_tag,
+                gate_up_format_tag(args.format_tag, args.up_format_tag),
                 args.inter,
                 4,
             )
@@ -1015,8 +1024,17 @@ impl KernelOps {
     }
 }
 
+fn gate_up_format_tag(gate: u32, up: Option<u32>) -> u32 {
+    // Only split GGML pairs use the high byte. Existing projection tags stay intact.
+    gate | (up.unwrap_or(0) << 8)
+}
+
+fn is_ggml_iq(format: u32) -> bool {
+    matches!(format, 16..=19 | 21 | 22 | 29)
+}
+
 fn iq_short_shape(format: u32, tokens: u32, topk: u32, hidden: u32, inter: u32) -> bool {
-    matches!(format, 16 | 17 | 18 | 21 | 22 | 29)
+    is_ggml_iq(format)
         && (1..=8).contains(&tokens)
         && (1..=8).contains(&topk)
         && hidden == 2048

@@ -14,6 +14,9 @@ pub use fp8::Fp8Blockwise;
 pub use nvfp4::Nvfp4Gemv;
 pub use residual_fp4::DENSE_RESIDUAL_WORKSPACE_BYTES;
 
+use std::cell::OnceCell;
+use std::rc::Rc;
+
 use ion_hal::{
     CublasLt, DeviceProfile, DevicePtr, DiscreteVramArena, MemoryBackend, Region, SmVersion, Stream,
 };
@@ -41,6 +44,26 @@ impl DequantGemm {
             _arena: arena,
             bf16_buf,
         })
+    }
+}
+
+/// Shared single-thread `DequantGemm` handle allowing mixed quantized backends
+/// (`Nvfp4Gemv` + `Fp8Blockwise`) to reuse one 32 MiB BF16 scratch buffer and one `cuBLASLt` handle.
+#[derive(Clone, Default)]
+pub struct SharedDequantGemm(Rc<OnceCell<DequantGemm>>);
+
+impl SharedDequantGemm {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn get_or_init(&self) -> Option<&DequantGemm> {
+        if let Some(pg) = self.0.get() {
+            return Some(pg);
+        }
+        let created = DequantGemm::new().ok()?;
+        let _ = self.0.set(created);
+        self.0.get()
     }
 }
 
@@ -180,6 +203,25 @@ pub trait LinearBackend {
         }
     }
 
+    /// Optional fused mixed-format pair projection sharing input `x` (e.g., FP8 HyperConn
+    /// `in_down` + BF16 `block_inject`). Returns `Ok(true)` if handled, `Ok(false)` to fall back.
+    ///
+    /// # Safety
+    /// Same lifetime and sizing requirements as `forward_pair`.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn try_forward_mixed_pair(
+        &self,
+        _stream: &Stream,
+        _w1: &LinearWeights,
+        _y1: DevicePtr,
+        _w2: &LinearWeights,
+        _y2: DevicePtr,
+        _x: DevicePtr,
+        _tokens: usize,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Projects three matrices sharing the same activation buffer `x` so quantized
     /// activation backends can pack `x` once (e.g. attention Q/K/V projections).
     ///
@@ -207,10 +249,18 @@ pub trait LinearBackend {
 
 /// Picks the backend for a weight format. New formats register here.
 pub fn backend_for(format: WeightFormat) -> Box<dyn LinearBackend> {
+    backend_for_shared(format, &SharedDequantGemm::new())
+}
+
+/// Picks the backend for a weight format, sharing `shared` across quantized backends.
+pub fn backend_for_shared(
+    format: WeightFormat,
+    shared: &SharedDequantGemm,
+) -> Box<dyn LinearBackend> {
     match format {
         WeightFormat::Bf16 => Box::new(Bf16CublasLt::new()),
-        WeightFormat::Fp8Block128 => Box::new(Fp8Blockwise::new()),
-        WeightFormat::Nvfp4 => Box::new(Nvfp4Gemv::new()),
+        WeightFormat::Fp8Block128 => Box::new(Fp8Blockwise::with_shared_dequant(shared.clone())),
+        WeightFormat::Nvfp4 => Box::new(Nvfp4Gemv::with_shared_dequant(shared.clone())),
         WeightFormat::Int4Awq => Box::new(Int4Awq::new()),
     }
 }

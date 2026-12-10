@@ -427,17 +427,67 @@ impl KernelOps {
         rows: u32,
     ) -> Result<()> {
         debug_assert!(rows == 8 || rows == 16);
+        let use_m16 = rows == 16;
         let config = LaunchConfig {
-            grid: [128, rows / 8, 1],
+            grid: [128, if use_m16 { 1 } else { rows / 8 }, 1],
             block: [128, 1, 1],
             shared_mem_bytes: 0,
         };
+        let fn_name = if use_m16 {
+            c"ion_hc_upmix16"
+        } else {
+            c"ion_hc_upmix8"
+        };
         unsafe {
-            self.elementwise.function(c"ion_hc_upmix8")?.launch(
+            self.elementwise.function(fn_name)?.launch(
                 stream,
                 config,
                 &mut [
                     (&raw const weights.0).cast_mut().cast(),
+                    (&raw const input.0).cast_mut().cast(),
+                    (&raw const normalized.0).cast_mut().cast(),
+                    (&raw const output.0).cast_mut().cast(),
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Projects 8 or 16 rank-256 rows through FP8 Block-128 branch-gate weights and mixes
+    /// the normalized residual in one wave (2x lower HyperConn DRAM bandwidth).
+    ///
+    /// # Safety
+    /// `weights` holds `[8192, 256]` FP8 E4M3, `scales` holds `[64, 2]` FP32, and the BF16
+    /// input/normalized/output buffers span `[rows, 256]`, `[rows, 4, 2048]`, and `[rows, 2048]`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn hc_upmix_fp8_rows(
+        &self,
+        stream: &Stream,
+        weights: DevicePtr,
+        scales: DevicePtr,
+        input: DevicePtr,
+        normalized: DevicePtr,
+        output: DevicePtr,
+        rows: u32,
+    ) -> Result<()> {
+        debug_assert!(rows == 8 || rows == 16);
+        let config = LaunchConfig {
+            grid: [128, 1, 1],
+            block: [128, 1, 1],
+            shared_mem_bytes: 0,
+        };
+        let fn_name = if rows == 16 {
+            c"ion_hc_upmix16_fp8"
+        } else {
+            c"ion_hc_upmix8_fp8"
+        };
+        unsafe {
+            self.elementwise.function(fn_name)?.launch(
+                stream,
+                config,
+                &mut [
+                    (&raw const weights.0).cast_mut().cast(),
+                    (&raw const scales.0).cast_mut().cast(),
                     (&raw const input.0).cast_mut().cast(),
                     (&raw const normalized.0).cast_mut().cast(),
                     (&raw const output.0).cast_mut().cast(),

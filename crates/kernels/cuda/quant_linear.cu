@@ -431,6 +431,144 @@ extern "C" __global__ void ion_fp8_hc_down8_reduce(const float* partial, __nv_bf
     for (unsigned block = 0; block < 64; ++block) sum += partial[block * 8 * 256 + pos];
     y[pos] = __float2bfloat16(sum);
 }
+
+// Single-pass M=16 FP8 Block-128 HyperConnections projection: reads each FP8 weight block ONCE
+// across all 16 tree nodes using two BF16 m16n8k16 MMAs per weight load (exact BF16 activations).
+template<unsigned K, unsigned N, unsigned Groups>
+__device__ __forceinline__ void hc_fp8_mma_m16(const uint8_t* __restrict__ w,
+                                               const float* __restrict__ scales,
+                                               const __nv_bfloat16* __restrict__ x,
+                                               __nv_bfloat16* __restrict__ y,
+                                               float* __restrict__ partial) {
+    constexpr unsigned blocks = K / 128;
+    const unsigned warp = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    const unsigned tile = warp / (blocks / Groups), part = warp % (blocks / Groups);
+    if (tile >= N / 16) return;
+    const unsigned lane = threadIdx.x % 32, group = lane / 4, pair = lane % 4;
+    const unsigned lo = tile * 16 + group, hi = lo + 8;
+    float acc0[4] = {};
+    float acc1[4] = {};
+    for (unsigned block = part * Groups; block < (part + 1) * Groups; ++block) {
+        float dot0[4] = {};
+        float dot1[4] = {};
+        #pragma unroll
+        for (unsigned j = 0; j < 128; j += 32) {
+            const unsigned col = block * 128 + j + pair * 8;
+            const uint2 wa = *reinterpret_cast<const uint2*>(w + static_cast<size_t>(lo) * K + col);
+            const uint2 wb = *reinterpret_cast<const uint2*>(w + static_cast<size_t>(hi) * K + col);
+            const unsigned p0 = hc_pair(wa.x), q0 = hc_pair(wb.x);
+            const unsigned p1 = hc_pair(wa.x >> 16), q1 = hc_pair(wb.x >> 16);
+            const unsigned p2 = hc_pair(wa.y), q2 = hc_pair(wb.y);
+            const unsigned p3 = hc_pair(wa.y >> 16), q3 = hc_pair(wb.y >> 16);
+            const uint4 b0 = *reinterpret_cast<const uint4*>(x + static_cast<size_t>(group) * K + col);
+            mma_bf16_16x8(dot0, p0, q0, p1, q1, b0.x, b0.y);
+            mma_bf16_16x8(dot0, p2, q2, p3, q3, b0.z, b0.w);
+            const uint4 b1 = *reinterpret_cast<const uint4*>(x + static_cast<size_t>(8u + group) * K + col);
+            mma_bf16_16x8(dot1, p0, q0, p1, q1, b1.x, b1.y);
+            mma_bf16_16x8(dot1, p2, q2, p3, q3, b1.z, b1.w);
+        }
+        const float scale = scales[(lo / 128) * blocks + block];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            acc0[i] = fmaf(dot0[i], scale, acc0[i]);
+            acc1[i] = fmaf(dot1[i], scale, acc1[i]);
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const unsigned r0 = 2 * pair + (i % 2);
+        const unsigned col = (i >= 2 ? hi : lo);
+        const unsigned pos0 = r0 * N + col;
+        const unsigned pos1 = (8u + r0) * N + col;
+        if constexpr (Groups == blocks) {
+            y[pos0] = __float2bfloat16(acc0[i]);
+            y[pos1] = __float2bfloat16(acc1[i]);
+        } else {
+            partial[part * 16 * N + pos0] = acc0[i];
+            partial[part * 16 * N + pos1] = acc1[i];
+        }
+    }
+}
+
+extern "C" __global__ void ion_fp8_hc_down16(const uint8_t* w, const float* scales,
+                                             const __nv_bfloat16* x, float* partial) {
+    hc_fp8_mma_m16<8192, 256, 1>(w, scales, x, nullptr, partial);
+}
+extern "C" __global__ void ion_fp8_hc_down16_reduce(const float* partial, __nv_bfloat16* y) {
+    const unsigned pos = blockIdx.x * blockDim.x + threadIdx.x;
+    float sum = 0.f;
+    #pragma unroll
+    for (unsigned block = 0; block < 64; ++block) sum += partial[block * 16 * 256 + pos];
+    y[pos] = __float2bfloat16(sum);
+}
+
+// Co-launched M=16 FP8 HyperConn `in_down` [256, 8192] + BF16 `block_inject` [4, 8192]:
+// eliminates 80 separate `ion_bf16_mma16` launches/step while sharing `x` (`hc_normed`) in L2.
+// Grid: [272, 1, 1] (17 tiles * 64 K-blocks / 4 warps), Block: [128, 1, 1].
+extern "C" __global__ void ion_fp8_hc_down16_pair(
+    const uint8_t* __restrict__ w_fp8,
+    const float* __restrict__ scales,
+    const __nv_bfloat16* __restrict__ w_inject,
+    const __nv_bfloat16* __restrict__ x,
+    float* __restrict__ partial
+) {
+    const unsigned warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const unsigned tile = warp >> 6;
+    if (tile < 16u) {
+        hc_fp8_mma_m16<8192, 256, 1>(w_fp8, scales, x, nullptr, partial);
+        return;
+    }
+    if (tile != 16u) return;
+    const unsigned part = warp & 63u;
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned group = lane >> 2;
+    const unsigned pair = lane & 3u;
+    const bool valid_w = group < 4u;
+    float dot0[4] = {};
+    float dot1[4] = {};
+    #pragma unroll
+    for (unsigned j = 0u; j < 128u; j += 32u) {
+        const unsigned col = part * 128u + j + pair * 8u;
+        const uint4 wa = valid_w
+            ? *reinterpret_cast<const uint4*>(w_inject + static_cast<size_t>(group) * 8192u + col)
+            : make_uint4(0u, 0u, 0u, 0u);
+        const uint4 b0 = *reinterpret_cast<const uint4*>(x + static_cast<size_t>(group) * 8192u + col);
+        mma_bf16_16x8(dot0, wa.x, 0u, wa.y, 0u, b0.x, b0.y);
+        mma_bf16_16x8(dot0, wa.z, 0u, wa.w, 0u, b0.z, b0.w);
+        const uint4 b1 = *reinterpret_cast<const uint4*>(x + static_cast<size_t>(8u + group) * 8192u + col);
+        mma_bf16_16x8(dot1, wa.x, 0u, wa.y, 0u, b1.x, b1.y);
+        mma_bf16_16x8(dot1, wa.z, 0u, wa.w, 0u, b1.z, b1.w);
+    }
+    if (valid_w) {
+        float* inj_partial = partial + 64u * 16u * 256u + part * 64u;
+        const unsigned r0 = 2u * pair;
+        inj_partial[r0 * 4u + group] = dot0[0];
+        inj_partial[(r0 + 1u) * 4u + group] = dot0[1];
+        inj_partial[(8u + r0) * 4u + group] = dot1[0];
+        inj_partial[(8u + r0 + 1u) * 4u + group] = dot1[1];
+    }
+}
+
+// Grid: [17, 1, 1], Block: [256, 1, 1].
+extern "C" __global__ void ion_fp8_hc_down16_pair_reduce(
+    const float* __restrict__ partial,
+    __nv_bfloat16* __restrict__ y_down,
+    __nv_bfloat16* __restrict__ y_inject
+) {
+    if (blockIdx.x < 16u) {
+        const unsigned pos = blockIdx.x * 256u + threadIdx.x;
+        float sum = 0.f;
+        #pragma unroll
+        for (unsigned block = 0u; block < 64u; ++block) sum += partial[block * 4096u + pos];
+        y_down[pos] = __float2bfloat16(sum);
+    } else if (threadIdx.x < 64u) {
+        const float* inj_partial = partial + 64u * 4096u;
+        float sum = 0.f;
+        #pragma unroll
+        for (unsigned block = 0u; block < 64u; ++block) sum += inj_partial[block * 64u + threadIdx.x];
+        y_inject[threadIdx.x] = __float2bfloat16(sum);
+    }
+}
 enum class MatrixStorage { RowMajor, Planes, Interleaved };
 
 template<MatrixStorage Layout>
@@ -634,6 +772,96 @@ __device__ __forceinline__ void nvfp4_dequant_bf16(
 #define NV_DEQUANT(NAME,TILED) extern "C" __global__ void NAME(const uint8_t* w,const uint8_t* sc,float ts,float hi,__nv_bfloat162* y,unsigned n,unsigned k){ nvfp4_dequant_bf16<TILED>(w,sc,ts,hi,y,n,k); }
 NV_DEQUANT(ion_nvfp4_dequant_bf16,false)
 NV_DEQUANT(ion_nvfp4_tile_dequant_bf16,true)
+
+// Tile-native warp NVFP4 -> BF16 dequantizer for 16x32 tiled weights (`n % 16 == 0, k % 32 == 0`).
+// 1 warp (32 lanes) owns 1 16x32 tile (512 weights): 1 coalesced `uint2` load + 1 `uint16_t` scale
+// load + 2 128-bit `uint4` BF16 stores per lane, zero integer division.
+// Grid: (ceil((k / 32) / 4), n / 16, 1), Block: (128, 1, 1).
+extern "C" __global__ void ion_nvfp4_tile_dequant_bf16_warp(
+    const uint8_t* __restrict__ w_packed,
+    const uint8_t* __restrict__ block_scales,
+    float tensor_scale,
+    float tensor_scale_hi,
+    __nv_bfloat16* __restrict__ out_bf16,
+    uint32_t n,
+    uint32_t k
+) {
+    const uint32_t k_tiles = k >> 5;
+    const uint32_t tile_n = blockIdx.y;
+    const uint32_t tile_k = blockIdx.x * 4u + (threadIdx.x >> 5);
+    if (tile_k >= k_tiles || tile_n >= (n >> 4)) return;
+
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t group = lane >> 2;
+    const uint32_t part = lane & 3u;
+    const size_t index = static_cast<size_t>(tile_n) * k_tiles + tile_k;
+    const uint8_t* tile_weights = w_packed + index * (block_scales ? 256u : 288u);
+    const uint8_t* tile_scales = block_scales ? (block_scales + index * 32u) : (tile_weights + 256u);
+
+    const uint2 frag = reinterpret_cast<const uint2*>(tile_weights)[lane];
+    const uint16_t sc_pair = reinterpret_cast<const uint16_t*>(tile_scales)[lane >> 1];
+
+    const uint32_t row_lo = tile_n * 16u + group;
+    const uint32_t row_hi = row_lo + 8u;
+    const uint32_t half_n = n >> 1;
+    const float ls = fp8_e4m3_to_f32(static_cast<uint8_t>(sc_pair & 0xFFu))
+        * ((row_lo < half_n) ? tensor_scale : tensor_scale_hi);
+    const float hs = fp8_e4m3_to_f32(static_cast<uint8_t>(sc_pair >> 8))
+        * ((row_hi < half_n) ? tensor_scale : tensor_scale_hi);
+
+    const uint32_t col = tile_k * 32u + part * 8u;
+    uint4 out_lo;
+    uint4 out_hi;
+    __nv_bfloat162* lo2 = reinterpret_cast<__nv_bfloat162*>(&out_lo);
+    __nv_bfloat162* hi2 = reinterpret_cast<__nv_bfloat162*>(&out_hi);
+    #pragma unroll
+    for (uint32_t p = 0u; p < 4u; ++p) {
+        const float2 vl = fp4x2_to_float2(static_cast<uint8_t>(frag.x >> (p * 8u)));
+        const float2 vh = fp4x2_to_float2(static_cast<uint8_t>(frag.y >> (p * 8u)));
+        lo2[p] = __floats2bfloat162_rn(vl.x * ls, vl.y * ls);
+        hi2[p] = __floats2bfloat162_rn(vh.x * hs, vh.y * hs);
+    }
+    *reinterpret_cast<uint4*>(out_bf16 + static_cast<size_t>(row_lo) * k + col) = out_lo;
+    *reinterpret_cast<uint4*>(out_bf16 + static_cast<size_t>(row_hi) * k + col) = out_hi;
+}
+
+// Vectorized 16-element row-major NVFP4 -> BF16 dequantizer (`k % 16 == 0`).
+// 1 thread per 16-weight scale group: 1 `uint2` load + 1 scale load + 2 `uint4` stores, zero division.
+// Grid: (ceil((k / 16) / block), n, 1), Block: (block, 1, 1).
+extern "C" __global__ void ion_nvfp4_dequant_bf16_vec16(
+    const uint8_t* __restrict__ w_packed,
+    const uint8_t* __restrict__ block_scales,
+    float tensor_scale,
+    float tensor_scale_hi,
+    __nv_bfloat16* __restrict__ out_bf16,
+    uint32_t n,
+    uint32_t k
+) {
+    const uint32_t k16 = k >> 4;
+    const uint32_t row = blockIdx.y;
+    const uint32_t grp = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= n || grp >= k16) return;
+
+    const float t_sc = (row < (n >> 1)) ? tensor_scale : tensor_scale_hi;
+    const float sc = fp8_e4m3_to_f32(block_scales[static_cast<size_t>(row) * k16 + grp]) * t_sc;
+    const uint2 wv = reinterpret_cast<const uint2*>(w_packed + static_cast<size_t>(row) * (k >> 1))[grp];
+
+    uint4 out0;
+    uint4 out1;
+    __nv_bfloat162* dst0 = reinterpret_cast<__nv_bfloat162*>(&out0);
+    __nv_bfloat162* dst1 = reinterpret_cast<__nv_bfloat162*>(&out1);
+    #pragma unroll
+    for (uint32_t p = 0u; p < 4u; ++p) {
+        const float2 v0 = fp4x2_to_float2(static_cast<uint8_t>(wv.x >> (p * 8u)));
+        const float2 v1 = fp4x2_to_float2(static_cast<uint8_t>(wv.y >> (p * 8u)));
+        dst0[p] = __floats2bfloat162_rn(v0.x * sc, v0.y * sc);
+        dst1[p] = __floats2bfloat162_rn(v1.x * sc, v1.y * sc);
+    }
+    uint4* row_out = reinterpret_cast<uint4*>(out_bf16 + static_cast<size_t>(row) * k);
+    row_out[grp * 2u] = out0;
+    row_out[grp * 2u + 1u] = out1;
+}
+
 // Fast coalesced FP8 block-128 -> BF16 dequantizer for cuBLASLt Tensor-Core prefill.
 // Grid: (ceil(n * k / 256), 1, 1), Block: (256, 1, 1).
 extern "C" __global__ void ion_fp8_block128_dequant_bf16(
@@ -651,6 +879,36 @@ extern "C" __global__ void ion_fp8_block128_dequant_bf16(
     uint32_t scale_cols = (k + 127u) >> 7;
     float sc = scale_inv[static_cast<uint64_t>(row >> 7) * scale_cols + (col >> 7)];
     out_bf16[idx] = __float2bfloat16(fp8_e4m3_to_f32(w[idx]) * sc);
+}
+
+// Vectorized 8-element FP8 block-128 -> BF16 dequantizer (`k % 8 == 0`, zero division).
+// Grid: (ceil((k / 8) / block), n, 1), Block: (block, 1, 1).
+extern "C" __global__ void ion_fp8_block128_dequant_bf16_vec8(
+    const uint8_t* __restrict__ w,
+    const float* __restrict__ scale_inv,
+    __nv_bfloat16* __restrict__ out_bf16,
+    uint32_t n,
+    uint32_t k
+) {
+    const uint32_t k8 = k >> 3;
+    const uint32_t row = blockIdx.y;
+    const uint32_t g = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= n || g >= k8) return;
+
+    const uint32_t scale_cols = (k + 127u) >> 7;
+    const float sc = scale_inv[static_cast<size_t>(row >> 7) * scale_cols + ((g << 3) >> 7)];
+    const uint2 wv = reinterpret_cast<const uint2*>(w + static_cast<size_t>(row) * k)[g];
+    const uint8_t* wb = reinterpret_cast<const uint8_t*>(&wv);
+    uint4 out4;
+    __nv_bfloat162* dst2 = reinterpret_cast<__nv_bfloat162*>(&out4);
+    #pragma unroll
+    for (uint32_t p = 0u; p < 4u; ++p) {
+        dst2[p] = __floats2bfloat162_rn(
+            fp8_e4m3_to_f32(wb[p * 2u]) * sc,
+            fp8_e4m3_to_f32(wb[p * 2u + 1u]) * sc
+        );
+    }
+    reinterpret_cast<uint4*>(out_bf16 + static_cast<size_t>(row) * k)[g] = out4;
 }
 
 // -----------------------------------------------------------------------------

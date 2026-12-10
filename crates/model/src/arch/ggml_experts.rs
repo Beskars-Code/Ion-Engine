@@ -1,9 +1,11 @@
-//! Packed routed projections in native safetensors: GGML blocks or W3 E2M1 tiles.
+//! Native routed projections declared by the packed checkpoint manifest.
 use serde::Deserialize;
 use serde_json::Value;
 
 use super::{Architecture, FfnSpec, WeightClass};
 use crate::{Dtype, ModelError, Result, WeightIndex};
+
+const FP8_BLOCK_SIZE: u64 = 128;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[repr(u32)]
@@ -20,6 +22,8 @@ pub enum IqFormat {
     Iq2Xs = 17,
     #[serde(rename = "IQ3_XXS")]
     Iq3Xxs = 18,
+    #[serde(rename = "IQ1_S")]
+    Iq1S = 19,
     #[serde(rename = "IQ3_S")]
     Iq3S = 21,
     #[serde(rename = "IQ2_S")]
@@ -46,6 +50,7 @@ impl IqFormat {
             Self::Iq2Xxs => (256, 66),
             Self::Iq2Xs => (256, 74),
             Self::Iq3Xxs => (256, 98),
+            Self::Iq1S => (256, 50),
             Self::Iq3S => (256, 110),
             Self::Iq2S => (256, 82),
             Self::Iq1M => (256, 56),
@@ -63,6 +68,8 @@ impl IqFormat {
 #[serde(deny_unknown_fields)]
 pub struct IqProjections {
     pub gate_up: IqFormat,
+    #[serde(default)]
+    pub up: Option<IqFormat>,
     pub down: IqFormat,
     #[serde(skip)]
     pub q8_decode: bool,
@@ -83,20 +90,56 @@ impl IqProjections {
         }
     }
 
-    pub fn shapes(self, experts: u32, hidden: u32, inter: u32) -> Result<[[u64; 3]; 2]> {
+    pub fn shapes(self, experts: u32, hidden: u32, inter: u32) -> Result<[Vec<u64>; 2]> {
+        let experts = u64::from(experts);
+        let inter_rows = u64::from(inter);
+        let gate_row = self.gate_up.row_bytes(hidden)?;
+        // A split-format expert stores all gate rows followed by all up rows.
+        let gate_up = if let Some(up) = self.up {
+            vec![experts, inter_rows * (gate_row + up.row_bytes(hidden)?)]
+        } else {
+            vec![experts, 2 * inter_rows, gate_row]
+        };
         Ok([
-            [
-                u64::from(experts),
-                2 * u64::from(inter),
-                self.gate_up.row_bytes(hidden)?,
-            ],
-            [
-                u64::from(experts),
-                u64::from(hidden),
-                self.down.row_bytes(inter)?,
-            ],
+            gate_up,
+            vec![experts, u64::from(hidden), self.down.row_bytes(inter)?],
         ])
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoutedLayerFormat {
+    Packed(IqProjections),
+    /// Official per-expert gate, up and down weights with block-128 scales.
+    SplitFp8,
+}
+
+impl RoutedLayerFormat {
+    pub fn packed(self) -> Option<IqProjections> {
+        match self {
+            Self::Packed(formats) => Some(formats),
+            Self::SplitFp8 => None,
+        }
+    }
+
+    /// Gate/up data and scales, then down data and scales, per expert.
+    pub fn expert_region_bytes(self, hidden: u32, inter: u32) -> Result<[u64; 4]> {
+        match self {
+            Self::Packed(formats) => {
+                let [gate_up, down] = formats.shapes(1, hidden, inter)?;
+                Ok([gate_up.iter().product(), 0, down.iter().product(), 0])
+            }
+            Self::SplitFp8 => {
+                let (h, i) = (u64::from(hidden), u64::from(inter));
+                let scales = 4 * fp8_scale_shape(h, i).iter().product::<u64>();
+                Ok([2 * h * i, 2 * scales, h * i, scales])
+            }
+        }
+    }
+}
+
+pub fn fp8_scale_shape(rows: u64, cols: u64) -> [u64; 2] {
+    [rows.div_ceil(FP8_BLOCK_SIZE), cols.div_ceil(FP8_BLOCK_SIZE)]
 }
 
 #[derive(Default, Deserialize)]
@@ -115,14 +158,15 @@ enum DecodeActivations {
 struct Manifest {
     version: u32,
     encoding: String,
+    #[serde(alias = "block_values")]
     group_size: u32,
     global_scale: Option<f32>,
-    layer_formats: Vec<IqProjections>,
+    layer_formats: Vec<Option<IqProjections>>,
     #[serde(default)]
     decode_activations: DecodeActivations,
 }
 
-pub(super) fn parse(raw: &Value, layers: u32) -> Result<Option<Vec<IqProjections>>> {
+pub(super) fn parse(raw: &Value, layers: u32) -> Result<Option<Vec<RoutedLayerFormat>>> {
     let Some(value) = raw.get("ion_routed_experts") else {
         return Ok(None);
     };
@@ -130,7 +174,7 @@ pub(super) fn parse(raw: &Value, layers: u32) -> Result<Option<Vec<IqProjections
         .map_err(|err| ModelError::InvalidConfig(format!("ion_routed_experts: {err}")))?;
     if m.layer_formats.len() != layers as usize {
         return Err(ModelError::InvalidConfig(
-            "expected one routed format pair per target layer".into(),
+            "expected one routed format per target layer".into(),
         ));
     }
     enum Family {
@@ -174,14 +218,23 @@ pub(super) fn parse(raw: &Value, layers: u32) -> Result<Option<Vec<IqProjections
             )));
         }
     };
-    for layer in &mut m.layer_formats {
+    if !matches!(family, Family::Ggml) && m.layer_formats.iter().any(Option::is_none) {
+        return Err(ModelError::InvalidConfig(
+            "split FP8 routed layers require the ggml_blocks manifest".into(),
+        ));
+    }
+    for layer in m.layer_formats.iter_mut().flatten() {
         let valid = [layer.gate_up, layer.down]
             .into_iter()
+            .chain(layer.up)
             .all(|format| match family {
                 Family::Ggml => !format.is_w3(),
                 Family::ExactTc(expected) => format == expected,
                 Family::MixedTc => format.is_w3(),
-            });
+            })
+            && layer
+                .up
+                .is_none_or(|up| matches!(family, Family::Ggml) && up != layer.gate_up);
         if !valid {
             return Err(ModelError::InvalidConfig(format!(
                 "routed tensor formats disagree with {}",
@@ -192,7 +245,12 @@ pub(super) fn parse(raw: &Value, layers: u32) -> Result<Option<Vec<IqProjections
         layer.w3_residual_verify =
             matches!(m.decode_activations, DecodeActivations::W3ResidualVerify);
     }
-    Ok(Some(m.layer_formats))
+    Ok(Some(
+        m.layer_formats
+            .into_iter()
+            .map(|layer| layer.map_or(RoutedLayerFormat::SplitFp8, RoutedLayerFormat::Packed))
+            .collect(),
+    ))
 }
 
 pub(crate) fn validate(index: &WeightIndex, architecture: &dyn Architecture) -> Result<()> {
@@ -216,12 +274,37 @@ pub(crate) fn validate(index: &WeightIndex, architecture: &dyn Architecture) -> 
     .find(|p| index.contains(&format!("{p}embed_tokens.weight")))
     .ok_or_else(|| ModelError::InvalidConfig("missing target token embedding".into()))?;
     let mut expected = 0;
-    for (i, (formats, layer)) in formats.iter().zip(&config.layers).enumerate() {
+    for (i, (&format, layer)) in formats.iter().zip(&config.layers).enumerate() {
         let FfnSpec::Moe {
             routed_experts,
             expert_intermediate,
             ..
         } = layer.ffn;
+        let base = format!("{prefix}layers.{i}.mlp.experts");
+        let Some(formats) = format.packed() else {
+            let h = u64::from(config.hidden_size);
+            let inter = u64::from(expert_intermediate);
+            if inter % FP8_BLOCK_SIZE != 0 {
+                return Err(ModelError::InvalidConfig(format!(
+                    "{base} requires an expert intermediate size divisible by 128 for split FP8"
+                )));
+            }
+            for expert in 0..routed_experts {
+                for (proj, rows, cols) in [("gate", inter, h), ("up", inter, h), ("down", h, inter)]
+                {
+                    let name = format!("{base}.{expert}.{proj}_proj.weight");
+                    validate_tensor(index, &name, Dtype::F8E4M3, &[rows, cols])?;
+                    validate_tensor(
+                        index,
+                        &format!("{name}_scale_inv"),
+                        Dtype::F32,
+                        &fp8_scale_shape(rows, cols),
+                    )?;
+                    expected += 2;
+                }
+            }
+            continue;
+        };
         let shapes = formats.shapes(routed_experts, config.hidden_size, expert_intermediate)?;
         if formats.is_w3()
             && (config.hidden_size != 2048
@@ -237,18 +320,7 @@ pub(crate) fn validate(index: &WeightIndex, architecture: &dyn Architecture) -> 
             return Err(ModelError::InvalidConfig("W3 E2M1 G64 requires hidden size 2048, expert intermediate size 512 and eight active experts".into()));
         }
         for (proj, shape) in formats.tensor_keys().into_iter().zip(shapes) {
-            let name = format!("{prefix}layers.{i}.mlp.experts.{proj}");
-            let (info, _) = index.tensor(&name).ok_or_else(|| {
-                ModelError::InvalidConfig(format!("missing declared routed tensor {name}"))
-            })?;
-            let bytes = shape.iter().try_fold(1u64, |a, b| a.checked_mul(*b));
-            if info.dtype != Dtype::U8 || info.shape != shape || bytes != Some(info.bytes() as u64)
-            {
-                return Err(ModelError::InvalidConfig(format!(
-                    "{name} requires U8 {shape:?}, found {:?} {:?}",
-                    info.dtype, info.shape
-                )));
-            }
+            validate_tensor(index, &format!("{base}.{proj}"), Dtype::U8, &shape)?;
             expected += 1;
         }
     }
@@ -261,6 +333,24 @@ pub(crate) fn validate(index: &WeightIndex, architecture: &dyn Architecture) -> 
         return Err(ModelError::InvalidConfig(
             "unexpected additional routed expert tensors in packed routed checkpoint".into(),
         ));
+    }
+    Ok(())
+}
+
+fn validate_tensor(index: &WeightIndex, name: &str, dtype: Dtype, shape: &[u64]) -> Result<()> {
+    let (info, _) = index.tensor(name).ok_or_else(|| {
+        ModelError::InvalidConfig(format!("missing declared routed tensor {name}"))
+    })?;
+    let bytes = dtype
+        .byte_size()
+        .and_then(|size| shape.iter().try_fold(size as u64, |a, b| a.checked_mul(*b)));
+    if info.dtype != dtype || info.shape != shape || bytes != Some(info.bytes() as u64) {
+        return Err(ModelError::InvalidConfig(format!(
+            "{name} requires {dtype:?} {shape:?}, found {:?} {:?} with {} bytes",
+            info.dtype,
+            info.shape,
+            info.bytes(),
+        )));
     }
     Ok(())
 }

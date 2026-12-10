@@ -14,7 +14,7 @@ use ion_hal::{
 
 use crate::error::Result;
 
-const ALIGN: usize = 256;
+pub(crate) const ALIGN: usize = 256;
 /// Maximum `topk_ids` entries logged per layer for deferred end-of-step promotion
 /// (`64` tokens x `8` active experts = `512` IDs = `2 KiB/layer`).
 const MAX_LOGGED_IDS_PER_LAYER: usize = 512;

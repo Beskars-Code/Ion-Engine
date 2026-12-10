@@ -265,11 +265,11 @@ impl OfficialPleLookup {
         let layer_multipliers = read_i64_tensor(model, &format!("{base}.layer_multipliers"))?;
         let head_offsets = read_i64_tensor(model, &format!("{base}.ngram_heads_offsets"))?;
         let head_vocab_sizes = read_i64_tensor(model, &format!("{base}.ngram_heads_vocab_sizes"))?;
-        let ngram_size = layer_multipliers.len().max(2);
+        let ngram_size = layer_multipliers.len();
         let total_heads = head_offsets.len().min(head_vocab_sizes.len());
         let n_groups = ngram_size.saturating_sub(1).max(1);
         let heads_per_ngram = total_heads / n_groups;
-        if heads_per_ngram == 0 || head_dim == 0 {
+        if ngram_size < 2 || heads_per_ngram == 0 || head_dim == 0 {
             return Err(EngineError::InvalidWeight {
                 name: shard0,
                 detail: "invalid official PLE head layout".to_owned(),
@@ -310,50 +310,206 @@ impl OfficialPleLookup {
         pos: usize,
         out_bf16_bytes: &mut Vec<u8>,
     ) {
-        let mut shifted = Vec::with_capacity(self.ngram_size);
-        let mut hit_eos = false;
-        for shift in 0..self.ngram_size {
-            let tok = if shift == 0 {
-                history[pos]
-            } else if hit_eos || pos < shift {
-                self.eos_token_id
-            } else {
-                let prev = history[pos - shift];
-                if prev == self.eos_token_id {
-                    hit_eos = true;
-                    self.eos_token_id
-                } else {
-                    prev
-                }
-            };
-            shifted.push(i64::from(tok));
-        }
+        self.visit_token_rows(history, pos, |row_id| {
+            self.copy_shard_row(model, row_id, out_bf16_bytes);
+        });
+    }
 
-        for ngram in 2..=self.ngram_size {
-            let start_head = (ngram - 2) * self.heads_per_ngram;
-            let end_head = start_head + self.heads_per_ngram;
-            let mut mixed = shifted[0].wrapping_mul(self.layer_multipliers[0]);
-            for (&tok_v, &mult) in shifted[1..ngram]
-                .iter()
-                .zip(&self.layer_multipliers[1..ngram])
-            {
-                mixed ^= tok_v.wrapping_mul(mult);
+    /// Batched zero-HashMap-per-head tree PLE gather: resolves shard slices once,
+    /// prefetches all mapped pages in one OS advisory call on Windows, and expands
+    /// all `tree_tokens.len()` rows into `out_bf16_bytes` in a single allocation.
+    pub(crate) fn append_tree_rows(
+        &self,
+        model: &Model,
+        prefix: &[u32],
+        tree_tokens: &[u32],
+        tree_parents: &[i32],
+        out_bf16_bytes: &mut Vec<u8>,
+    ) {
+        let Some(shards) = self
+            .shard_names
+            .iter()
+            .map(|name| model.weights.tensor(name).map(|(_, bytes)| bytes))
+            .collect::<Option<Vec<_>>>()
+        else {
+            let mut suffix = Vec::with_capacity(self.ngram_size);
+            for node in 0..tree_tokens.len() {
+                fill_tree_suffix(
+                    prefix,
+                    tree_tokens,
+                    tree_parents,
+                    node,
+                    self.ngram_size,
+                    &mut suffix,
+                );
+                self.append_row_for_token(model, &suffix, suffix.len() - 1, out_bf16_bytes);
             }
-            for head in start_head..end_head {
-                let vocab = self.head_vocab_sizes[head].max(1);
-                let row_id = (mixed.rem_euclid(vocab) + self.head_offsets[head]) as u64;
-                let clamped = row_id.min(self.total_rows.saturating_sub(1));
-                self.copy_shard_row(model, clamped, out_bf16_bytes);
+            return;
+        };
+
+        let n = tree_tokens.len();
+        let heads = self.heads_per_ngram * (self.ngram_size - 1);
+        let elem_bytes = if self.fp8_to_bf16.is_some() { 1 } else { 2 };
+        let src_row_bytes = self.head_dim * elem_bytes;
+        let dst_row_bytes = self.head_dim * 2;
+        let mut rows: Vec<&[u8]> = Vec::with_capacity(n * heads);
+        let mut suffix = Vec::with_capacity(self.ngram_size);
+        for node in 0..n {
+            fill_tree_suffix(
+                prefix,
+                tree_tokens,
+                tree_parents,
+                node,
+                self.ngram_size,
+                &mut suffix,
+            );
+            self.visit_token_rows(&suffix, suffix.len() - 1, |row_id| {
+                let (shard, local_row) = self.locate_shard_row(row_id);
+                let offset = local_row * src_row_bytes;
+                let row = &shards[shard][offset..offset + src_row_bytes];
+                rows.push(row);
+            });
+        }
+        #[cfg(windows)]
+        ion_hal::prefetch_readonly_rows(&rows);
+
+        let first_byte = out_bf16_bytes.len();
+        out_bf16_bytes.resize(first_byte + rows.len() * dst_row_bytes, 0);
+        if let Some(values) = &self.fp8_to_bf16 {
+            for (i, (dst, row)) in out_bf16_bytes[first_byte..]
+                .chunks_exact_mut(dst_row_bytes)
+                .zip(&rows)
+                .enumerate()
+            {
+                if let Some(ahead) = rows.get(i + 8) {
+                    prefetch_row_lines(ahead);
+                }
+                expand_fp8_ple_row(values, row, dst);
+            }
+        } else {
+            for (dst, row) in out_bf16_bytes[first_byte..]
+                .chunks_exact_mut(dst_row_bytes)
+                .zip(&rows)
+            {
+                dst.copy_from_slice(row);
             }
         }
     }
 
-    fn copy_shard_row(&self, model: &Model, row_id: u64, out_bf16_bytes: &mut Vec<u8>) {
+    pub(crate) fn append_prefill_rows(
+        &self,
+        model: &Model,
+        history: &[u32],
+        start: usize,
+        count: usize,
+        out_bf16_bytes: &mut Vec<u8>,
+    ) {
+        #[cfg(windows)]
+        if count >= 32
+            && let Some(values) = &self.fp8_to_bf16
+            && let Some(shards) = self
+                .shard_names
+                .iter()
+                .map(|name| model.weights.tensor(name).map(|(_, bytes)| bytes))
+                .collect::<Option<Vec<_>>>()
+        {
+            // Batch one advisory prefetch per prefill chunk (<= 512 tokens) and expand in parallel
+            // across host cores so PLE gather never stalls the GPU between prefill chunks.
+            const READ_TOKENS: usize = 512;
+            let heads = self.heads_per_ngram * (self.ngram_size - 1);
+            let mut rows = Vec::with_capacity(count.min(READ_TOKENS) * heads);
+            let end = start + count;
+            let workers = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(1, 8));
+            for first in (start..end).step_by(READ_TOKENS) {
+                rows.clear();
+                for pos in first..(first + READ_TOKENS).min(end) {
+                    self.visit_token_rows(history, pos, |row_id| {
+                        let (shard, local_row) = self.locate_shard_row(row_id);
+                        let offset = local_row * self.head_dim;
+                        rows.push(&shards[shard][offset..offset + self.head_dim]);
+                    });
+                }
+                ion_hal::prefetch_readonly_rows(&rows);
+                let first_byte = out_bf16_bytes.len();
+                let row_bytes = self.head_dim * 2;
+                out_bf16_bytes.resize(first_byte + rows.len() * row_bytes, 0);
+                let out_slice = &mut out_bf16_bytes[first_byte..];
+                if rows.len() >= 1024 && workers > 1 {
+                    let rows_per_worker = rows.len().div_ceil(workers);
+                    std::thread::scope(|scope| {
+                        for (dst_chunk, src_chunk) in out_slice
+                            .chunks_mut(rows_per_worker * row_bytes)
+                            .zip(rows.chunks(rows_per_worker))
+                        {
+                            scope.spawn(move || {
+                                for (i, (dst, row)) in dst_chunk
+                                    .chunks_exact_mut(row_bytes)
+                                    .zip(src_chunk)
+                                    .enumerate()
+                                {
+                                    if let Some(ahead) = src_chunk.get(i + 8) {
+                                        prefetch_row_lines(ahead);
+                                    }
+                                    expand_fp8_ple_row(values, row, dst);
+                                }
+                            });
+                        }
+                    });
+                } else {
+                    for (i, (dst, row)) in
+                        out_slice.chunks_exact_mut(row_bytes).zip(&rows).enumerate()
+                    {
+                        if let Some(ahead) = rows.get(i + 8) {
+                            prefetch_row_lines(ahead);
+                        }
+                        expand_fp8_ple_row(values, row, dst);
+                    }
+                }
+            }
+            return;
+        }
+
+        for pos in start..start + count {
+            self.append_row_for_token(model, history, pos, out_bf16_bytes);
+        }
+    }
+
+    fn visit_token_rows(&self, history: &[u32], pos: usize, mut visit: impl FnMut(u64)) {
+        let mut mixed = i64::from(history[pos]).wrapping_mul(self.layer_multipliers[0]);
+        let mut hit_eos = false;
+        for (shift, &multiplier) in self.layer_multipliers.iter().enumerate().skip(1) {
+            let token = if hit_eos || pos < shift {
+                self.eos_token_id
+            } else {
+                let prev = history[pos - shift];
+                hit_eos = prev == self.eos_token_id;
+                prev
+            };
+            // Each wider n-gram extends the preceding hash by one token.
+            mixed ^= i64::from(token).wrapping_mul(multiplier);
+
+            let start_head = (shift - 1) * self.heads_per_ngram;
+            let end_head = start_head + self.heads_per_ngram;
+            for head in start_head..end_head {
+                let vocab = self.head_vocab_sizes[head].max(1);
+                let row_id = (mixed.rem_euclid(vocab) + self.head_offsets[head]) as u64;
+                let clamped = row_id.min(self.total_rows.saturating_sub(1));
+                visit(clamped);
+            }
+        }
+    }
+
+    fn locate_shard_row(&self, row_id: u64) -> (usize, usize) {
         let shard_idx = self
             .shard_row_starts
             .partition_point(|&start| start <= row_id)
             .saturating_sub(1);
         let local_row = (row_id - self.shard_row_starts[shard_idx]) as usize;
+        (shard_idx, local_row)
+    }
+
+    fn copy_shard_row(&self, model: &Model, row_id: u64, out_bf16_bytes: &mut Vec<u8>) {
+        let (shard_idx, local_row) = self.locate_shard_row(row_id);
         let Some((_, bytes)) = model.weights.tensor(&self.shard_names[shard_idx]) else {
             out_bf16_bytes.resize(out_bf16_bytes.len() + self.head_dim * 2, 0);
             return;
@@ -361,14 +517,62 @@ impl OfficialPleLookup {
         if let Some(values) = &self.fp8_to_bf16 {
             let off = local_row * self.head_dim;
             let row = &bytes[off..off + self.head_dim];
-            for &b in row {
-                out_bf16_bytes.extend_from_slice(&values[b as usize].to_le_bytes());
-            }
+            let start = out_bf16_bytes.len();
+            out_bf16_bytes.resize(start + self.head_dim * 2, 0);
+            expand_fp8_ple_row(values, row, &mut out_bf16_bytes[start..]);
         } else {
             let row_bytes = self.head_dim * 2;
             let off = local_row * row_bytes;
             out_bf16_bytes.extend_from_slice(&bytes[off..off + row_bytes]);
         }
+    }
+}
+
+fn fill_tree_suffix(
+    prefix: &[u32],
+    tree_tokens: &[u32],
+    tree_parents: &[i32],
+    node: usize,
+    max_len: usize,
+    out: &mut Vec<u32>,
+) {
+    out.clear();
+    let mut cur = node as i32;
+    while cur >= 0 && out.len() < max_len {
+        let u = cur as usize;
+        out.push(tree_tokens[u]);
+        cur = tree_parents[u];
+    }
+    let rem = max_len.saturating_sub(out.len());
+    if rem > 0 && !prefix.is_empty() {
+        let take = rem.min(prefix.len());
+        let start = prefix.len() - take;
+        for &tok in prefix[start..].iter().rev() {
+            out.push(tok);
+        }
+    }
+    out.reverse();
+}
+
+#[inline(always)]
+fn prefetch_row_lines(row: &[u8]) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        let ptr = row.as_ptr().cast::<i8>();
+        let mut off = 0usize;
+        while off < row.len() {
+            _mm_prefetch(ptr.add(off), _MM_HINT_T0);
+            off += 64;
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = row;
+}
+
+fn expand_fp8_ple_row(values: &[u16; 256], row: &[u8], output: &mut [u8]) {
+    for (dst, &code) in output.chunks_exact_mut(2).zip(row) {
+        dst.copy_from_slice(&values[code as usize].to_le_bytes());
     }
 }
 

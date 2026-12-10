@@ -139,6 +139,19 @@ impl PagedHybridCache {
         self.prefix_tree.values().map(Vec::len).sum()
     }
 
+    /// Checks whether an exact token prefix already has a snapshot.
+    pub fn contains_prefix_snapshot(&self, tokens: &[u32]) -> bool {
+        self.length_counts.contains_key(&tokens.len())
+            && self.prefix_node(hash_tokens(tokens), tokens).is_some()
+    }
+
+    fn prefix_node(&self, hash: u64, tokens: &[u32]) -> Option<&PrefixNode> {
+        self.prefix_tree
+            .get(&(hash, tokens.len()))?
+            .iter()
+            .find(|node| node.token_ids.as_slice() == tokens)
+    }
+
     /// Returns the physical KV block ids currently assigned to `sequence`.
     pub fn sequence_blocks(&self, sequence: SequenceId) -> Option<&[KvBlockId]> {
         self.sequences.get(&sequence).map(|s| s.blocks.as_slice())
@@ -279,11 +292,7 @@ impl HybridCacheManager for PagedHybridCache {
             if !self.length_counts.contains_key(&len) {
                 continue;
             }
-            if let Some(bucket) = self.prefix_tree.get(&(h, len))
-                && let Some(node) = bucket
-                    .iter()
-                    .find(|node| node.token_ids.as_slice() == &tokens[..len])
-            {
+            if let Some(node) = self.prefix_node(h, &tokens[..len]) {
                 best = Some(node);
             }
         }
@@ -425,12 +434,8 @@ impl HybridCacheManager for PagedHybridCache {
             self.decref_snapshot(snapshot);
             return;
         }
-        let key = (hash_tokens(prefix_tokens), prefix_tokens.len());
-        if let Some(bucket) = self.prefix_tree.get(&key)
-            && bucket
-                .iter()
-                .any(|node| node.token_ids.as_slice() == prefix_tokens)
-        {
+        let hash = hash_tokens(prefix_tokens);
+        if self.prefix_node(hash, prefix_tokens).is_some() {
             self.decref_snapshot(snapshot);
             return;
         }
@@ -440,6 +445,7 @@ impl HybridCacheManager for PagedHybridCache {
         }
         self.clock += 1;
         *self.length_counts.entry(prefix_tokens.len()).or_insert(0) += 1;
+        let key = (hash, prefix_tokens.len());
         self.prefix_tree.entry(key).or_default().push(PrefixNode {
             tokens: prefix_tokens.len(),
             token_ids: prefix_tokens.to_vec(),

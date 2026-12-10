@@ -22,8 +22,9 @@ pub use moe::{
     MoeTiledGateUpQuantArgs,
 };
 pub use qsa::{
-    HeadNormRopeArgs, KvAppendArgs, KvAppendQuantArgs, QsaCompressIdxArgs, QsaFlashDecodeArgs,
-    QsaIndexArgs, QsaIndexCompressedArgs, QsaIndexOfficialArgs, QsaSparseAttnArgs, QsaStageKvArgs,
+    HeadNormRopeArgs, KvAppendArgs, KvAppendQuantArgs, QsaCommitQuantLayer, QsaCompressIdxArgs,
+    QsaCompressIdxLayer, QsaFlashDecodeArgs, QsaIndexArgs, QsaIndexCompressedArgs,
+    QsaIndexOfficialArgs, QsaSparseAttnArgs, QsaStageKvArgs,
 };
 pub use sample::{LmHeadArgmaxArgs, SampleArgs, SparseProposal};
 pub use speculative::{
