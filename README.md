@@ -1,15 +1,20 @@
 # Ion-Engine
 
-A from-scratch LLM inference engine in Rust and CUDA. No Candle, no PyTorch, no libtorch, no llama.cpp: the CUDA boundary is hand-written `extern "C"` against the Driver API and cuBLASLt, and every hot kernel is a custom `.cu` file compiled by `nvcc`.
+A from-scratch local AI inference engine in Rust and CUDA for text, image, and video models. No Candle, no PyTorch, no libtorch, no llama.cpp, no diffusers: the CUDA boundary is hand-written `extern "C"` against the Driver API and cuBLASLt, and every hot kernel is a custom `.cu` file compiled by `nvcc`.
 
-Build Ion, start the local server, then run chat or benchmarks in a second terminal.
+Build Ion, start one local server (`ion serve` acts as the model selector across text, image, and video checkpoints), then drive it from the CLI, benchmarks, or the Zed GPUI desktop studio (`ion ui`):
 
 ```sh
 cargo build --release
+./target/release/ion serve --models-dir Z:/models --lazy              # discover text, image, and video models
+./target/release/ion ui                                               # Zed GPUI desktop studio
 ./target/release/ion serve Z:/models/qwen4-35b-a3b/ion-w2rco-1m --draft-model Z:/models/qwen4-35b-a3b/draft-dflash2-nvfp4 --context 524288 --max-batch 1 --preload-ple --spec-accept-threshold 0.20 --vram-budget-mib 15550
-./target/release/ion chat                              # interactive terminal UI with live telemetry
-./target/release/ion bench --representative            # five independent mixed chat prompts
-./target/release/ion bench --human-eval --body-only    # 164 single-stream Python coding tasks
+./target/release/ion chat                                             # interactive terminal UI with live telemetry
+./target/release/ion image --model flux2-klein-base-9b/ion-bf16 --prompt "a red apple" -o out.png
+./target/release/ion image --model qwen-image-2.1/ion-fp8 --input-image out.png --prompt "change the apple to green" -o edited.png
+./target/release/ion video --model minimax-h3/ion-fl2va-nvfp4 --first-frame out.png --prompt "camera slowly orbits" -o clip.avi
+./target/release/ion bench --representative                           # five independent mixed chat prompts
+./target/release/ion bench --human-eval --body-only                   # 164 single-stream Python coding tasks
 ```
 
 For Qwen4 DFlash2 decoding, Ion verifies a dynamic `M=16` beam tree in one captured CUDA Graph (`SamDraftSource` + DFlash2 proposals) with exact lossless verification by default. Optional tuning knobs default to `0.0` (exact): `--spec-accept-threshold <f32>` enables ratio-to-mode typical acceptance (for example `0.25`), `--router-threshold <f32>` enables adaptive MoE expert pruning, and `--dflash-stochastic-proposals` samples drafter proposals from its 16 candidates.
@@ -43,9 +48,10 @@ Z:\models\
     ion-w2fast-1m         # 8.72 GiB routed VRAM, 1M ctx, max sampled throughput (362 tok/s)
     ion-iq3               # 11.28 GiB routed VRAM, DASLab GSQ-RCO IQ3_XXS (137/164 HE-164)
     draft-dflash2-nvfp4   # 0.39 GiB NVFP4 DFlash2 speculative drafter
-  # Upcoming modalities follow the same pattern:
-  # flux2-dev\ion-nvfp4
-  # wan2.2-14b\ion-fp8
+  qwen-image-2.1\
+    ion-fp8               # Qwen-Image-2.1 FP8 DiT + 4-step Turbo LoRA + RGBA VAE + Qwen3-VL-8B INT8 ConvRot
+  minimax-h3\
+    ion-fl2va-nvfp4       # MiniMax-H3 FL2VA NVFP4+SVDQuant DiT + 4-step Turbo LoRA + ViT3D Video VAE + BigVGAN Audio VAE + Qwen3-VL-32B NVFP4-AWQ
 ```
 
 ## Thesis: one engine, hardware-adaptive
@@ -68,10 +74,11 @@ Other NVIDIA GPUs (Ampere, Ada, Hopper) are supported by building with `ION_CUDA
 ```
 crates/
   hal/       CUDA Driver API + cuBLASLt + NVRTC FFI, DeviceProfile, MemoryBackend, Stream/Event, CUDA Graphs
-  kernels/   19 cuda/*.cu/.cuh -> fatbins (sm_120/sm_121 + sm_120a/sm_121a + compute_121 PTX), LinearBackend, NVRTC autotuner
-  model/     HuggingFace loader (zero-copy safetensors), Architecture seam, HybridLayerState, BPE
-  engine/    HardwarePlanner -> ExecutionPlan, KvResidency, DecodeStrategy + DraftSource, ContinuousScheduler, PagedHybridCache
-  cli/       the `ion` binary: info, serve, chat, bench, verify
+  kernels/   22 cuda/*.cu/.cuh -> fatbins (sm_120/sm_121 + sm_120a/sm_121a + compute_121 PTX), LinearBackend, MediaLinearRunner, NVRTC autotuner
+  model/     HuggingFace + ComfyUI loader (zero-copy safetensors), Architecture + Diffusion/VAE/VLM/LoRA seams, ModelManifest discovery
+  engine/    HardwarePlanner -> ExecutionPlan, DecodeStrategy, MediaPipeline (Qwen-Image-2.1, MiniMax-H3), ResidencyManager, WorkflowGraph
+  cli/       the `ion` binary: info, serve, chat, image, video, ui, bench, verify
+  ui/        the `ion-ui` Zed GPUI desktop studio for local text, image, and video workflows
 ```
 
 | Seam | Crate | Implemented | Next |
@@ -85,10 +92,13 @@ crates/
 | `DraftSource` | engine | `MtpDraftSource`, `NgramDraftSource`, `SamDraftSource`, `SmallDraftModelSource`, `HybridDraftSource` | Eagle heads |
 | `RoutingPolicy` | engine | `ExactTopK`, `AdaptiveThreshold` | learned capacity routing |
 | `AcceptancePolicy` | engine | `Exact`, `TypicalRatio` | per-domain schedules |
+| `ModelManifest`, `LoraAdapter` | model | `ion_pipeline.json` / `model_index.json` / `config.json` discovery, `Qwen-Image-2.1` & `MiniMax-H3` Turbo LoRAs | FLUX.2, Wan2.2, ControlNet |
+| `MediaFamily`, `MediaPipeline`, `NoiseScheduler` | engine | `QwenImage21Pipeline` (FP8 + RGBA VAE + Qwen3-VL-8B INT8 ConvRot), `MiniMaxH3Pipeline` (NVFP4+SVDQuant + ViT3D Video VAE + BigVGAN Audio VAE + Qwen3-VL-32B NVFP4-AWQ), `FlowMatchEulerScheduler`, `ResidencyManager` | FLUX.2, Wan2.2, DPM-Solver++ |
+| `WorkflowGraph`, `WorkflowStage`, `WorkflowArtifact` | engine / ui | Linear multi-stage session in `ion-ui` (Zed GPUI) | Phase-2 visual node canvas |
 
 ## Quickstart
 
-Requirements: Rust 1.85+, an NVIDIA driver, and a CUDA toolkit whose `nvcc --list-gpu-arch` includes `compute_120` and `compute_121` (13.x does), plus MSVC `cl.exe` (Windows) or `gcc` (Linux).
+Requirements: Rust 1.85+, an NVIDIA driver, and a CUDA toolkit whose `nvcc --list-gpu-arch` includes `compute_120` and `compute_121` (13.x does), plus MSVC `cl.exe` (Windows) or `gcc` (Linux). Building `ion-ui` in `--release` mode on Windows also needs `fxc.exe` from the Windows 10/11 SDK on `PATH` (use `cargo build --release -p ion-cli` if you only need the server and CLI).
 
 ```sh
 cargo build --release
@@ -103,4 +113,5 @@ cargo build --release
 - [Architecture](docs/architecture.md): crates, seams, forward pass, hybrid state, memory strategies, `verify` workflow
 - [Kernels](docs/kernels.md): kernel catalog, fusion boundaries, layouts, `sm_120`/`sm_121` + PTX, autotuner
 - [Benchmarks](docs/benchmarks.md): live RTX 5080 Ion vs `llama.cpp` (DASLab & Unsloth), 1M-context proof, naming convention
+- [Design](docs/design.md): visual and interaction tokens shared by `ion chat` TUI and `ion-ui` GPUI studio
 - [Roadmap](docs/roadmap.md): milestones and Spark targets

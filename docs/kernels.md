@@ -1,6 +1,6 @@
 # Kernels
 
-Every hot path is a custom kernel in `crates/kernels/cuda/`, compiled by `nvcc` in `build.rs`, embedded as a fatbin, and loaded with `cuModuleLoadData`. cuBLASLt is used only for BF16 prefill (`tokens > 4`). The directory holds `sanity.cu`, `elementwise.cu`, `deltanet.cu`, `qsa.cu`, `moe.cu`, `gemv.cu`, `quant_linear.cu`, `sample.cu`, and `speculative.cu`, plus NVRTC JIT specialization in `autotune.rs`.
+Every hot path is a custom kernel in `crates/kernels/cuda/`, compiled by `nvcc` in `build.rs`, embedded as a fatbin, and loaded with `cuModuleLoadData`. cuBLASLt is used for BF16 prefill (`tokens > 4`) and row-chunked media/VLM linear projections (`MediaLinearRunner`). The directory holds `sanity.cu`, `elementwise.cu`, `deltanet.cu`, `qsa.cu`, `moe.cu`, `gemv.cu`, `quant_linear.cu`, `quant_media.cu`, `diffusion.cu`, `vision.cu`, `sample.cu`, and `speculative.cu`, plus NVRTC JIT specialization in `autotune.rs`.
 
 ## Catalog
 
@@ -25,6 +25,9 @@ Decode at batch 1 is memory-bound, so the target for every decode kernel is a fr
 | Head | `ion_lm_head_argmax_stage1`, `stage2` | fused LM-head GEMV + partial argmax (eliminates logits DRAM round-trip) | memory | done (M2) |
 | Sampling | `ion_sample_logits` | temperature, top-k, top-p, seeded Gumbel-max | latency | done (M0) |
 | Speculation | `ion_tree_attention_mask`, `ion_gdn_rollback`, `ion_mtp_combine` | draft-tree mask, GDN recurrent-state rollback, fused dual-RMSNorm MTP combine | memory | done (M5) |
+| Media linear & quant | `ion_fp8_tensorwise_dequant_rows_bf16`, `ion_int8_channelwise_dequant_rows_bf16`, `ion_nvfp4_dequant_rows_bf16`, `ion_int8_embed_gather_bf16`, `ion_channel_scale_bf16`, `ion_fwht_256_bf16` | row-chunked FP8/INT8/NVFP4 dequant for cuBLASLt GEMM, AWQ/SmoothQuant channel scale, 256-pt regular Hadamard ConvRot | compute / memory | done |
+| Diffusion & DiT | `ion_layernorm_bf16`, `ion_adaln_modulate_bf16`, `ion_adaln_gate_add_bf16`, `ion_gelu_tanh_inplace_bf16`, `ion_swiglu_fused_bf16`, `ion_swiglu_pair_bf16`, `ion_rope_table_bf16`, `ion_head_rmsnorm_bf16`, `ion_dense_sdpa_bf16`, `ion_philox_randn_f32`, `ion_flow_match_euler_step_f32` | per-stream AdaLN modulation/gating, table RoPE (2D/3D/MRoPE), online-softmax dense SDPA (bidirectional/causal), Philox RNG, FlowMatch Euler | compute / memory | done |
+| Vision & Audio VAE | `ion_groupnorm_3d_f32`, `ion_channel_rmsnorm_3d_f32`, `ion_conv3d_f32`, `ion_upsample_nearest_3d_f32`, `ion_conv1d_f32`, `ion_conv_transpose1d_f32`, `ion_snake_beta_f32` | causal 3D Conv, temporal-isolated GroupNorm + SiLU, channel RMSNorm, nearest 3D upsample, BigVGAN Conv1d/ConvTranspose1d + SnakeBeta | compute / memory | done |
 
 ## Fusion boundaries
 

@@ -1,0 +1,23 @@
+[package]
+name = "ion-ui"
+description = "Zed GPUI desktop studio for local text, image, and video workflows against `ion serve`."
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "ion-ui"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+clap.workspace = true
+gpui = "0.2.2"
+image.workspace = true
+ion-engine.workspace = true
+ion-model.workspace = true
+rfd = "0.15"
+serde.workspace = true
+serde_json.workspace = true

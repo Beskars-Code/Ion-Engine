@@ -18,7 +18,7 @@ use clap::{Args, Parser, Subcommand};
 #[command(
     name = "ion",
     version,
-    about = "From-scratch Rust + CUDA LLM inference engine"
+    about = "From-scratch Rust + CUDA text, image, and video inference engine"
 )]
 struct Cli {
     /// CUDA device ordinal.
@@ -32,14 +32,122 @@ struct Cli {
 enum Command {
     /// Probe the GPU and print its capabilities and roofline ceiling.
     Info,
-    /// Serve a model over an OpenAI-compatible HTTP/SSE API.
+    /// Serve one or more text, image, and video models over HTTP/SSE.
     Serve {
-        /// HuggingFace id (from the local hub cache) or checkpoint directory.
-        model: String,
+        /// Checkpoint directory, models root (for example `Z:/models`), or HuggingFace id.
+        #[arg(required_unless_present_any = ["models_dir", "extra_models"])]
+        model: Option<String>,
+        /// Optional models root directory scanned for text, image, and video checkpoints.
+        #[arg(long)]
+        models_dir: Option<String>,
+        /// Additional checkpoint paths to register alongside `<model>` or `--models-dir`.
+        #[arg(long = "model")]
+        extra_models: Vec<String>,
+        /// Optional initial active model id when serving multiple models.
+        #[arg(long)]
+        active: Option<String>,
+        /// Defer loading any model into VRAM until the first request arrives.
+        #[arg(long)]
+        lazy: bool,
         #[arg(long, default_value = "127.0.0.1:8080")]
         listen: SocketAddr,
         #[command(flatten)]
         runtime: RuntimeArgs,
+    },
+    /// Generate or edit an image against `ion serve`.
+    Image {
+        /// Base URL of the running `ion serve` instance.
+        #[arg(long, default_value = "http://127.0.0.1:8080")]
+        url: String,
+        /// Optional target image model id (defaults to active model on server).
+        #[arg(long)]
+        model: Option<String>,
+        /// Text prompt describing the image or edit.
+        #[arg(long)]
+        prompt: String,
+        /// Optional negative prompt (used when `--guidance-scale > 1.0`).
+        #[arg(long)]
+        negative_prompt: Option<String>,
+        /// Optional input image file(s) for editing (repeatable).
+        #[arg(long = "input-image")]
+        input_images: Vec<PathBuf>,
+        #[arg(long)]
+        width: Option<u32>,
+        #[arg(long)]
+        height: Option<u32>,
+        #[arg(long)]
+        steps: Option<u32>,
+        #[arg(long)]
+        guidance_scale: Option<f32>,
+        #[arg(long)]
+        seed: Option<u64>,
+        /// Named LoRA (for example `turbo-4step`, `none`) or safetensors path.
+        #[arg(long)]
+        lora: Option<String>,
+        #[arg(long, default_value_t = 1.0)]
+        lora_strength: f32,
+        /// Output PNG path.
+        #[arg(long, short = 'o', default_value = "ion-image.png")]
+        out: PathBuf,
+    },
+    /// Generate a video (+ optional stereo audio) against `ion serve`.
+    Video {
+        /// Base URL of the running `ion serve` instance.
+        #[arg(long, default_value = "http://127.0.0.1:8080")]
+        url: String,
+        /// Optional target video model id (defaults to active model on server).
+        #[arg(long)]
+        model: Option<String>,
+        /// Text prompt describing the scene, motion, and sound.
+        #[arg(long)]
+        prompt: String,
+        #[arg(long)]
+        negative_prompt: Option<String>,
+        /// Optional first-frame image for image-to-video (FL2VA).
+        #[arg(long)]
+        first_frame: Option<PathBuf>,
+        /// Optional last-frame image for first+last-frame video (FL2VA).
+        #[arg(long)]
+        last_frame: Option<PathBuf>,
+        #[arg(long)]
+        width: Option<u32>,
+        #[arg(long)]
+        height: Option<u32>,
+        #[arg(long)]
+        frames: Option<u32>,
+        #[arg(long)]
+        fps: Option<u32>,
+        #[arg(long)]
+        steps: Option<u32>,
+        #[arg(long)]
+        guidance_scale: Option<f32>,
+        #[arg(long)]
+        seed: Option<u64>,
+        /// Disable stereo audio generation.
+        #[arg(long)]
+        no_audio: bool,
+        #[arg(long)]
+        lora: Option<String>,
+        #[arg(long, default_value_t = 1.0)]
+        lora_strength: f32,
+        /// Output video path (`.avi` or `.mp4` when `ffmpeg` is installed).
+        #[arg(long, short = 'o', default_value = "ion-video.avi")]
+        out: PathBuf,
+    },
+    /// Launch the Zed GPUI desktop studio (auto-starts a local lazy `ion serve` if needed).
+    Ui {
+        /// Base URL of a running or auto-started `ion serve` instance.
+        #[arg(long, default_value = "http://127.0.0.1:8080")]
+        url: String,
+        /// Optional models root directory for auto-starting a local lazy server.
+        #[arg(long)]
+        models_dir: Option<String>,
+        /// Optional initial model id to preload on auto-start (omitted = lazy 0-VRAM start).
+        #[arg(long)]
+        active: Option<String>,
+        /// Connect only to an existing server at `--url`; never spawn a local server.
+        #[arg(long)]
+        no_autostart: bool,
     },
     /// Start an interactive terminal chat UI (with live telemetry) connected to `ion serve`.
     Chat {
@@ -158,9 +266,100 @@ fn main() -> anyhow::Result<()> {
         Command::Info => commands::info(cli.device),
         Command::Serve {
             model,
+            models_dir,
+            extra_models,
+            active,
+            lazy,
             listen,
             runtime,
-        } => commands::serve(&model, cli.device, runtime, listen),
+        } => {
+            let mut specs = Vec::new();
+            if let Some(m) = model {
+                specs.push(m);
+            }
+            if let Some(d) = models_dir {
+                specs.push(d);
+            }
+            specs.extend(extra_models);
+            commands::serve(&specs, active.as_deref(), cli.device, runtime, listen, lazy)
+        }
+        Command::Image {
+            url,
+            model,
+            prompt,
+            negative_prompt,
+            input_images,
+            width,
+            height,
+            steps,
+            guidance_scale,
+            seed,
+            lora,
+            lora_strength,
+            out,
+        } => commands::run_image(commands::ImageCliArgs {
+            url,
+            model,
+            prompt,
+            negative_prompt,
+            input_images,
+            width,
+            height,
+            steps,
+            guidance_scale,
+            seed,
+            lora,
+            lora_strength,
+            out,
+        }),
+        Command::Video {
+            url,
+            model,
+            prompt,
+            negative_prompt,
+            first_frame,
+            last_frame,
+            width,
+            height,
+            frames,
+            fps,
+            steps,
+            guidance_scale,
+            seed,
+            no_audio,
+            lora,
+            lora_strength,
+            out,
+        } => commands::run_video(commands::VideoCliArgs {
+            url,
+            model,
+            prompt,
+            negative_prompt,
+            first_frame,
+            last_frame,
+            width,
+            height,
+            frames,
+            fps,
+            steps,
+            guidance_scale,
+            seed,
+            audio: if no_audio { Some(false) } else { None },
+            lora,
+            lora_strength,
+            out,
+        }),
+        Command::Ui {
+            url,
+            models_dir,
+            active,
+            no_autostart,
+        } => commands::run_ui(
+            &url,
+            models_dir.as_deref(),
+            active.as_deref(),
+            no_autostart,
+        ),
         Command::Chat {
             url,
             prompt,

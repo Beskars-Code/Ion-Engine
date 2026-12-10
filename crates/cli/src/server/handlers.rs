@@ -2,62 +2,34 @@
 
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Json;
-use axum::extract::State;
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use ion_engine::SamplingParams;
 use ion_model::ChatMessage;
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedRwLockReadGuard, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 
 use super::types::{
     ChatChoice, ChatChunkChoice, ChatCompletionChunk, ChatCompletionRequest,
     ChatCompletionResponse, ChatDelta, ChatMessageOutput, CompletionChoice, CompletionChunk,
     CompletionChunkChoice, CompletionRequest, CompletionResponse, ErrorDetail, ErrorEnvelope,
-    ModelListResponse, ModelObject, PromptTokensDetails, Usage,
+    PromptTokensDetails, Usage,
 };
-use super::worker::{EnqueueError, GenerationJob, ServerStatusSnapshot, StreamEvent, WorkerHandle};
+use super::worker::{EnqueueError, GenerationJob, StreamEvent, WorkerHandle};
 
 const DEFAULT_MAX_TOKENS: u32 = 256;
 const STREAM_BUFFER_CAPACITY: usize = 64;
+const SSE_SEND_TIMEOUT: Duration = Duration::from_secs(3);
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
-pub async fn list_models(State(worker): State<WorkerHandle>) -> Json<ModelListResponse> {
-    Json(ModelListResponse {
-        object: "list",
-        data: vec![ModelObject {
-            id: worker.model_id.clone(),
-            object: "model",
-            created: unix_now(),
-            owned_by: "ion-engine",
-        }],
-    })
-}
-
-pub async fn status(State(worker): State<WorkerHandle>) -> Json<ServerStatusSnapshot> {
-    Json(worker.status_snapshot())
-}
-
-pub async fn metrics(State(worker): State<WorkerHandle>) -> Response {
-    let body = worker.metrics.render_prometheus();
-    (
-        StatusCode::OK,
-        [(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
-        )],
-        body,
-    )
-        .into_response()
-}
-
 pub async fn chat_completions(
-    State(worker): State<WorkerHandle>,
-    Json(req): Json<ChatCompletionRequest>,
+    worker: WorkerHandle,
+    req: ChatCompletionRequest,
+    residency_guard: OwnedRwLockReadGuard<()>,
 ) -> Response {
     let model = match validate_model(&worker, req.model.as_deref()) {
         Ok(m) => m,
@@ -119,15 +91,18 @@ pub async fn chat_completions(
     );
     let created = unix_now();
     if req.stream.unwrap_or(false) {
-        stream_chat_sse(id, created, model, event_rx)
+        stream_chat_sse(id, created, model, event_rx, residency_guard)
     } else {
-        collect_chat_json(id, created, model, event_rx).await
+        let resp = collect_chat_json(id, created, model, event_rx).await;
+        drop(residency_guard);
+        resp
     }
 }
 
 pub async fn completions(
-    State(worker): State<WorkerHandle>,
-    Json(req): Json<CompletionRequest>,
+    worker: WorkerHandle,
+    req: CompletionRequest,
+    residency_guard: OwnedRwLockReadGuard<()>,
 ) -> Response {
     let model = match validate_model(&worker, req.model.as_deref()) {
         Ok(m) => m,
@@ -162,9 +137,11 @@ pub async fn completions(
     let id = format!("cmpl-{}", NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed));
     let created = unix_now();
     if req.stream.unwrap_or(false) {
-        stream_completion_sse(id, created, model, event_rx)
+        stream_completion_sse(id, created, model, event_rx, residency_guard)
     } else {
-        collect_completion_json(id, created, model, event_rx).await
+        let resp = collect_completion_json(id, created, model, event_rx).await;
+        drop(residency_guard);
+        resp
     }
 }
 
@@ -314,9 +291,11 @@ fn stream_chat_sse(
     created: u64,
     model: String,
     mut rx: mpsc::Receiver<StreamEvent>,
+    residency_guard: OwnedRwLockReadGuard<()>,
 ) -> Response {
     let (sse_tx, sse_rx) = mpsc::channel::<Result<Event, Infallible>>(STREAM_BUFFER_CAPACITY);
     tokio::spawn(async move {
+        let mut residency_guard = Some(residency_guard);
         let mut sent_role = false;
         loop {
             let ev = tokio::select! {
@@ -356,6 +335,9 @@ fn stream_chat_sse(
                     completion_tokens,
                     finish_reason,
                 } => {
+                    // Release GPU residency as soon as generation finishes; final SSE
+                    // delivery is bounded separately by `SSE_SEND_TIMEOUT`.
+                    residency_guard.take();
                     if !sent_role {
                         let role_chunk = ChatCompletionChunk {
                             id: id.clone(),
@@ -397,15 +379,17 @@ fn stream_chat_sse(
                         }),
                     };
                     let _ = send_json_event(&sse_tx, &done_chunk).await;
-                    let _ = sse_tx.send(Ok(Event::default().data("[DONE]"))).await;
+                    let _ = send_raw_event(&sse_tx, Event::default().data("[DONE]")).await;
                     return;
                 }
                 StreamEvent::Failed(message) => {
+                    residency_guard.take();
                     send_error_event(&sse_tx, message).await;
                     return;
                 }
             }
         }
+        residency_guard.take();
         send_error_event(
             &sse_tx,
             "generation worker terminated before completing stream".to_owned(),
@@ -486,9 +470,11 @@ fn stream_completion_sse(
     created: u64,
     model: String,
     mut rx: mpsc::Receiver<StreamEvent>,
+    residency_guard: OwnedRwLockReadGuard<()>,
 ) -> Response {
     let (sse_tx, sse_rx) = mpsc::channel::<Result<Event, Infallible>>(STREAM_BUFFER_CAPACITY);
     tokio::spawn(async move {
+        let mut residency_guard = Some(residency_guard);
         loop {
             let ev = tokio::select! {
                 biased;
@@ -523,6 +509,7 @@ fn stream_completion_sse(
                     completion_tokens,
                     finish_reason,
                 } => {
+                    residency_guard.take();
                     let chunk = CompletionChunk {
                         id: id.clone(),
                         object: "text_completion",
@@ -544,15 +531,17 @@ fn stream_completion_sse(
                         }),
                     };
                     let _ = send_json_event(&sse_tx, &chunk).await;
-                    let _ = sse_tx.send(Ok(Event::default().data("[DONE]"))).await;
+                    let _ = send_raw_event(&sse_tx, Event::default().data("[DONE]")).await;
                     return;
                 }
                 StreamEvent::Failed(message) => {
+                    residency_guard.take();
                     send_error_event(&sse_tx, message).await;
                     return;
                 }
             }
         }
+        residency_guard.take();
         send_error_event(
             &sse_tx,
             "generation worker terminated before completing stream".to_owned(),
@@ -564,14 +553,22 @@ fn stream_completion_sse(
         .into_response()
 }
 
+async fn send_raw_event(
+    tx: &mpsc::Sender<Result<Event, Infallible>>,
+    event: Event,
+) -> Result<(), ()> {
+    tokio::time::timeout(SSE_SEND_TIMEOUT, tx.send(Ok(event)))
+        .await
+        .map_err(|_| ())?
+        .map_err(|_| ())
+}
+
 async fn send_json_event<T: serde::Serialize>(
     tx: &mpsc::Sender<Result<Event, Infallible>>,
     value: &T,
 ) -> Result<(), ()> {
     let json = serde_json::to_string(value).map_err(|_| ())?;
-    tx.send(Ok(Event::default().data(json)))
-        .await
-        .map_err(|_| ())
+    send_raw_event(tx, Event::default().data(json)).await
 }
 
 async fn send_error_event(tx: &mpsc::Sender<Result<Event, Infallible>>, message: String) {

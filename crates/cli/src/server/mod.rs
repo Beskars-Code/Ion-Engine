@@ -1,6 +1,8 @@
-//! OpenAI-compatible HTTP/SSE server for `ion serve`.
+//! OpenAI-compatible multi-model HTTP/SSE server for `ion serve`.
 
 mod handlers;
+mod hub;
+mod media_handlers;
 mod reasoning;
 pub use reasoning::ReasoningEffort;
 mod metrics;
@@ -14,41 +16,48 @@ use axum::extract::DefaultBodyLimit;
 use axum::routing::{get, post};
 
 use crate::RuntimeArgs;
+use hub::ServerHub;
 pub use worker::ServerStatusSnapshot;
-use worker::WorkerHandle;
+
+const MAX_MEDIA_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 pub fn run_server(
-    spec: &str,
+    specs: &[String],
+    initial_model: Option<&str>,
     ordinal: usize,
     runtime_args: RuntimeArgs,
     listen: SocketAddr,
+    lazy: bool,
 ) -> anyhow::Result<()> {
-    let worker = WorkerHandle::spawn(spec.to_owned(), ordinal, runtime_args)?;
-    // Allow room for UTF-8 text, JSON escaping and message structure before token validation.
-    let body_limit = DefaultBodyLimit::max(
-        worker
-            .max_context
-            .saturating_mul(32)
-            .clamp(2 * 1024 * 1024, 32 * 1024 * 1024),
-    );
-
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     rt.block_on(async move {
+        let hub = ServerHub::start(specs, initial_model, ordinal, runtime_args, lazy).await?;
+        let models = hub.descriptors();
+        println!("models discovered  {}", models.len());
+        for m in &models {
+            let marker = if m.active { "*" } else { " " };
+            println!("  [{marker}] {:36} ({:?})", m.id, m.kind);
+        }
+
         let app = Router::new()
-            .route("/v1/models", get(handlers::list_models))
-            .route("/v1/status", get(handlers::status))
-            .route(
-                "/v1/chat/completions",
-                post(handlers::chat_completions).route_layer(body_limit),
-            )
-            .route(
-                "/v1/completions",
-                post(handlers::completions).route_layer(body_limit),
-            )
-            .route("/metrics", get(handlers::metrics))
-            .with_state(worker);
+            .route("/v1/models", get(media_handlers::list_models))
+            .route("/v1/models/select", post(media_handlers::select_model))
+            .route("/v1/models/unload", post(media_handlers::unload_model))
+            .route("/v1/status", get(media_handlers::status))
+            .route("/v1/chat/completions", post(media_handlers::chat_completions))
+            .route("/v1/completions", post(media_handlers::completions))
+            .route("/v1/images/generations", post(media_handlers::image_generations))
+            .route("/v1/images/edits", post(media_handlers::image_edits))
+            .route("/v1/videos/generations", post(media_handlers::video_generations))
+            .route("/v1/jobs/{id}", get(media_handlers::get_job))
+            .route("/v1/jobs/{id}/events", get(media_handlers::job_events))
+            .route("/v1/jobs/{id}/cancel", post(media_handlers::cancel_job))
+            .route("/v1/artifacts/{id}", get(media_handlers::get_artifact))
+            .route("/metrics", get(media_handlers::metrics))
+            .layer(DefaultBodyLimit::max(MAX_MEDIA_BODY_BYTES))
+            .with_state(hub);
 
         let listener = tokio::net::TcpListener::bind(listen).await?;
         let bound = listener.local_addr()?;

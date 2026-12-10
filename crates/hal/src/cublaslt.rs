@@ -19,7 +19,10 @@ use crate::ffi::cublaslt::{self, cublasLtHandle_t, cublasLtMatmulDesc_t, cublasL
 use crate::memory::{DiscreteVramArena, MemoryBackend, Region};
 
 #[cfg(ion_cublaslt)]
-const WORKSPACE_BYTES: usize = 4 << 20;
+const WORKSPACE_BYTES: usize = 32 << 20;
+
+#[cfg(ion_cublaslt)]
+type PlanKey = (usize, usize, usize, usize);
 
 /// Owns a `cuBLASLt` handle and a reusable scratch workspace in VRAM.
 pub struct CublasLt {
@@ -30,7 +33,9 @@ pub struct CublasLt {
     #[cfg(ion_cublaslt)]
     workspace: Region,
     #[cfg(ion_cublaslt)]
-    plans: RefCell<HashMap<(usize, usize, usize), MatmulPlan>>,
+    plans: RefCell<HashMap<PlanKey, MatmulPlan>>,
+    #[cfg(ion_cublaslt)]
+    fp8_plans: RefCell<HashMap<PlanKey, Option<Fp8MatmulPlan>>>,
 }
 
 impl CublasLt {
@@ -49,6 +54,7 @@ impl CublasLt {
                 _workspace_arena: arena,
                 workspace,
                 plans: RefCell::default(),
+                fp8_plans: RefCell::default(),
             })
         }
         #[cfg(not(ion_cublaslt))]
@@ -96,13 +102,49 @@ impl CublasLt {
         y: DevicePtr,
         alpha: f32,
     ) -> Result<()> {
+        unsafe {
+            self.gemm_bf16_tn_ex(
+                stream,
+                out_features,
+                tokens,
+                in_features,
+                w,
+                x,
+                y,
+                out_features,
+                alpha,
+                0.0,
+            )
+        }
+    }
+
+    /// Computes `Y[:, col_slice] = alpha * (X @ W^T) + beta * Y[:, col_slice]`
+    /// where `Y` has row stride `ldy` BF16 elements (`ldy >= out_features`).
+    /// Enables row-chunked dequant GEMM and zero-copy LoRA / SVDQuant accumulation.
+    ///
+    /// # Safety
+    /// Caller guarantees valid device extents and lifetimes until `stream` completes.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn gemm_bf16_tn_ex(
+        &self,
+        stream: &Stream,
+        out_features: usize,
+        tokens: usize,
+        in_features: usize,
+        w: DevicePtr,
+        x: DevicePtr,
+        y: DevicePtr,
+        ldy: usize,
+        alpha: f32,
+        beta: f32,
+    ) -> Result<()> {
         if tokens == 0 || out_features == 0 || in_features == 0 {
             return Ok(());
         }
         #[cfg(ion_cublaslt)]
         {
             let mut plans = self.plans.borrow_mut();
-            let plan = match plans.entry((out_features, tokens, in_features)) {
+            let plan = match plans.entry((out_features, tokens, in_features, ldy)) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => entry.insert(MatmulPlan::new(
                     self.handle,
@@ -110,6 +152,7 @@ impl CublasLt {
                     out_features,
                     tokens,
                     in_features,
+                    ldy,
                 )?),
             };
 
@@ -129,7 +172,6 @@ impl CublasLt {
                 (std::ptr::null_mut(), 0)
             };
 
-            let beta: f32 = 0.0;
             // SAFETY: caller guarantees buffer extents and lifetimes; descriptors are valid.
             check_cublas("cublasLtMatmul", unsafe {
                 cublaslt::cublasLtMatmul(
@@ -154,8 +196,107 @@ impl CublasLt {
         }
         #[cfg(not(ion_cublaslt))]
         {
-            let _ = (stream, w, x, y, alpha);
+            let _ = (stream, w, x, y, ldy, alpha, beta);
             Err(crate::error::HalError::CublasLtUnavailable)
+        }
+    }
+
+    /// Attempts a native Tensor-Core FP8 E4M3 GEMM with FP32 accumulation (fast-accum
+    /// disabled for maximum numerical fidelity) and BF16 output:
+    /// `Y[:, :out_features] = alpha * ((scale_a * W) @ (scale_b * X)^T)^T + beta * Y`.
+    ///
+    /// Returns `Ok(true)` when a native FP8 kernel ran, or `Ok(false)` when cuBLASLt
+    /// reports no FP8 heuristic for the requested shape so callers can fall back cleanly.
+    ///
+    /// # Safety
+    /// All pointers must be 16-byte aligned and remain valid until `stream` completes.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn try_gemm_fp8_e4m3_tn_ex(
+        &self,
+        stream: &Stream,
+        out_features: usize,
+        tokens: usize,
+        in_features: usize,
+        w_fp8: DevicePtr,
+        x_fp8: DevicePtr,
+        y_bf16: DevicePtr,
+        ldy: usize,
+        a_scale_dev: DevicePtr,
+        b_scale_dev: DevicePtr,
+        alpha: f32,
+        beta: f32,
+    ) -> Result<bool> {
+        if tokens == 0 || out_features == 0 || in_features == 0 {
+            return Ok(true);
+        }
+        if out_features % 16 != 0
+            || tokens % 16 != 0
+            || in_features % 16 != 0
+            || ldy % 16 != 0
+            || w_fp8.0 % 16 != 0
+            || x_fp8.0 % 16 != 0
+            || y_bf16.0 % 16 != 0
+        {
+            return Ok(false);
+        }
+        #[cfg(ion_cublaslt)]
+        {
+            let mut plans = self.fp8_plans.borrow_mut();
+            let entry = match plans.entry((out_features, tokens, in_features, ldy)) {
+                Entry::Occupied(e) => e.into_mut(),
+                Entry::Vacant(e) => e.insert(Fp8MatmulPlan::try_new(
+                    self.handle,
+                    self.workspace.bytes(),
+                    out_features,
+                    tokens,
+                    in_features,
+                    ldy,
+                    a_scale_dev,
+                    b_scale_dev,
+                )?),
+            };
+            let Some(plan) = entry.as_mut() else {
+                return Ok(false);
+            };
+            plan.update_scales(a_scale_dev, b_scale_dev)?;
+
+            let algo_ptr = (&raw const plan.heuristic.algo).cast::<c_void>();
+            let (ws_ptr, ws_bytes) = if plan.heuristic.workspace_size > 0 {
+                (
+                    self.workspace.device_ptr().0 as *mut c_void,
+                    self.workspace.bytes(),
+                )
+            } else {
+                (std::ptr::null_mut(), 0)
+            };
+
+            // SAFETY: caller guarantees aligned valid extents; descriptors and heuristic are valid.
+            check_cublas("cublasLtMatmul(fp8)", unsafe {
+                cublaslt::cublasLtMatmul(
+                    self.handle,
+                    plan.desc.0,
+                    (&raw const alpha).cast(),
+                    w_fp8.0 as *const c_void,
+                    plan.a_layout.0,
+                    x_fp8.0 as *const c_void,
+                    plan.b_layout.0,
+                    (&raw const beta).cast(),
+                    y_bf16.0 as *const c_void,
+                    plan.c_layout.0,
+                    y_bf16.0 as *mut c_void,
+                    plan.c_layout.0,
+                    algo_ptr,
+                    ws_ptr,
+                    ws_bytes,
+                    stream.as_raw(),
+                )
+            })?;
+            Ok(true)
+        }
+        #[cfg(not(ion_cublaslt))]
+        {
+            let _ = (stream, w_fp8, x_fp8, y_bf16, ldy, a_scale_dev, b_scale_dev, alpha, beta);
+            Ok(false)
         }
     }
 }
@@ -164,6 +305,7 @@ impl CublasLt {
 impl Drop for CublasLt {
     fn drop(&mut self) {
         self.plans.get_mut().clear();
+        self.fp8_plans.get_mut().clear();
         // SAFETY: `handle` came from cublasLtCreate and is destroyed once.
         unsafe { cublaslt::cublasLtDestroy(self.handle) };
     }
@@ -186,15 +328,16 @@ impl MatmulPlan {
         out_features: usize,
         tokens: usize,
         in_features: usize,
+        ldy: usize,
     ) -> Result<Self> {
         // Column-major view of row-major matrices:
         //   W_row[out, in]  == W_col[in, out]    -> op(A) = T -> [out, in]
         //   X_row[tok, in]  == X_col[in, tok]    -> op(B) = N -> [in, tok]
-        //   Y_row[tok, out] == Y_col[out, tok]   -> C/D       -> [out, tok]
+        //   Y_row[tok, out] == Y_col[out, tok]   -> C/D       -> [out, tok], ld = ldy
         let desc = MatmulDesc::new_tn()?;
         let a_layout = MatrixLayout::bf16_col(in_features as u64, out_features as u64)?;
         let b_layout = MatrixLayout::bf16_col(in_features as u64, tokens as u64)?;
-        let c_layout = MatrixLayout::bf16_col(out_features as u64, tokens as u64)?;
+        let c_layout = MatrixLayout::bf16_col_strided(out_features as u64, tokens as u64, ldy as i64)?;
         let pref = MatmulPreference::new(workspace_bytes)?;
 
         let mut heuristic = cublaslt::cublasLtMatmulHeuristicResult_t::default();
@@ -224,6 +367,97 @@ impl MatmulPlan {
             c_layout,
             heuristic: heuristic_ok.then_some(heuristic),
         })
+    }
+}
+
+#[cfg(ion_cublaslt)]
+struct Fp8MatmulPlan {
+    desc: MatmulDesc,
+    a_layout: MatrixLayout,
+    b_layout: MatrixLayout,
+    c_layout: MatrixLayout,
+    heuristic: cublaslt::cublasLtMatmulHeuristicResult_t,
+    a_scale: u64,
+    b_scale: u64,
+}
+
+#[cfg(ion_cublaslt)]
+impl Fp8MatmulPlan {
+    #[allow(clippy::too_many_arguments)]
+    fn try_new(
+        handle: cublasLtHandle_t,
+        workspace_bytes: usize,
+        out_features: usize,
+        tokens: usize,
+        in_features: usize,
+        ldy: usize,
+        a_scale_dev: DevicePtr,
+        b_scale_dev: DevicePtr,
+    ) -> Result<Option<Self>> {
+        let desc = MatmulDesc::new_fp8_tn(a_scale_dev, b_scale_dev)?;
+        let a_layout = MatrixLayout::typed_col_strided(
+            cublaslt::CUDA_R_8F_E4M3,
+            in_features as u64,
+            out_features as u64,
+            in_features as i64,
+        )?;
+        let b_layout = MatrixLayout::typed_col_strided(
+            cublaslt::CUDA_R_8F_E4M3,
+            in_features as u64,
+            tokens as u64,
+            in_features as i64,
+        )?;
+        let c_layout = MatrixLayout::typed_col_strided(
+            cublaslt::CUDA_R_16BF,
+            out_features as u64,
+            tokens as u64,
+            ldy as i64,
+        )?;
+        let pref = MatmulPreference::new(workspace_bytes)?;
+
+        let mut heuristic = cublaslt::cublasLtMatmulHeuristicResult_t::default();
+        let mut returned = 0;
+        let ok = unsafe {
+            cublaslt::cublasLtMatmulAlgoGetHeuristic(
+                handle,
+                desc.0,
+                a_layout.0,
+                b_layout.0,
+                c_layout.0,
+                c_layout.0,
+                pref.0,
+                1,
+                &mut heuristic,
+                &mut returned,
+            )
+        } == cublaslt::CUBLAS_STATUS_SUCCESS
+            && returned > 0
+            && heuristic.state == cublaslt::CUBLAS_STATUS_SUCCESS;
+
+        if !ok {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            desc,
+            a_layout,
+            b_layout,
+            c_layout,
+            heuristic,
+            a_scale: a_scale_dev.0,
+            b_scale: b_scale_dev.0,
+        }))
+    }
+
+    fn update_scales(&mut self, a_scale_dev: DevicePtr, b_scale_dev: DevicePtr) -> Result<()> {
+        if self.a_scale != a_scale_dev.0 {
+            self.desc.set_scale_ptr(cublaslt::CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, a_scale_dev)?;
+            self.a_scale = a_scale_dev.0;
+        }
+        if self.b_scale != b_scale_dev.0 {
+            self.desc.set_scale_ptr(cublaslt::CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, b_scale_dev)?;
+            self.b_scale = b_scale_dev.0;
+        }
+        Ok(())
     }
 }
 
@@ -262,6 +496,38 @@ impl MatmulDesc {
         })?;
         Ok(guard)
     }
+
+    fn new_fp8_tn(a_scale_dev: DevicePtr, b_scale_dev: DevicePtr) -> Result<Self> {
+        let guard = Self::new_tn()?;
+        let fast_accum: i8 = 0;
+        check_cublas("cublasLtMatmulDescSetAttribute(FAST_ACCUM)", unsafe {
+            cublaslt::cublasLtMatmulDescSetAttribute(
+                guard.0,
+                cublaslt::CUBLASLT_MATMUL_DESC_FAST_ACCUM,
+                (&raw const fast_accum).cast(),
+                size_of::<i8>(),
+            )
+        })?;
+        guard.set_scale_ptr(cublaslt::CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, a_scale_dev)?;
+        guard.set_scale_ptr(cublaslt::CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, b_scale_dev)?;
+        Ok(guard)
+    }
+
+    fn set_scale_ptr(
+        &self,
+        attr: cublaslt::cublasLtMatmulDescAttributes_t,
+        dev_ptr: DevicePtr,
+    ) -> Result<()> {
+        let raw_ptr = dev_ptr.0 as *const c_void;
+        check_cublas("cublasLtMatmulDescSetAttribute(SCALE_PTR)", unsafe {
+            cublaslt::cublasLtMatmulDescSetAttribute(
+                self.0,
+                attr,
+                (&raw const raw_ptr).cast(),
+                size_of::<*const c_void>(),
+            )
+        })
+    }
 }
 
 #[cfg(ion_cublaslt)]
@@ -277,15 +543,22 @@ struct MatrixLayout(cublasLtMatrixLayout_t);
 #[cfg(ion_cublaslt)]
 impl MatrixLayout {
     fn bf16_col(rows: u64, cols: u64) -> Result<Self> {
+        Self::bf16_col_strided(rows, cols, rows as i64)
+    }
+
+    fn bf16_col_strided(rows: u64, cols: u64, ld: i64) -> Result<Self> {
+        Self::typed_col_strided(cublaslt::CUDA_R_16BF, rows, cols, ld)
+    }
+
+    fn typed_col_strided(
+        dtype: cublaslt::cudaDataType_t,
+        rows: u64,
+        cols: u64,
+        ld: i64,
+    ) -> Result<Self> {
         let mut raw = std::ptr::null_mut();
         check_cublas("cublasLtMatrixLayoutCreate", unsafe {
-            cublaslt::cublasLtMatrixLayoutCreate(
-                &mut raw,
-                cublaslt::CUDA_R_16BF,
-                rows,
-                cols,
-                rows as i64,
-            )
+            cublaslt::cublasLtMatrixLayoutCreate(&mut raw, dtype, rows, cols, ld)
         })?;
         Ok(Self(raw))
     }

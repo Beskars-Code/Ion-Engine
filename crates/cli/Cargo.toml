@@ -17,6 +17,7 @@ ion-kernels.workspace = true
 ion-model.workspace = true
 anyhow.workspace = true
 axum.workspace = true
+base64.workspace = true
 clap.workspace = true
 crossterm.workspace = true
 ratatui.workspace = true

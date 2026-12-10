@@ -129,7 +129,7 @@ fn compile_all(
                 command.arg(format!("-gencode=arch=compute_{arch},code=sm_{arch}"));
                 // Blackwell arch-specific SASS (`sm_120a`/`sm_121a`) for FP4/FP8 block-scaled
                 // instructions, alongside the forward-compatible non-`a` fallback in the same fatbin.
-                if matches!(name.as_str(), "quant_linear" | "moe" | "qsa")
+                if matches!(name.as_str(), "quant_linear" | "quant_media" | "moe" | "qsa")
                     && (*arch == 120 || *arch == 121)
                 {
                     command.arg(format!("-gencode=arch=compute_{arch}a,code=sm_{arch}a"));

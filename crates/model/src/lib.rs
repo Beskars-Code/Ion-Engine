@@ -6,14 +6,28 @@
 //! shard without copying.
 
 pub mod arch;
+pub mod diffusion;
 mod error;
 mod hf;
+pub mod manifest;
 pub mod state;
 pub mod tokenizer;
 
 pub use arch::{Architecture, FfnSpec, LayerSpec, MixerSpec, ModelConfig, WeightClass};
+pub use diffusion::{
+    Flux2TransformerConfig, Flux2VaeConfig, LoraAdapter, LoraLayer, LoraTargetMapping,
+    MiniMaxH3AudioVaeConfig, MiniMaxH3DiTConfig, MiniMaxH3VideoVaeConfig, Qwen3VlConfig,
+    Qwen3VlTextConfig, Qwen3VlVisionConfig, QwenImage21Config, QwenImage21VaeConfig,
+};
 pub use error::{ModelError, Result};
-pub use hf::{Dtype, ModelDir, SafetensorsFile, TensorInfo, WeightIndex, WeightInventory};
+pub use hf::{
+    Dtype, ModelDir, QuantScheme, SafetensorsFile, TensorInfo, WeightIndex, WeightInventory,
+    parse_comfy_quant, scheme_from_metadata, tensor_quant_scheme,
+};
+pub use manifest::{
+    ComponentSpec, LoraSpec, MediaDefaults, ModelCapability, ModelKind, ModelManifest,
+    discover_models,
+};
 pub use tokenizer::{ChatMessage, Tokenizer};
 
 /// A resolved checkpoint: where it lives, what it is, and its mapped weights.

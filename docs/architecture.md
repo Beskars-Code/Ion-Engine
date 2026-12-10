@@ -5,6 +5,7 @@ Ion-Engine turns a HuggingFace checkpoint and whatever NVIDIA GPU is present int
 ## Crates and dependencies
 
 ```
+ui  --> (HTTP/SSE to ion serve, WorkflowStage/WorkflowArtifact types from engine)
 cli --> engine --> model --> kernels --> hal --> CUDA Driver API, cuBLASLt
 ```
 
@@ -12,11 +13,12 @@ cli --> engine --> model --> kernels --> hal --> CUDA Driver API, cuBLASLt
 
 | Crate | Job | Public surface | Never does |
 | --- | --- | --- | --- |
-| `hal` | Owns every call into the CUDA driver | `Context`, `DeviceProfile`, `MemoryBackend` + three arenas, `Stream`, `Event`, `GraphCapture`/`CudaGraph`, `Module`/`Function`, `host_memory_bytes`, raw `ffi` | Know about models or kernels |
-| `kernels` | Custom CUDA code and linear-layer dispatch | `LinearBackend`, `WeightFormat`, `backend_for`, embedded fatbins, `run_sanity_kernel`, autotune schema | Decide placement or batching |
-| `model` | What a checkpoint is | `Model::open`, `ModelDir`, `WeightIndex`, `SafetensorsFile`, `Architecture`, `ModelConfig`, `WeightClass`, `HybridLayerState` | Touch the GPU |
-| `engine` | How the model runs here | `HardwarePlanner`, `ExecutionPlan`, `DecodeStrategy`, `Scheduler`, `HybridCacheManager` | Parse files or call the driver |
-| `cli` | The `ion` binary | `info`, `serve` (OpenAI + `/v1/status`), `chat` (interactive TUI), `bench` (autonomous server loop + offline roofline), `verify` | Contain engine logic |
+| `hal` | Owns every call into the CUDA driver | `Context`, `DeviceProfile`, `MemoryBackend` + three arenas, `Stream`, `Event`, `GraphCapture`/`CudaGraph`, `Module`/`Function`, `CublasLt`, `host_memory_bytes`, raw `ffi` | Know about models or kernels |
+| `kernels` | Custom CUDA code and linear-layer dispatch | `LinearBackend`, `MediaLinearRunner`, `WeightFormat`, `backend_for`, embedded fatbins, `KernelOps`, autotune schema | Decide placement or batching |
+| `model` | What a checkpoint is | `Model::open`, `ModelManifest`, `discover_models`, `WeightIndex`, `SafetensorsFile`, `Architecture`, `LoraAdapter`, `QuantScheme` | Touch the GPU |
+| `engine` | How the model runs here | `HardwarePlanner`, `ExecutionPlan`, `DecodeStrategy`, `Scheduler`, `HybridCacheManager`, `MediaFamily`, `MediaPipeline`, `FlowMatchEulerScheduler`, `ModelRegistry`, `ResidencyManager`, `WorkflowGraph` | Parse HTTP or draw UI |
+| `cli` | The `ion` binary | `info`, `serve` (multi-model selector for text, image, video), `chat` (TUI), `image`, `video`, `ui`, `bench`, `verify` | Contain engine logic |
+| `ui` | The `ion-ui` Zed GPUI desktop studio | Single-window dark studio (`docs/design.md`), model selector bar, image attachment, output preview/chaining | Load GPU weights directly |
 
 ### The CUDA boundary (`hal`)
 
@@ -38,8 +40,25 @@ Each area that will grow has a named seam and one real or pending implementation
 | `engine::DecodeStrategy` | `strategy_for(&ExecutionPlan)` / `strategy_for_with_draft` | `StandardGraphDecode`, `SpeculativeMtpDecode` | tree-beam speculative verification |
 | `engine::speculative::DraftSource` | composed in `SpeculativeMtpDecode` | `MtpDraftSource`, `NgramDraftSource`, `SmallDraftModelSource`, `HybridDraftSource` | Eagle heads |
 | `engine::Scheduler`, `engine::HybridCacheManager` | engine construction | `ContinuousScheduler`, `PagedHybridCache` | multi-node prefix routing |
+| `model::ModelManifest` | `discover_models` (`ion_pipeline.json`, `model_index.json`, `config.json`) | `QwenImage21` (FP8 DiT + RGBA VAE + Qwen3-VL-8B INT8 ConvRot), `MiniMaxH3` (NVFP4+SVDQuant DiT + ViT3D Video VAE + BigVGAN Audio VAE + Qwen3-VL-32B NVFP4-AWQ), `Qwen4Moe` | FLUX.2, Wan2.2, LTX-Video |
+| `model::LoraAdapter` | `LoraAdapter::open` + runtime `LoraBranch` | `Qwen-Image-2.1` rank-64 4-step Turbo, `MiniMax-H3` rank-128 4-step Turbo | ControlNet, IP-Adapter |
+| `engine::MediaFamily`, `MediaPipeline`, `NoiseScheduler` | `MEDIA_FAMILIES` (`factory.rs`) + `ResidencyManager` | `QwenImage21Pipeline`, `MiniMaxH3Pipeline`, `FlowMatchEulerScheduler` | FLUX.2, Wan2.2, DPM-Solver++ |
+| `engine::WorkflowGraph`, `WorkflowStage`, `WorkflowArtifact` | shared typed workflow contract (`ion-engine` <-> `ion-ui`) | Phase-1 linear session (`ion-ui`) | Phase-2 ComfyUI-style visual node canvas |
 
 Pending implementations return a typed `Pending { milestone }` error instead of fake output, so `ion` reports exactly what is missing.
+
+## Image and video generation pipelines
+
+Multi-component media checkpoints live in `<models-root>/<family>/<variant>/` with an `ion_pipeline.json` manifest discovered alongside text checkpoints by `discover_models`. `ion serve` manages a `ModelRegistry` and guarantees exclusive GPU VRAM ownership through `ResidencyManager`: switching between text, image, and video models tears down the active worker and synchronizes CUDA before allocating the next model.
+
+Inside each media pipeline, stages execute sequentially on one 16 GB RTX 5080 so peak VRAM never stacks across components:
+
+1. **Multimodal prompt and vision encoding (`Qwen3VlEncoder`).** Shared parameterized encoder for both `Qwen3-VL-8B` (36 layers, INT8 tensorwise with 256-point regular Hadamard ConvRot) and `Qwen3-VL-32B` (50 layers, NVFP4-AWQ with `pre_quant_scale`). Streams one transformer layer at a time into GPU VRAM after running the 27-layer BF16 ViT + DeepStack `[8, 16, 24]`.
+2. **Condition image VAE encode (when input images are supplied).** Encodes editing inputs through `AutoencoderKLQwenImage21` (native RGBA, 16x spatial) or first/last keyframes through `MiniMaxH3VideoVAE`'s causal 3D CNN encoder (`Kind::cond` tokens).
+3. **DiT denoising + runtime LoRA.**
+   - `Qwen-Image-2.1`: 32 single-stream blocks in per-tensor FP8 (~7.12 GB resident in VRAM), shared `modulation.1`, zero-centered `txt_in.text_norm`, 3-axis `[16, 56, 56]` RoPE, block-causal prefix KV cache (`extract` on step 0, `cached` on steps 1..N), and runtime rank-64 4-step Turbo LoRA mapped onto fused `img_mlp.gate_up`.
+   - `MiniMax-H3` FL2VA: 50 joint video+audio+text DiT blocks streamed layer-by-layer in native NVFP4 + Rank-32 BF16 SVDQuant + SmoothQuant, 2 BF16 `token_refiner` blocks, compressed `adaln_t_table [1025, 8]`, dual video (`shift=12.0`) and audio (`shift=3.0`) FlowMatch schedules, and runtime rank-128 4-step Turbo LoRA.
+4. **Media decode.** `AutoencoderKLQwenImage21` outputs RGBA8 PNG; `MiniMaxH3VideoVAE` decodes via a spatially tiled (256 px, 64 px overlap) and temporally chunked (5-latent / 17-frame) 36-layer `ViT3DDecoder` while `MiniMaxH3AudioVAE` synthesizes 32 kHz stereo PCM audio via BigVGAN + SnakeBeta.
 
 ## Qwen4-35B-A3B forward pass
 

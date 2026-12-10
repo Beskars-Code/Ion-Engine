@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/hal", "crates/kernels", "crates/model", "crates/engine", "crates/cli"]
+members = ["crates/hal", "crates/kernels", "crates/model", "crates/engine", "crates/cli", "crates/ui"]
 
 [workspace.package]
 version = "0.1.0"
@@ -15,9 +15,11 @@ ion-model = { path = "crates/model" }
 ion-engine = { path = "crates/engine" }
 anyhow = "1"
 axum = "0.8"
+base64 = "0.22"
 clap = { version = "4.6", features = ["derive"] }
 crossterm = "0.28"
 fancy-regex = "0.14"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 memmap2 = "0.9"
 ratatui = "0.29"
 serde = { version = "1", features = ["derive"] }

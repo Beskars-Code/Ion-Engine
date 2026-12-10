@@ -5,12 +5,14 @@
 mod awq;
 mod bf16;
 mod fp8;
+pub mod media;
 mod nvfp4;
 mod residual_fp4;
 
 pub use awq::Int4Awq;
 pub use bf16::Bf16CublasLt;
 pub use fp8::Fp8Blockwise;
+pub use media::{LoraBranch, MediaLinearRunner, MediaLinearWeight, MediaWeightEncoding};
 pub use nvfp4::Nvfp4Gemv;
 pub use residual_fp4::DENSE_RESIDUAL_WORKSPACE_BYTES;
 

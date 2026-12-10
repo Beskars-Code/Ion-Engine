@@ -74,6 +74,7 @@ pub struct SafetensorsFile {
     path: PathBuf,
     mmap: Mmap,
     data_start: usize,
+    metadata: BTreeMap<String, String>,
     tensors: BTreeMap<String, TensorInfo>,
 }
 
@@ -114,9 +115,17 @@ impl SafetensorsFile {
                 .map_err(|error| invalid(format!("header JSON: {error}")))?;
 
         let data_len = mmap.len() - data_start;
+        let mut metadata = BTreeMap::new();
         let mut tensors = BTreeMap::new();
         for (name, value) in header {
             if name == "__metadata__" {
+                if let Some(map) = value.as_object() {
+                    for (k, v) in map {
+                        if let Some(s) = v.as_str() {
+                            metadata.insert(k.clone(), s.to_owned());
+                        }
+                    }
+                }
                 continue;
             }
             let raw: RawTensor = serde_json::from_value(value)
@@ -157,12 +166,17 @@ impl SafetensorsFile {
             path: path.to_path_buf(),
             mmap,
             data_start,
+            metadata,
             tensors,
         })
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn metadata(&self) -> &BTreeMap<String, String> {
+        &self.metadata
     }
 
     pub fn tensors(&self) -> &BTreeMap<String, TensorInfo> {

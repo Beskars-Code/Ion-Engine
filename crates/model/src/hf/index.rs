@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::path::PathBuf;
 
 use super::dir::ModelDir;
 use super::safetensors::{SafetensorsFile, TensorInfo};
@@ -31,17 +32,32 @@ impl WeightIndex {
             return Err(ModelError::NoWeights(dir.root().to_path_buf()));
         }
         paths.sort();
+        Self::open_files(&paths)
+    }
 
+    /// Maps an explicit list of safetensors shards (for multi-component pipelines).
+    pub fn open_files(paths: &[PathBuf]) -> Result<Self> {
         let mut shards = Vec::with_capacity(paths.len());
         let mut by_name = BTreeMap::new();
         for path in paths {
-            let shard = SafetensorsFile::open(&path)?;
+            let shard = SafetensorsFile::open(path)?;
             for name in shard.tensors().keys() {
                 by_name.insert(name.clone(), shards.len());
             }
             shards.push(shard);
         }
         Ok(Self { shards, by_name })
+    }
+
+    /// Merged `__metadata__` entries across all opened shards.
+    pub fn metadata(&self) -> BTreeMap<String, String> {
+        let mut merged = BTreeMap::new();
+        for shard in &self.shards {
+            for (k, v) in shard.metadata() {
+                merged.insert(k.clone(), v.clone());
+            }
+        }
+        merged
     }
 
     pub fn len(&self) -> usize {

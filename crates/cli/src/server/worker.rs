@@ -8,16 +8,16 @@
 //! slow client can never stall the GPU loop (F8).
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use ion_engine::{
     ContinuousScheduler, DecodeStrategy, ExpertCacheStats, GenerationRequest, HybridCacheManager,
-    KV_PAGE_TOKENS, PagedHybridCache, SamplingParams, ScheduledBatch, Scheduler, SequenceId,
-    SpeculativeStats,
+    KV_PAGE_TOKENS, PagedHybridCache, ProgressStage, SamplingParams, ScheduledBatch, Scheduler,
+    SequenceId, SpeculativeStats,
 };
-use ion_model::Tokenizer;
+use ion_model::{ModelCapability, ModelKind, Tokenizer};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
@@ -29,11 +29,29 @@ use crate::session::Session;
 const MAX_INFLIGHT_REQUESTS: usize = 256;
 const MAX_PENDING_CLIENT_EVENTS: usize = 512;
 const DEFAULT_PREFILL_CHUNK_BUDGET: usize = 256;
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Live server telemetry returned by `GET /v1/status` for `ion chat` and `ion bench`.
+/// Active media job telemetry included inside `ServerStatusSnapshot`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ActiveJobStatus {
+    pub job_id: String,
+    pub model_id: String,
+    pub stage: ProgressStage,
+    pub step: u32,
+    pub total_steps: u32,
+    pub message: String,
+}
+
+/// Live server telemetry returned by `GET /v1/status` for `ion chat`, `ion ui`, and `ion bench`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ServerStatusSnapshot {
     pub model_id: String,
+    #[serde(default)]
+    pub model_kind: Option<ModelKind>,
+    #[serde(default)]
+    pub capabilities: Vec<ModelCapability>,
+    #[serde(default)]
+    pub active_job: Option<ActiveJobStatus>,
     pub architecture: String,
     pub weight_format: String,
     pub device_name: String,
@@ -46,6 +64,8 @@ pub struct ServerStatusSnapshot {
     pub total_experts: u64,
     pub resident_experts: u64,
     pub vram_used_bytes: u64,
+    #[serde(default)]
+    pub vram_total_bytes: u64,
     pub host_pinned_bytes: u64,
     pub requests_total: u64,
     pub active_requests: u64,
@@ -110,22 +130,30 @@ pub struct WorkerHandle {
     pub max_context: usize,
     pub metrics: Arc<ServerMetrics>,
     pub status: Arc<RwLock<ServerStatusSnapshot>>,
+    join: Arc<Mutex<Option<thread::JoinHandle<()>>>>,
 }
 
 impl WorkerHandle {
-    pub fn spawn(spec: String, ordinal: usize, runtime_args: RuntimeArgs) -> anyhow::Result<Self> {
+    pub fn spawn(
+        spec: String,
+        public_model_id: String,
+        ordinal: usize,
+        runtime_args: RuntimeArgs,
+    ) -> anyhow::Result<Self> {
         let (job_tx, job_rx) = mpsc::channel(MAX_INFLIGHT_REQUESTS);
         let permits = Arc::new(Semaphore::new(MAX_INFLIGHT_REQUESTS));
         let (ready_tx, ready_rx) = oneshot::channel::<anyhow::Result<WorkerStartup>>();
         let metrics = Arc::new(ServerMetrics::new());
         let worker_metrics = Arc::clone(&metrics);
-        let model_id = spec.clone();
+        let model_id = public_model_id;
+        let model_id_bg = model_id.clone();
 
-        thread::Builder::new()
+        let handle = thread::Builder::new()
             .name("ion-gpu-worker".to_owned())
             .spawn(move || {
                 run_worker_thread(
                     spec,
+                    model_id_bg,
                     ordinal,
                     runtime_args,
                     worker_metrics,
@@ -146,7 +174,20 @@ impl WorkerHandle {
             max_context: startup.max_context,
             metrics,
             status: startup.status,
+            join: Arc::new(Mutex::new(Some(handle))),
         })
+    }
+
+    /// Consumes the last owning handle, closes the worker channel, and joins
+    /// the GPU thread so all Qwen4 VRAM allocations are released before swapping.
+    pub fn shutdown_and_join(self) {
+        let join = Arc::clone(&self.join);
+        drop(self);
+        if let Ok(mut guard) = join.lock() {
+            if let Some(handle) = guard.take() {
+                let _ = handle.join();
+            }
+        }
     }
 
     pub fn enqueue(&self, job: GenerationJob) -> Result<(), EnqueueError> {
@@ -325,6 +366,7 @@ impl LiveJob {
 
 fn init_worker(
     spec: &str,
+    public_model_id: &str,
     ordinal: usize,
     runtime_args: RuntimeArgs,
 ) -> anyhow::Result<WorkerState> {
@@ -358,7 +400,7 @@ fn init_worker(
         .max(1);
 
     let mut initial_status = ServerStatusSnapshot {
-        model_id: spec.to_owned(),
+        model_id: public_model_id.to_owned(),
         architecture: arch_name,
         weight_format: session.plan.weight_description(),
         device_name: session.device.name.clone(),
@@ -368,6 +410,7 @@ fn init_worker(
         dflash_planned_device_bytes: session.plan.dflash_bytes,
         total_experts: session.plan.experts.total_experts,
         resident_experts: session.plan.experts.resident_experts,
+        vram_total_bytes: session.device.vram_bytes,
         ..Default::default()
     };
     let (autotune, _) = session.ensure_autotune();
@@ -400,13 +443,14 @@ fn init_worker(
 
 fn run_worker_thread(
     spec: String,
+    public_model_id: String,
     ordinal: usize,
     runtime_args: RuntimeArgs,
     metrics: Arc<ServerMetrics>,
     ready_tx: oneshot::Sender<anyhow::Result<WorkerStartup>>,
     mut job_rx: mpsc::Receiver<QueuedJob>,
 ) {
-    let mut state = match init_worker(&spec, ordinal, runtime_args) {
+    let mut state = match init_worker(&spec, &public_model_id, ordinal, runtime_args) {
         Ok(state) => {
             sync_telemetry(&state, &metrics);
             let _ = ready_tx.send(Ok(WorkerStartup {
@@ -426,6 +470,7 @@ fn run_worker_thread(
     let mut live_jobs: HashMap<SequenceId, LiveJob> = HashMap::new();
     let mut draining: Vec<DrainingJob> = Vec::new();
     let mut channel_closed = false;
+    let mut shutdown_started: Option<Instant> = None;
 
     loop {
         draining.retain_mut(DrainingJob::poll_flush);
@@ -439,6 +484,20 @@ fn run_worker_thread(
             &mut channel_closed,
         ) {
             break;
+        }
+        if channel_closed {
+            let started = *shutdown_started.get_or_insert_with(Instant::now);
+            if started.elapsed() >= SHUTDOWN_DRAIN_TIMEOUT {
+                // Bounded shutdown drain: release GPU allocations even if a stalled
+                // HTTP reader stopped consuming buffered response events.
+                for (id, _) in live_jobs.drain() {
+                    state.scheduler.cancel(id, &mut state.cache);
+                    state.strategy.release_sequence(id);
+                    metrics.request_aborted();
+                }
+                draining.clear();
+                break;
+            }
         }
         flush_and_cancel_disconnected(&mut state, &mut live_jobs, &mut draining, &metrics);
         admit_and_register(&mut state, &mut live_jobs, &mut draining, &metrics);
