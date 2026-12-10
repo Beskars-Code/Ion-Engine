@@ -70,6 +70,7 @@ pub struct MoeGroupedGateUpQuantArgs {
     pub inter: u32,
     pub format_tag: u32,
     pub up_format_tag: Option<u32>,
+    pub expert_splits: Option<DevicePtr>,
 }
 
 pub struct MoeGroupedDownQuantArgs {
@@ -89,6 +90,7 @@ pub struct MoeGroupedDownQuantArgs {
     pub inter: u32,
     pub has_shared: bool,
     pub format_tag: u32,
+    pub expert_splits: Option<DevicePtr>,
 }
 
 pub struct MoeBuildTilesArgs {

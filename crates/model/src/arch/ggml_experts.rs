@@ -16,6 +16,8 @@ pub enum IqFormat {
     W3E2m1G64V2 = 65,
     #[serde(rename = "ION_W2_E2M1_G64")]
     W2E2m1G64 = 66,
+    #[serde(rename = "ION_W2_W3_NEURON_SPLIT")]
+    W2W3NeuronSplit = 67,
     #[serde(rename = "IQ2_XXS")]
     Iq2Xxs = 16,
     #[serde(rename = "IQ2_XS")]
@@ -34,18 +36,26 @@ pub enum IqFormat {
 
 impl IqFormat {
     pub fn is_w3(self) -> bool {
-        matches!(self, Self::W3E2m1G64 | Self::W3E2m1G64V2 | Self::W2E2m1G64)
+        matches!(
+            self,
+            Self::W3E2m1G64 | Self::W3E2m1G64V2 | Self::W2E2m1G64 | Self::W2W3NeuronSplit
+        )
     }
 
     pub fn is_w2(self) -> bool {
         self == Self::W2E2m1G64
     }
 
+    pub fn is_neuron_split(self) -> bool {
+        self == Self::W2W3NeuronSplit
+    }
+
     pub fn row_bytes(self, width: u32) -> Result<u64> {
         // GGML groups have 256 values. A 16x64 W3 tile stores three 128-byte planes + 16 scale
         // bytes (25 B/row/group); a 16x64 W2 tile stores two 128-byte planes + 16 scale bytes (17 B/row/group).
+        // Neuron-split layers use the worst-case W3 row size for tiered slot sizing.
         let (group, bytes) = match self {
-            Self::W3E2m1G64 | Self::W3E2m1G64V2 => (64, 25),
+            Self::W3E2m1G64 | Self::W3E2m1G64V2 | Self::W2W3NeuronSplit => (64, 25),
             Self::W2E2m1G64 => (64, 17),
             Self::Iq2Xxs => (256, 66),
             Self::Iq2Xs => (256, 74),
@@ -142,6 +152,16 @@ pub fn fp8_scale_shape(rows: u64, cols: u64) -> [u64; 2] {
     [rows.div_ceil(FP8_BLOCK_SIZE), cols.div_ceil(FP8_BLOCK_SIZE)]
 }
 
+/// Byte length of one projection bank (`gate`, `up`, or `down`, 512 neurons = 8 chunks of 64)
+/// with `w3_chunks` in `0..=8` encoded as W3 v2 and `8 - w3_chunks` encoded as W2.
+pub const NEURON_SPLIT_W2_BANK_BYTES: u64 = 278_528;
+pub const NEURON_SPLIT_CHUNK_DELTA_BYTES: u64 = 16_384;
+pub const NEURON_SPLIT_MAX_CHUNKS: u8 = 8;
+
+pub fn neuron_split_bank_bytes(w3_chunks: u8) -> u64 {
+    NEURON_SPLIT_W2_BANK_BYTES + u64::from(w3_chunks) * NEURON_SPLIT_CHUNK_DELTA_BYTES
+}
+
 #[derive(Default, Deserialize)]
 enum DecodeActivations {
     #[default]
@@ -211,6 +231,13 @@ pub(super) fn parse(raw: &Value, layers: u32) -> Result<Option<Vec<RoutedLayerFo
         {
             Family::MixedTc
         }
+        (4, "ion_w2_w3_neuron_split")
+            if m.group_size == 64
+                && m.global_scale == Some(1. / 512.)
+                && !matches!(m.decode_activations, DecodeActivations::Q8) =>
+        {
+            Family::ExactTc(IqFormat::W2W3NeuronSplit)
+        }
         _ => {
             return Err(ModelError::InvalidConfig(format!(
                 "unsupported routed version {}, encoding, group size, scale or decode mode for {}",
@@ -230,7 +257,7 @@ pub(super) fn parse(raw: &Value, layers: u32) -> Result<Option<Vec<RoutedLayerFo
             .all(|format| match family {
                 Family::Ggml => !format.is_w3(),
                 Family::ExactTc(expected) => format == expected,
-                Family::MixedTc => format.is_w3(),
+                Family::MixedTc => format.is_w3() && !format.is_neuron_split(),
             })
             && layer
                 .up
@@ -257,7 +284,10 @@ pub(crate) fn validate(index: &WeightIndex, architecture: &dyn Architecture) -> 
     let config = architecture.config();
     let Some(formats) = &config.iq_experts else {
         if index.iter().any(|(n, _)| {
-            n.ends_with(".ggml_blocks") || n.ends_with(".ion_gate_up") || n.ends_with(".ion_down")
+            n.ends_with(".ggml_blocks")
+                || n.ends_with(".ion_gate_up")
+                || n.ends_with(".ion_down")
+                || n.ends_with(".ion_splits")
         }) {
             return Err(ModelError::InvalidConfig(
                 "packed routed weights require ion_routed_experts in config.json".into(),
@@ -305,7 +335,6 @@ pub(crate) fn validate(index: &WeightIndex, architecture: &dyn Architecture) -> 
             }
             continue;
         };
-        let shapes = formats.shapes(routed_experts, config.hidden_size, expert_intermediate)?;
         if formats.is_w3()
             && (config.hidden_size != 2048
                 || expert_intermediate != 512
@@ -319,6 +348,45 @@ pub(crate) fn validate(index: &WeightIndex, architecture: &dyn Architecture) -> 
         {
             return Err(ModelError::InvalidConfig("W3 E2M1 G64 requires hidden size 2048, expert intermediate size 512 and eight active experts".into()));
         }
+        if formats.gate_up.is_neuron_split() {
+            let splits_name = format!("{base}.ion_splits");
+            validate_tensor(
+                index,
+                &splits_name,
+                Dtype::U8,
+                &[u64::from(routed_experts), 2],
+            )?;
+            let (_, splits_bytes) = index.tensor(&splits_name).ok_or_else(|| {
+                ModelError::InvalidConfig(format!("missing declared routed tensor {splits_name}"))
+            })?;
+            let mut expected_gu = 0u64;
+            let mut expected_dn = 0u64;
+            for (e, pair) in splits_bytes.chunks_exact(2).enumerate() {
+                if pair[0] > NEURON_SPLIT_MAX_CHUNKS || pair[1] > NEURON_SPLIT_MAX_CHUNKS {
+                    return Err(ModelError::InvalidConfig(format!(
+                        "{splits_name} expert {e} has invalid W3 chunk split ({}, {}) > {NEURON_SPLIT_MAX_CHUNKS}",
+                        pair[0], pair[1]
+                    )));
+                }
+                expected_gu += 2 * neuron_split_bank_bytes(pair[0]);
+                expected_dn += neuron_split_bank_bytes(pair[1]);
+            }
+            validate_tensor(
+                index,
+                &format!("{base}.ion_gate_up"),
+                Dtype::U8,
+                &[expected_gu],
+            )?;
+            validate_tensor(
+                index,
+                &format!("{base}.ion_down"),
+                Dtype::U8,
+                &[expected_dn],
+            )?;
+            expected += 3;
+            continue;
+        }
+        let shapes = formats.shapes(routed_experts, config.hidden_size, expert_intermediate)?;
         for (proj, shape) in formats.tensor_keys().into_iter().zip(shapes) {
             validate_tensor(index, &format!("{base}.{proj}"), Dtype::U8, &shape)?;
             expected += 1;

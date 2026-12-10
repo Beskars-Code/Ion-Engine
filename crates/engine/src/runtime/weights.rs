@@ -6,7 +6,9 @@ use ion_hal::{
     DevicePtr, DiscreteVramArena, MemoryBackend, Region, TieredHostOffload, UnifiedCoherentArena,
 };
 use ion_kernels::linear::{LinearLayout, LinearWeights, WeightFormat};
-use ion_model::arch::{IqFormat, IqProjections, fp8_scale_shape};
+use ion_model::arch::{
+    IqFormat, IqProjections, NEURON_SPLIT_MAX_CHUNKS, fp8_scale_shape, neuron_split_bank_bytes,
+};
 use ion_model::{Dtype, FfnSpec, MixerSpec, Model, ModelConfig, WeightClass};
 
 use super::expert_cache::{ColdExpert, LayerExpertTables, TieredExpertCache};
@@ -112,6 +114,8 @@ pub struct MoeWeights {
     pub down_scale_ptrs: Option<DevicePtr>,
     pub down_meta_ptrs: Option<DevicePtr>,
     pub down_tensor_scales: Option<DevicePtr>,
+    pub gu_splits: Option<DevicePtr>,
+    pub down_splits: Option<DevicePtr>,
     pub shared: Option<SharedExpertWeights>,
 }
 
@@ -1342,6 +1346,8 @@ struct RoutedExpertTables {
     down_scale_ptrs: Vec<u8>,
     down_meta_ptrs: Vec<u8>,
     down_tensor_scales: Vec<u8>,
+    gu_splits: Vec<u8>,
+    down_splits: Vec<u8>,
     cold_experts: Vec<ColdExpert>,
     slot_sizes: [usize; 6],
 }
@@ -1364,6 +1370,8 @@ impl RoutedExpertTables {
             down_scale_ptrs: Vec::with_capacity(routed_experts * 8),
             down_meta_ptrs: Vec::with_capacity(routed_experts * 8),
             down_tensor_scales: Vec::with_capacity(routed_experts * 4),
+            gu_splits: Vec::new(),
+            down_splits: Vec::new(),
             cold_experts: Vec::new(),
             slot_sizes: [0usize; 6],
         }
@@ -1497,6 +1505,19 @@ fn load_fused_routed_experts(
     tiered_experts: bool,
     iq: Option<IqProjections>,
 ) -> Result<RoutedExpertTables> {
+    if let Some(formats) = iq
+        && formats.gate_up.is_neuron_split()
+    {
+        return load_neuron_split_routed_experts(
+            model,
+            arenas,
+            p,
+            routed_experts,
+            expert_pool,
+            tiered_experts,
+            formats,
+        );
+    }
     let (keys, dtype, shapes, element_bytes) = match iq {
         Some(formats) => (
             formats.tensor_keys(),
@@ -1573,6 +1594,114 @@ fn load_fused_routed_experts(
     for e in 0..routed_experts {
         let gu_sub = gu_reg.subregion(e * gu_stride, gu_stride)?;
         let dn_sub = dn_reg.subregion(e * dn_stride, dn_stride)?;
+        push_ptr(&mut out.gu_data_ptrs, gu_sub.device_ptr().0);
+        push_ptr(&mut out.down_data_ptrs, dn_sub.device_ptr().0);
+        if tiered_experts {
+            out.record_tiered(ColdExpert {
+                gu_data: gu_sub,
+                gu_scales: None,
+                gu_meta: None,
+                down_data: dn_sub,
+                down_scales: None,
+                down_meta: None,
+            });
+        }
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_neuron_split_routed_experts(
+    model: &Model,
+    arenas: &mut WeightArenas,
+    p: &str,
+    routed_experts: usize,
+    expert_pool: Pool,
+    tiered_experts: bool,
+    formats: IqProjections,
+) -> Result<RoutedExpertTables> {
+    let splits_name = format!("{p}.mlp.experts.ion_splits");
+    let gu_name = format!("{p}.mlp.experts.ion_gate_up");
+    let dn_name = format!("{p}.mlp.experts.ion_down");
+    let (sp_info, sp_bytes) = model
+        .weights
+        .tensor(&splits_name)
+        .ok_or_else(|| EngineError::MissingWeight(splits_name.clone()))?;
+    let (gu_info, gu_bytes) = model
+        .weights
+        .tensor(&gu_name)
+        .ok_or_else(|| EngineError::MissingWeight(gu_name.clone()))?;
+    let (dn_info, dn_bytes) = model
+        .weights
+        .tensor(&dn_name)
+        .ok_or_else(|| EngineError::MissingWeight(dn_name.clone()))?;
+    if sp_info.dtype != Dtype::U8 || gu_info.dtype != Dtype::U8 || dn_info.dtype != Dtype::U8 {
+        return Err(EngineError::InvalidWeight {
+            name: splits_name,
+            detail: "expected U8 tensors for neuron-split routed experts".into(),
+        });
+    }
+    if sp_bytes.len() != routed_experts * 2 {
+        return Err(EngineError::InvalidWeight {
+            name: splits_name,
+            detail: format!(
+                "expected {} split bytes, got {}",
+                routed_experts * 2,
+                sp_bytes.len()
+            ),
+        });
+    }
+
+    let mut gu_splits = Vec::with_capacity(routed_experts);
+    let mut dn_splits = Vec::with_capacity(routed_experts);
+    let mut gu_offsets = Vec::with_capacity(routed_experts);
+    let mut dn_offsets = Vec::with_capacity(routed_experts);
+    let mut gu_total = 0usize;
+    let mut dn_total = 0usize;
+    for (e, pair) in sp_bytes.chunks_exact(2).enumerate() {
+        let s_gu = pair[0];
+        let s_dn = pair[1];
+        if s_gu > NEURON_SPLIT_MAX_CHUNKS || s_dn > NEURON_SPLIT_MAX_CHUNKS {
+            return Err(EngineError::InvalidWeight {
+                name: splits_name,
+                detail: format!("expert {e} has invalid split ({s_gu}, {s_dn})"),
+            });
+        }
+        let gu_len = (2 * neuron_split_bank_bytes(s_gu)) as usize;
+        let dn_len = neuron_split_bank_bytes(s_dn) as usize;
+        gu_splits.push(s_gu);
+        dn_splits.push(s_dn);
+        gu_offsets.push((gu_total, gu_len));
+        dn_offsets.push((dn_total, dn_len));
+        gu_total += gu_len;
+        dn_total += dn_len;
+    }
+    if gu_bytes.len() != gu_total || dn_bytes.len() != dn_total {
+        return Err(EngineError::InvalidWeight {
+            name: gu_name,
+            detail: format!(
+                "neuron-split bank size mismatch: expected ({gu_total}, {dn_total}), got ({}, {})",
+                gu_bytes.len(),
+                dn_bytes.len()
+            ),
+        });
+    }
+
+    let gu_reg = arenas.reserve(expert_pool, gu_bytes.len())?;
+    gu_reg.write_from_host(gu_bytes)?;
+    let dn_reg = arenas.reserve(expert_pool, dn_bytes.len())?;
+    dn_reg.write_from_host(dn_bytes)?;
+
+    let mut out = RoutedExpertTables::with_capacity(routed_experts);
+    out.expert_format = RoutedFormat::W3(formats.gate_up);
+    out.down_format = RoutedFormat::W3(formats.down);
+    out.gu_splits = gu_splits;
+    out.down_splits = dn_splits;
+    for e in 0..routed_experts {
+        let (gu_off, gu_len) = gu_offsets[e];
+        let (dn_off, dn_len) = dn_offsets[e];
+        let gu_sub = gu_reg.subregion(gu_off, gu_len)?;
+        let dn_sub = dn_reg.subregion(dn_off, dn_len)?;
         push_ptr(&mut out.gu_data_ptrs, gu_sub.device_ptr().0);
         push_ptr(&mut out.down_data_ptrs, dn_sub.device_ptr().0);
         if tiered_experts {
@@ -1711,6 +1840,18 @@ fn load_moe(
         routed.has_tensor_scales,
         &routed.down_tensor_scales,
     )?;
+    let gu_splits_reg = upload_optional_table(
+        arenas,
+        dense_pool,
+        !routed.gu_splits.is_empty(),
+        &routed.gu_splits,
+    )?;
+    let dn_splits_reg = upload_optional_table(
+        arenas,
+        dense_pool,
+        !routed.down_splits.is_empty(),
+        &routed.down_splits,
+    )?;
 
     let moe = MoeWeights {
         router,
@@ -1726,6 +1867,8 @@ fn load_moe(
         down_scale_ptrs: dn_scale_reg.as_ref().map(Region::device_ptr),
         down_meta_ptrs: dn_meta_reg.as_ref().map(Region::device_ptr),
         down_tensor_scales: dn_ts_reg.as_ref().map(Region::device_ptr),
+        gu_splits: gu_splits_reg.as_ref().map(Region::device_ptr),
+        down_splits: dn_splits_reg.as_ref().map(Region::device_ptr),
         shared,
     };
 

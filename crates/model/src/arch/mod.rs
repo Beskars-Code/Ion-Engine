@@ -4,7 +4,10 @@
 
 pub(crate) mod ggml_experts;
 mod qwen4_moe;
-pub use ggml_experts::{IqFormat, IqProjections, RoutedLayerFormat, fp8_scale_shape};
+pub use ggml_experts::{
+    IqFormat, IqProjections, NEURON_SPLIT_MAX_CHUNKS, RoutedLayerFormat, fp8_scale_shape,
+    neuron_split_bank_bytes,
+};
 
 pub use qwen4_moe::{Qwen4Moe, Qwen4MoeConfig};
 

@@ -137,3 +137,124 @@ extern "C" __global__ void w2_down16(ARGS) {
     if (threadIdx.x % 32 == 0)
         out[route * 2048 + row] = __float2bfloat16_rn(sum);
 }
+
+static __device__ __forceinline__ float wns_gate_dot(const unsigned *bank, unsigned s, unsigned row,
+                                                     const __nv_bfloat16 *x) {
+    const unsigned lane = threadIdx.x & 31u, grp = (row & 7u) * 4u, rt = row >> 4;
+    const bool is_w3 = rt < s * 4u;
+    const unsigned *wb = is_w3 ? bank : (bank + s * 12800u);
+    const auto *flags = reinterpret_cast<const unsigned char *>(
+        is_w3 ? (wb + s * 12288u) : (wb + (8u - s) * 8192u));
+    const unsigned tile_base = (is_w3 ? rt : (rt - s * 4u)) * 32u;
+    float sum = 0.f;
+    for (unsigned word = lane; word < 2048u / 8u; word += 32u) {
+        const unsigned tile = tile_base + (word >> 3);
+        const unsigned quadrant = ((row & 15u) >= 8u) + 2u * ((word & 7u) >= 4u);
+        const unsigned flag = flags[tile * 16u + (row & 15u)];
+        unsigned q;
+        if (is_w3) {
+            const unsigned *src = wb + tile * 96u + grp + (word & 3u);
+            q = quadrant == 3u
+                    ? ((src[0] & 0x11111111u) << 1) | ((src[32] & 0x11111111u) << 2) |
+                          ((src[64] & 0x11111111u) << 3)
+                    : src[quadrant * 32u] & 0xeeeeeeeeu;
+            q = w3_expand<true>(q, (flag >> 7) * 0x11111111u);
+        } else {
+            const unsigned *src = wb + tile * 64u + grp + (word & 3u);
+            unsigned raw2 = (src[(quadrant & 1u) * 32u] >> (quadrant & 2u)) & 0x33333333u;
+            q = w2_expand(raw2, (flag >> 7) * 0x11111111u);
+        }
+        const auto xv = *reinterpret_cast<const uint4 *>(x + word * 8u);
+        const unsigned pairs[4] = {xv.x, xv.y, xv.z, xv.w};
+        float partial = 0.f;
+#pragma unroll
+        for (unsigned j = 0u; j < 4u; ++j) {
+            __half2_raw raw = __nv_cvt_fp4x2_to_halfraw2((q >> (8u * j)) & 255u, __NV_E2M1);
+            float2 f = __half22float2(*reinterpret_cast<const __half2 *>(&raw));
+            float2 v = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&pairs[j]));
+            partial = fmaf(f.x, v.x, partial);
+            partial = fmaf(f.y, v.y, partial);
+        }
+        sum = fmaf(partial, positive_scale(flag & 127u) * (1.f / 512.f), sum);
+    }
+#pragma unroll
+    for (int off = 16; off; off /= 2)
+        sum += __shfl_down_sync(0xffffffffu, sum, off);
+    return sum;
+}
+
+static __device__ __forceinline__ float wns_down_dot(const unsigned *bank, unsigned s, unsigned row,
+                                                     const __nv_bfloat16 *x) {
+    const unsigned lane = threadIdx.x & 31u, grp = (row & 7u) * 4u, rt = row >> 4;
+    const unsigned *w3_b = bank;
+    const auto *sc3 = reinterpret_cast<const unsigned char *>(w3_b + s * 12288u);
+    const unsigned *w2_b = bank + s * 12800u;
+    const auto *sc2 = reinterpret_cast<const unsigned char *>(w2_b + (8u - s) * 8192u);
+    float sum = 0.f;
+    for (unsigned word = lane; word < 512u / 8u; word += 32u) {
+        const unsigned chunk = word >> 3;
+        const unsigned quadrant = ((row & 15u) >= 8u) + 2u * ((word & 7u) >= 4u);
+        unsigned flag, q;
+        if (chunk < s) {
+            const unsigned tile = rt * s + chunk;
+            const unsigned *src = w3_b + tile * 96u + grp + (word & 3u);
+            flag = sc3[tile * 16u + (row & 15u)];
+            q = quadrant == 3u
+                    ? ((src[0] & 0x11111111u) << 1) | ((src[32] & 0x11111111u) << 2) |
+                          ((src[64] & 0x11111111u) << 3)
+                    : src[quadrant * 32u] & 0xeeeeeeeeu;
+            q = w3_expand<true>(q, (flag >> 7) * 0x11111111u);
+        } else {
+            const unsigned tile = rt * (8u - s) + (chunk - s);
+            const unsigned *src = w2_b + tile * 64u + grp + (word & 3u);
+            flag = sc2[tile * 16u + (row & 15u)];
+            unsigned raw2 = (src[(quadrant & 1u) * 32u] >> (quadrant & 2u)) & 0x33333333u;
+            q = w2_expand(raw2, (flag >> 7) * 0x11111111u);
+        }
+        const auto xv = *reinterpret_cast<const uint4 *>(x + word * 8u);
+        const unsigned pairs[4] = {xv.x, xv.y, xv.z, xv.w};
+        float partial = 0.f;
+#pragma unroll
+        for (unsigned j = 0u; j < 4u; ++j) {
+            __half2_raw raw = __nv_cvt_fp4x2_to_halfraw2((q >> (8u * j)) & 255u, __NV_E2M1);
+            float2 f = __half22float2(*reinterpret_cast<const __half2 *>(&raw));
+            float2 v = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&pairs[j]));
+            partial = fmaf(f.x, v.x, partial);
+            partial = fmaf(f.y, v.y, partial);
+        }
+        sum = fmaf(partial, positive_scale(flag & 127u) * (1.f / 512.f), sum);
+    }
+#pragma unroll
+    for (int off = 16; off; off /= 2)
+        sum += __shfl_down_sync(0xffffffffu, sum, off);
+    return sum;
+}
+
+extern "C" __global__ void wns_gate16(const unsigned long long *experts,
+                                      const unsigned char *splits, const unsigned *ids,
+                                      const __nv_bfloat16 *x, __nv_bfloat16 *out) {
+    const unsigned route = blockIdx.y, row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    const unsigned exp = ids[route];
+    const unsigned s = splits[exp];
+    const auto *bank = reinterpret_cast<const unsigned *>(experts[exp]);
+    const unsigned side_u32 = 69632u + s * 4096u;
+    x += (route / 8) * 2048;
+    float g = wns_gate_dot(bank, s, row, x), u = wns_gate_dot(bank + side_u32, s, row, x);
+    if ((threadIdx.x & 31u) == 0u) {
+        g = __bfloat162float(__float2bfloat16_rn(g));
+        u = __bfloat162float(__float2bfloat16_rn(u));
+        out[route * 512 + row] = __float2bfloat16_rn((g / (1.f + expf(-g))) * u);
+    }
+}
+
+extern "C" __global__ void wns_down16(const unsigned long long *experts,
+                                      const unsigned char *splits, const unsigned *ids,
+                                      const __nv_bfloat16 *x, __nv_bfloat16 *out) {
+    const unsigned route = blockIdx.y, row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    const unsigned exp = ids[route];
+    const unsigned s = splits[exp];
+    const auto *bank = reinterpret_cast<const unsigned *>(experts[exp]);
+    const float sum = wns_down_dot(bank, s, row, x + route * 512);
+    if ((threadIdx.x & 31u) == 0u)
+        out[route * 2048 + row] = __float2bfloat16_rn(sum);
+}

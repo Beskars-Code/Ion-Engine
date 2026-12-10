@@ -55,6 +55,8 @@ const MAX_VERIFY_TOKENS: usize = 64;
 const _: () = assert!(MAX_VERIFY_TOKENS * size_of::<u32>() <= PLE_ALIGN);
 const MTP_RNG_DOMAIN: u64 = 0xD6E8_FEB8_6659_FD93;
 
+type MoeCaptureCallback<'a> = &'a mut dyn FnMut(usize, &[u8], &[u8], &[u8]) -> Result<()>;
+
 /// Dispatches each projection through [`backend_for`] keyed by [`WeightFormat`],
 /// caching initialized backends without duplicating format registration (F16).
 struct LinearDispatcher {
@@ -1069,7 +1071,24 @@ impl Qwen4Runtime {
         }
         self.validate_input_tokens_slot(slot, tokens)?;
         for chunk in tokens.chunks(self.scratch.max_tokens) {
-            self.forward_chunk_slot(slot, chunk, None)?;
+            self.forward_chunk_slot(slot, chunk, None, None)?;
+        }
+        Ok(())
+    }
+
+    /// Runs a forward pass over `tokens` on slot 0 and invokes `sink` after each
+    /// MoE layer's router with `(layer_idx, x_norm_bf16_bytes, topk_ids_bytes, topk_weights_bytes)`.
+    pub fn forward_capture_moe_inputs(
+        &mut self,
+        tokens: &[u32],
+        mut sink: impl FnMut(usize, &[u8], &[u8], &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        self.validate_input_tokens_slot(0, tokens)?;
+        for chunk in tokens.chunks(self.scratch.max_tokens) {
+            self.forward_chunk_slot(0, chunk, None, Some(&mut sink))?;
         }
         Ok(())
     }
@@ -1105,7 +1124,7 @@ impl Qwen4Runtime {
             }
         }
         let mut captured = Vec::with_capacity(3 + 2 * self.config.layers.len());
-        self.forward_chunk_slot(0, tokens, Some(&mut captured))?;
+        self.forward_chunk_slot(0, tokens, Some(&mut captured), None)?;
         Ok(captured)
     }
 
@@ -1193,7 +1212,7 @@ impl Qwen4Runtime {
     pub fn decode_one(&mut self, token: u32, params: &SamplingParams) -> Result<u32> {
         self.validate_input_tokens_slot(0, &[token])?;
         if self.mtp_kv_pool.is_some() {
-            self.forward_chunk_slot(0, &[token], None)?;
+            self.forward_chunk_slot(0, &[token], None, None)?;
             return self.sample_next(params);
         }
 
@@ -3198,6 +3217,7 @@ impl Qwen4Runtime {
                     true,
                     self.expert_cache.as_ref(),
                     None,
+                    None,
                 )?;
             }
             let pre_ple = cap_pre.finish()?;
@@ -3212,6 +3232,7 @@ impl Qwen4Runtime {
                     pos_ptr,
                     true,
                     self.expert_cache.as_ref(),
+                    None,
                     None,
                 )?;
             }
@@ -3231,6 +3252,7 @@ impl Qwen4Runtime {
                     pos_ptr,
                     true,
                     self.expert_cache.as_ref(),
+                    None,
                     None,
                 )?;
             }
@@ -3335,6 +3357,7 @@ impl Qwen4Runtime {
         slot: usize,
         tokens: &[u32],
         mut capture: Option<&mut Vec<CapturedTensor>>,
+        mut moe_capture: Option<MoeCaptureCallback<'_>>,
     ) -> Result<()> {
         let t = tokens.len();
         let t_u32 = t as u32;
@@ -3398,6 +3421,10 @@ impl Qwen4Runtime {
                 false,
                 self.expert_cache.as_ref(),
                 capture.as_deref_mut(),
+                match moe_capture.as_mut() {
+                    Some(f) => Some(&mut **f),
+                    None => None,
+                },
             )?;
             if is_ple_layer && let Some(ring) = &mut self.ple_ring {
                 ring.ple_consumed.record(&self.stream)?;
@@ -3745,6 +3772,7 @@ impl Qwen4Runtime {
         for_graph: bool,
         expert_cache: Option<&TieredExpertCache>,
         mut capture: Option<&mut Vec<CapturedTensor>>,
+        moe_capture: Option<MoeCaptureCallback<'_>>,
     ) -> Result<()> {
         let t_u32 = t as u32;
         let h = self.config.hidden_size;
@@ -3943,6 +3971,21 @@ impl Qwen4Runtime {
             false,
             self.routing_policy,
         )?;
+        if let Some(sink) = moe_capture {
+            let mut x_raw = vec![0u8; t * h as usize * 2];
+            let mut ids_raw = vec![0u8; t * active_experts as usize * 4];
+            let mut w_raw = vec![0u8; t * active_experts as usize * 4];
+            self.scratch
+                .x_norm
+                .read_to_host_on_stream(&mut x_raw, &self.stream)?;
+            self.scratch
+                .topk_ids
+                .read_to_host_on_stream(&mut ids_raw, &self.stream)?;
+            self.scratch
+                .topk_weights
+                .read_to_host_on_stream(&mut w_raw, &self.stream)?;
+            sink(layer_idx, &x_raw, &ids_raw, &w_raw)?;
+        }
 
         run_hyperconn_out(
             &self.ops,
@@ -5730,6 +5773,7 @@ fn run_moe_ffn(
                 inter: expert_inter,
                 format_tag: gate_format,
                 up_format_tag: up_format,
+                expert_splits: moe.gu_splits,
             };
             let down = MoeGroupedDownQuantArgs {
                 expert_data_ptrs: moe.down_data_ptrs,
@@ -5748,6 +5792,7 @@ fn run_moe_ffn(
                 inter: expert_inter,
                 has_shared,
                 format_tag: down_format,
+                expert_splits: moe.down_splits,
             };
             // The LM projection follows every MoE layer, so its scratch can hold per-route down outputs.
             let down_bytes = t * active_experts as usize * h as usize * 2;
@@ -5786,6 +5831,7 @@ fn run_moe_ffn(
                         stream,
                         moe.gu_data_ptrs,
                         gate_format,
+                        moe.gu_splits,
                         scratch.x_norm.device_ptr().offset(start * h as usize * 2),
                         &sub_down,
                         scratch.moe_sorted_routes.device_ptr(),

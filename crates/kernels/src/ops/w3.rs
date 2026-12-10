@@ -79,6 +79,7 @@ impl KernelOps {
         stream: &Stream,
         gate_data_ptrs: DevicePtr,
         gate_format_tag: u32,
+        gate_splits: Option<DevicePtr>,
         x_norm: DevicePtr,
         down: &MoeGroupedDownQuantArgs,
         sorted_routes: DevicePtr,
@@ -106,16 +107,6 @@ impl KernelOps {
         let scales = values.offset(packed_values);
         let row_scales = scales.offset(packed_scales);
 
-        let gate_name = match gate_format_tag {
-            66 => c"tc_gate_w2_tiled",
-            65 => c"tc_gate_r_v2_tiled",
-            _ => c"tc_gate_r_tiled",
-        };
-        let down_name = match down.format_tag {
-            66 => c"tc_down_w2_tiled",
-            65 => c"tc_down_r_v2_tiled",
-            _ => c"tc_down_r_tiled",
-        };
         let mut gate_rows = tokens;
         let mut gate_width = HIDDEN as u32;
         let mut down_rows = routes as u32;
@@ -137,57 +128,121 @@ impl KernelOps {
         let shared_bytes = 16 * 128;
         let mut n_tok = tokens;
         let mut n_routes = routes as u32;
-        let mut gate_params = [
-            (&raw const gate_data_ptrs.0).cast_mut().cast::<c_void>(),
-            (&raw const values.0).cast_mut().cast(),
-            (&raw const scales.0).cast_mut().cast(),
-            (&raw const row_scales.0).cast_mut().cast(),
-            (&raw const sorted_routes.0).cast_mut().cast(),
-            (&raw const tile_experts.0).cast_mut().cast(),
-            (&raw const tile_starts.0).cast_mut().cast(),
-            (&raw const tile_lens.0).cast_mut().cast(),
-            (&raw const tile_count.0).cast_mut().cast(),
-            (&raw const temp_proj.0).cast_mut().cast(),
-            (&raw mut n_tok).cast::<c_void>(),
-            (&raw mut n_routes).cast::<c_void>(),
-        ];
-        let mut down_params = [
-            (&raw const down.expert_data_ptrs.0)
-                .cast_mut()
-                .cast::<c_void>(),
-            (&raw const values.0).cast_mut().cast(),
-            (&raw const scales.0).cast_mut().cast(),
-            (&raw const row_scales.0).cast_mut().cast(),
-            (&raw const sorted_routes.0).cast_mut().cast(),
-            (&raw const tile_experts.0).cast_mut().cast(),
-            (&raw const tile_starts.0).cast_mut().cast(),
-            (&raw const tile_lens.0).cast_mut().cast(),
-            (&raw const tile_count.0).cast_mut().cast(),
-            (&raw const temp_proj.0).cast_mut().cast(),
-            (&raw mut n_tok).cast::<c_void>(),
-            (&raw mut n_routes).cast::<c_void>(),
-        ];
         unsafe {
             kernels.function(c"ion_pack_a4r")?.launch(
                 stream,
                 launch(tokens, 1, 256, 0),
                 &mut pack_gate,
             )?;
-            kernels.function(gate_name)?.launch(
-                stream,
-                launch((2 * INTER) as u32 / 16, max_tiles, 128, shared_bytes),
-                &mut gate_params,
-            )?;
+            if gate_format_tag == 67 {
+                let splits = gate_splits.ok_or(KernelError::InvalidW3(
+                    "neuron-split gate_up requires expert splits table",
+                ))?;
+                let mut params = [
+                    (&raw const gate_data_ptrs.0).cast_mut().cast::<c_void>(),
+                    (&raw const splits.0).cast_mut().cast(),
+                    (&raw const values.0).cast_mut().cast(),
+                    (&raw const scales.0).cast_mut().cast(),
+                    (&raw const row_scales.0).cast_mut().cast(),
+                    (&raw const sorted_routes.0).cast_mut().cast(),
+                    (&raw const tile_experts.0).cast_mut().cast(),
+                    (&raw const tile_starts.0).cast_mut().cast(),
+                    (&raw const tile_lens.0).cast_mut().cast(),
+                    (&raw const tile_count.0).cast_mut().cast(),
+                    (&raw const temp_proj.0).cast_mut().cast(),
+                    (&raw mut n_tok).cast::<c_void>(),
+                    (&raw mut n_routes).cast::<c_void>(),
+                ];
+                kernels.function(c"tc_gate_ns_tiled")?.launch(
+                    stream,
+                    launch((2 * INTER) as u32 / 16, max_tiles, 128, shared_bytes),
+                    &mut params,
+                )?;
+            } else {
+                let gate_name = match gate_format_tag {
+                    66 => c"tc_gate_w2_tiled",
+                    65 => c"tc_gate_r_v2_tiled",
+                    _ => c"tc_gate_r_tiled",
+                };
+                let mut params = [
+                    (&raw const gate_data_ptrs.0).cast_mut().cast::<c_void>(),
+                    (&raw const values.0).cast_mut().cast(),
+                    (&raw const scales.0).cast_mut().cast(),
+                    (&raw const row_scales.0).cast_mut().cast(),
+                    (&raw const sorted_routes.0).cast_mut().cast(),
+                    (&raw const tile_experts.0).cast_mut().cast(),
+                    (&raw const tile_starts.0).cast_mut().cast(),
+                    (&raw const tile_lens.0).cast_mut().cast(),
+                    (&raw const tile_count.0).cast_mut().cast(),
+                    (&raw const temp_proj.0).cast_mut().cast(),
+                    (&raw mut n_tok).cast::<c_void>(),
+                    (&raw mut n_routes).cast::<c_void>(),
+                ];
+                kernels.function(gate_name)?.launch(
+                    stream,
+                    launch((2 * INTER) as u32 / 16, max_tiles, 128, shared_bytes),
+                    &mut params,
+                )?;
+            }
             kernels.function(c"tc_swiglu_pack_a4r")?.launch(
                 stream,
                 launch(down_rows, 1, 256, 0),
                 &mut swiglu_pack,
             )?;
-            kernels.function(down_name)?.launch(
-                stream,
-                launch(HIDDEN as u32 / 16, max_tiles, 128, shared_bytes),
-                &mut down_params,
-            )?;
+            if down.format_tag == 67 {
+                let splits = down.expert_splits.ok_or(KernelError::InvalidW3(
+                    "neuron-split down requires expert splits table",
+                ))?;
+                let mut params = [
+                    (&raw const down.expert_data_ptrs.0)
+                        .cast_mut()
+                        .cast::<c_void>(),
+                    (&raw const splits.0).cast_mut().cast(),
+                    (&raw const values.0).cast_mut().cast(),
+                    (&raw const scales.0).cast_mut().cast(),
+                    (&raw const row_scales.0).cast_mut().cast(),
+                    (&raw const sorted_routes.0).cast_mut().cast(),
+                    (&raw const tile_experts.0).cast_mut().cast(),
+                    (&raw const tile_starts.0).cast_mut().cast(),
+                    (&raw const tile_lens.0).cast_mut().cast(),
+                    (&raw const tile_count.0).cast_mut().cast(),
+                    (&raw const temp_proj.0).cast_mut().cast(),
+                    (&raw mut n_tok).cast::<c_void>(),
+                    (&raw mut n_routes).cast::<c_void>(),
+                ];
+                kernels.function(c"tc_down_ns_tiled")?.launch(
+                    stream,
+                    launch(HIDDEN as u32 / 16, max_tiles, 128, shared_bytes),
+                    &mut params,
+                )?;
+            } else {
+                let down_name = match down.format_tag {
+                    66 => c"tc_down_w2_tiled",
+                    65 => c"tc_down_r_v2_tiled",
+                    _ => c"tc_down_r_tiled",
+                };
+                let mut params = [
+                    (&raw const down.expert_data_ptrs.0)
+                        .cast_mut()
+                        .cast::<c_void>(),
+                    (&raw const values.0).cast_mut().cast(),
+                    (&raw const scales.0).cast_mut().cast(),
+                    (&raw const row_scales.0).cast_mut().cast(),
+                    (&raw const sorted_routes.0).cast_mut().cast(),
+                    (&raw const tile_experts.0).cast_mut().cast(),
+                    (&raw const tile_starts.0).cast_mut().cast(),
+                    (&raw const tile_lens.0).cast_mut().cast(),
+                    (&raw const tile_count.0).cast_mut().cast(),
+                    (&raw const temp_proj.0).cast_mut().cast(),
+                    (&raw mut n_tok).cast::<c_void>(),
+                    (&raw mut n_routes).cast::<c_void>(),
+                ];
+                kernels.function(down_name)?.launch(
+                    stream,
+                    launch(HIDDEN as u32 / 16, max_tiles, 128, shared_bytes),
+                    &mut params,
+                )?;
+            }
             self.finish_short_moe_down(stream, down, temp_proj)?;
         }
         Ok(())
@@ -210,8 +265,8 @@ impl KernelOps {
     ) -> Result<()> {
         if gate.tokens == 0
             || gate.tokens != down.tokens
-            || !matches!(gate.format_tag, 64..=66)
-            || !matches!(down.format_tag, 64..=66)
+            || !matches!(gate.format_tag, 64..=67)
+            || !matches!(down.format_tag, 64..=67)
             || [
                 (gate.hidden, gate.inter, gate.topk),
                 (down.hidden, down.inter, down.topk),
@@ -260,20 +315,46 @@ impl KernelOps {
             let ids = gate.topk_ids.offset(route * 4);
             let x = gate.x_norm.offset(start * HIDDEN * 2);
             unsafe {
-                pointers(
-                    &kernels.bf16,
-                    stream,
-                    gate_name,
-                    launch(INTER as u32 / 4, rows * 8, 128, 0),
-                    [gate.expert_data_ptrs, ids, x, gate.exp_act],
-                )?;
-                pointers(
-                    &kernels.bf16,
-                    stream,
-                    down_name,
-                    launch(HIDDEN as u32 / 4, rows * 8, 128, 0),
-                    [down.expert_data_ptrs, ids, gate.exp_act, temp],
-                )?;
+                if gate.format_tag == 67 {
+                    let splits = gate.expert_splits.ok_or(KernelError::InvalidW3(
+                        "neuron-split gate_up requires expert splits table",
+                    ))?;
+                    pointers(
+                        &kernels.bf16,
+                        stream,
+                        c"wns_gate16",
+                        launch(INTER as u32 / 4, rows * 8, 128, 0),
+                        [gate.expert_data_ptrs, splits, ids, x, gate.exp_act],
+                    )?;
+                } else {
+                    pointers(
+                        &kernels.bf16,
+                        stream,
+                        gate_name,
+                        launch(INTER as u32 / 4, rows * 8, 128, 0),
+                        [gate.expert_data_ptrs, ids, x, gate.exp_act],
+                    )?;
+                }
+                if down.format_tag == 67 {
+                    let splits = down.expert_splits.ok_or(KernelError::InvalidW3(
+                        "neuron-split down requires expert splits table",
+                    ))?;
+                    pointers(
+                        &kernels.bf16,
+                        stream,
+                        c"wns_down16",
+                        launch(HIDDEN as u32 / 4, rows * 8, 128, 0),
+                        [down.expert_data_ptrs, splits, ids, gate.exp_act, temp],
+                    )?;
+                } else {
+                    pointers(
+                        &kernels.bf16,
+                        stream,
+                        down_name,
+                        launch(HIDDEN as u32 / 4, rows * 8, 128, 0),
+                        [down.expert_data_ptrs, ids, gate.exp_act, temp],
+                    )?;
+                }
                 let finish = MoeGroupedDownQuantArgs {
                     tokens: rows,
                     topk_weights: down.topk_weights.offset(route * 4),
@@ -368,39 +449,91 @@ unsafe fn project_residual_block(
             launch(gate_rows, 1, 256, 0),
             &mut pack_gate,
         )?;
-        pointers(
-            module,
-            stream,
-            gate_name,
-            launch(1024 / 16, down_rows, 128, shared_bytes),
-            [
-                gate.expert_data_ptrs,
-                values,
-                scales,
-                row_scales,
-                gate.topk_ids,
-                temp,
-            ],
-        )?;
+        if gate.format_tag == 67 {
+            let splits = gate.expert_splits.ok_or(KernelError::InvalidW3(
+                "neuron-split gate_up requires expert splits table",
+            ))?;
+            let name = if is_m16 {
+                c"tc_gate_ns_m16"
+            } else {
+                c"tc_gate_ns"
+            };
+            pointers(
+                module,
+                stream,
+                name,
+                launch(1024 / 16, down_rows, 128, shared_bytes),
+                [
+                    gate.expert_data_ptrs,
+                    splits,
+                    values,
+                    scales,
+                    row_scales,
+                    gate.topk_ids,
+                    temp,
+                ],
+            )?;
+        } else {
+            pointers(
+                module,
+                stream,
+                gate_name,
+                launch(1024 / 16, down_rows, 128, shared_bytes),
+                [
+                    gate.expert_data_ptrs,
+                    values,
+                    scales,
+                    row_scales,
+                    gate.topk_ids,
+                    temp,
+                ],
+            )?;
+        }
         module.function(c"tc_swiglu_pack_a4r")?.launch(
             stream,
             launch(down_rows, 1, 256, 0),
             &mut swiglu_pack,
         )?;
-        pointers(
-            module,
-            stream,
-            down_name,
-            launch(2048 / 16, down_rows, 128, shared_bytes),
-            [
-                down.expert_data_ptrs,
-                values,
-                scales,
-                row_scales,
-                gate.topk_ids,
-                temp,
-            ],
-        )?;
+        if down.format_tag == 67 {
+            let splits = down.expert_splits.ok_or(KernelError::InvalidW3(
+                "neuron-split down requires expert splits table",
+            ))?;
+            let name = if is_m16 {
+                c"tc_down_ns_m16"
+            } else {
+                c"tc_down_ns"
+            };
+            pointers(
+                module,
+                stream,
+                name,
+                launch(2048 / 16, down_rows, 128, shared_bytes),
+                [
+                    down.expert_data_ptrs,
+                    splits,
+                    values,
+                    scales,
+                    row_scales,
+                    gate.topk_ids,
+                    temp,
+                ],
+            )?;
+        } else {
+            pointers(
+                module,
+                stream,
+                down_name,
+                launch(2048 / 16, down_rows, 128, shared_bytes),
+                [
+                    down.expert_data_ptrs,
+                    values,
+                    scales,
+                    row_scales,
+                    gate.topk_ids,
+                    temp,
+                ],
+            )?;
+        }
     }
     Ok(())
 }
