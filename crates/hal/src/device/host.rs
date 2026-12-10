@@ -1,8 +1,19 @@
 //! Host RAM capacity and advisory access to mapped host memory.
 
+/// Physical host memory as the OS reports it now.
+pub(crate) struct HostMemory {
+    pub total_bytes: u64,
+    pub available_bytes: Option<u64>,
+}
+
 /// Total physical memory in bytes, or `None` if the OS query fails.
 pub fn host_memory_bytes() -> Option<u64> {
-    imp::host_memory_bytes()
+    host_memory().map(|memory| memory.total_bytes)
+}
+
+/// Total and available physical memory, or `None` if the OS query fails.
+pub(crate) fn host_memory() -> Option<HostMemory> {
+    imp::host_memory()
 }
 
 /// Advises Windows to fetch the memory backing these read-only rows.
@@ -16,6 +27,8 @@ pub fn prefetch_readonly_rows(rows: &[&[u8]]) {
 #[cfg(windows)]
 mod imp {
     use std::{ffi::c_void, mem::MaybeUninit};
+
+    use super::HostMemory;
 
     const MAX_PREFETCH_RANGES: usize = 256;
 
@@ -65,12 +78,15 @@ mod imp {
         ) -> i32;
     }
 
-    pub fn host_memory_bytes() -> Option<u64> {
+    pub fn host_memory() -> Option<HostMemory> {
         // SAFETY: zeroed MEMORYSTATUSEX with `length` set, as the API requires.
         unsafe {
             let mut status: MemoryStatusEx = std::mem::zeroed();
             status.length = size_of::<MemoryStatusEx>() as u32;
-            (GlobalMemoryStatusEx(&mut status) != 0).then_some(status.total_phys)
+            (GlobalMemoryStatusEx(&mut status) != 0).then_some(HostMemory {
+                total_bytes: status.total_phys,
+                available_bytes: Some(status.avail_phys),
+            })
         }
     }
 
@@ -121,9 +137,18 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
-    pub fn host_memory_bytes() -> Option<u64> {
+    use super::HostMemory;
+
+    pub fn host_memory() -> Option<HostMemory> {
         let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
-        let line = meminfo.lines().find(|line| line.starts_with("MemTotal:"))?;
+        Some(HostMemory {
+            total_bytes: field_bytes(&meminfo, "MemTotal:")?,
+            available_bytes: field_bytes(&meminfo, "MemAvailable:"),
+        })
+    }
+
+    fn field_bytes(meminfo: &str, key: &str) -> Option<u64> {
+        let line = meminfo.lines().find(|line| line.starts_with(key))?;
         let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
         Some(kib * 1024)
     }

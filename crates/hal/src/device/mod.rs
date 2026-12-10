@@ -6,6 +6,7 @@ mod bandwidth;
 mod host;
 mod profile;
 
+pub(crate) use host::host_memory;
 pub use host::host_memory_bytes;
 #[cfg(windows)]
 pub use host::prefetch_readonly_rows;

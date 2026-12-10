@@ -20,6 +20,7 @@ pub const CUBLAS_STATUS_SUCCESS: cublasStatus_t = 0;
 pub const CUDA_R_32F: cudaDataType_t = 0;
 pub const CUDA_R_16F: cudaDataType_t = 2;
 pub const CUDA_R_16BF: cudaDataType_t = 14;
+pub const CUDA_R_8F_E4M3: cudaDataType_t = 28;
 
 pub const CUBLAS_OP_N: c_int = 0;
 pub const CUBLAS_OP_T: c_int = 1;
@@ -27,6 +28,9 @@ pub const CUBLAS_COMPUTE_32F: cublasComputeType_t = 68;
 
 pub const CUBLASLT_MATMUL_DESC_TRANSA: cublasLtMatmulDescAttributes_t = 3;
 pub const CUBLASLT_MATMUL_DESC_TRANSB: cublasLtMatmulDescAttributes_t = 4;
+pub const CUBLASLT_MATMUL_DESC_A_SCALE_POINTER: cublasLtMatmulDescAttributes_t = 17;
+pub const CUBLASLT_MATMUL_DESC_B_SCALE_POINTER: cublasLtMatmulDescAttributes_t = 18;
+pub const CUBLASLT_MATMUL_DESC_FAST_ACCUM: cublasLtMatmulDescAttributes_t = 25;
 pub const CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES: cublasLtMatmulPreferenceAttributes_t = 1;
 
 #[repr(C)]

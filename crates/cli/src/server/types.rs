@@ -146,6 +146,173 @@ pub struct ModelObject {
     pub object: &'static str,
     pub created: u64,
     pub owned_by: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ion_model::ModelKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub family: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<ion_model::ModelCapability>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub defaults: Option<ion_model::MediaDefaults>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loras: Vec<String>,
+    #[serde(default)]
+    pub active: bool,
+}
+
+#[derive(Deserialize)]
+pub struct SelectModelRequest {
+    pub model: String,
+}
+
+#[derive(Deserialize)]
+pub struct ImageGenerationApiRequest {
+    pub prompt: String,
+    #[serde(default)]
+    pub negative_prompt: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Optional base64-encoded PNG/JPEG/WebP input images for image editing.
+    #[serde(default)]
+    pub input_images: Vec<String>,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    #[serde(default)]
+    pub steps: Option<u32>,
+    #[serde(default)]
+    pub guidance_scale: Option<f32>,
+    #[serde(default)]
+    pub seed: Option<u64>,
+    #[serde(default)]
+    pub lora: Option<String>,
+    #[serde(default)]
+    pub lora_strength: Option<f32>,
+    #[serde(default)]
+    pub async_job: Option<bool>,
+}
+
+#[derive(Serialize)]
+pub struct ImageDataItem {
+    pub b64_json: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Serialize)]
+pub struct ImageGenerationApiResponse {
+    pub created: u64,
+    pub model: String,
+    pub seed: u64,
+    pub steps: u32,
+    pub elapsed_ms: u64,
+    pub artifact_id: String,
+    pub artifact_url: String,
+    pub data: Vec<ImageDataItem>,
+}
+
+#[derive(Deserialize)]
+pub struct VideoGenerationApiRequest {
+    pub prompt: String,
+    #[serde(default)]
+    pub negative_prompt: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub first_frame_b64: Option<String>,
+    #[serde(default)]
+    pub last_frame_b64: Option<String>,
+    #[serde(default)]
+    pub reference_images_b64: Vec<String>,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    #[serde(default)]
+    pub frames: Option<u32>,
+    #[serde(default)]
+    pub fps: Option<u32>,
+    #[serde(default)]
+    pub steps: Option<u32>,
+    #[serde(default)]
+    pub guidance_scale: Option<f32>,
+    #[serde(default)]
+    pub seed: Option<u64>,
+    #[serde(default)]
+    pub audio: Option<bool>,
+    #[serde(default)]
+    pub lora: Option<String>,
+    #[serde(default)]
+    pub lora_strength: Option<f32>,
+    #[serde(default)]
+    pub async_job: Option<bool>,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct VideoGenerationApiResponse {
+    pub created: u64,
+    pub model: String,
+    pub seed: u64,
+    pub steps: u32,
+    pub elapsed_ms: u64,
+    pub width: u32,
+    pub height: u32,
+    pub frames: u32,
+    pub fps: u32,
+    pub artifact_id: String,
+    pub artifact_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_artifact_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_artifact_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview_artifact_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview_artifact_url: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct JobAcceptedResponse {
+    pub job_id: String,
+    pub status: &'static str,
+    pub status_url: String,
+    pub events_url: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct JobStatusResponse {
+    pub job_id: String,
+    pub model_id: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress: Option<ion_engine::ProgressEvent>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifact_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifact_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_artifact_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_artifact_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview_artifact_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview_artifact_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frames: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fps: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
 }
 
 #[derive(Serialize)]

@@ -35,6 +35,14 @@ pub enum EngineError {
     },
     #[error("unknown sequence id {0}")]
     InvalidSequence(u64),
+    #[error("unknown model id `{0}`")]
+    UnknownModel(String),
+    #[error("model `{model}` does not support `{capability}`")]
+    UnsupportedCapability { model: String, capability: String },
+    #[error("invalid media request: {0}")]
+    InvalidMediaRequest(String),
+    #[error("generation cancelled")]
+    Cancelled,
     #[error("{what} is not implemented yet (lands in {milestone})")]
     Pending {
         what: &'static str,

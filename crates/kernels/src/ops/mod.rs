@@ -2,16 +2,23 @@
 
 mod deltanet;
 mod dflash;
+mod diffusion;
 mod elementwise;
 mod moe;
 mod qsa;
+mod quant_media;
 mod sample;
 mod speculative;
+mod vision;
 mod w3;
 pub use w3::w3_workspace_bytes;
 
 pub use deltanet::{GdnCommitLayer, GdnConvArgs, GdnDecodeArgs, GdnRecurrenceArgs};
 pub use dflash::DflashScalar;
+pub use diffusion::{
+    AdalnGateAddArgs, AdalnModulateArgs, AttentionMaskMode, DenseSdpaArgs, LayerNormArgs,
+    RopeTableArgs,
+};
 pub use elementwise::{
     DilatedConvArgs, GatedResidualMixArgs, GroupedRmsNormArgs, HyperConnAddArgs, HyperConnMixArgs,
     PleGatedValueArgs, RmsNormArgs, RmsNormHyperConnInArgs,
@@ -31,11 +38,73 @@ pub use speculative::{
     GdnRollbackArgs, MAX_TREE_CHECKPOINTS, MAX_TREE_NODES, MtpCombineArgs, PleGatherGpuArgs,
     TreeAcceptedPath, TreeMaskArgs, TreeVerifyMeta,
 };
+pub use vision::{Conv1dArgs, Conv3dArgs, GroupNorm3dArgs};
 
-use ion_hal::Module;
+use std::sync::Mutex;
 
+use ion_hal::{DevicePtr, DiscreteVramArena, MemoryBackend, Module, Region, Stream};
 use crate::error::Result;
 use crate::images;
+
+/// Reusable scratch buffers for Blackwell/Ada FP8 SageAttention (`head_dim = 128`).
+pub(crate) struct SageScratch {
+    _arena: DiscreteVramArena,
+    pub(crate) k_fp8: Region,
+    pub(crate) v_fp8_t: Region,
+    pub(crate) k_scales: Region,
+    pub(crate) k_mean: Region,
+    pub(crate) v_amax: Region,
+    pub(crate) cap_kv_tiles_total: usize,
+    pub(crate) cap_heads: usize,
+}
+
+impl SageScratch {
+    pub(crate) fn allocate(kv_heads: usize, num_tiles: usize) -> Result<Self> {
+        let kv_tiles_total = kv_heads.saturating_mul(num_tiles).max(1);
+        let k_fp8_bytes = kv_tiles_total.saturating_mul(4096);
+        let v_fp8_bytes = kv_tiles_total.saturating_mul(4096);
+        let k_scales_bytes = kv_tiles_total.saturating_mul(4).next_multiple_of(256);
+        let k_mean_bytes = kv_heads.saturating_mul(128 * 4).next_multiple_of(256);
+        let v_amax_bytes = kv_heads.saturating_mul(128 * 4).next_multiple_of(256);
+        let total = k_fp8_bytes
+            + v_fp8_bytes
+            + k_scales_bytes
+            + k_mean_bytes
+            + v_amax_bytes
+            + 4096;
+        let mut arena = DiscreteVramArena::new(total)?;
+        let k_fp8 = arena.reserve(k_fp8_bytes, 256)?;
+        let v_fp8_t = arena.reserve(v_fp8_bytes, 256)?;
+        let k_scales = arena.reserve(k_scales_bytes, 256)?;
+        let k_mean = arena.reserve(k_mean_bytes, 256)?;
+        let v_amax = arena.reserve(v_amax_bytes, 256)?;
+        Ok(Self {
+            _arena: arena,
+            k_fp8,
+            v_fp8_t,
+            k_scales,
+            k_mean,
+            v_amax,
+            cap_kv_tiles_total: kv_tiles_total,
+            cap_heads: kv_heads,
+        })
+    }
+
+    pub(crate) fn fits(&self, kv_heads: usize, num_tiles: usize) -> bool {
+        self.cap_heads >= kv_heads
+            && self.cap_kv_tiles_total >= kv_heads.saturating_mul(num_tiles)
+    }
+
+    pub(crate) fn ptrs(&self) -> (DevicePtr, DevicePtr, DevicePtr, DevicePtr, DevicePtr) {
+        (
+            self.k_fp8.device_ptr(),
+            self.v_fp8_t.device_ptr(),
+            self.k_scales.device_ptr(),
+            self.k_mean.device_ptr(),
+            self.v_amax.device_ptr(),
+        )
+    }
+}
 
 /// Loaded CUDA modules for the forward-pass kernels. Requires an active CUDA
 /// context for construction and every launch.
@@ -43,13 +112,17 @@ pub struct KernelOps {
     pub(crate) elementwise: Module,
     pub(crate) deltanet: Module,
     dflash: Module,
+    pub(crate) diffusion: Module,
     pub(crate) qsa: Module,
+    pub(crate) quant_media: Module,
     pub(crate) moe: Module,
     moe_iq: Module,
     w3: Option<w3::W3Kernels>,
     pub(crate) gemv: Module,
     pub(crate) sample: Module,
     pub(crate) speculative: Module,
+    pub(crate) vision: Module,
+    pub(crate) sage_scratch: Mutex<Option<SageScratch>>,
 }
 
 impl KernelOps {
@@ -58,14 +131,28 @@ impl KernelOps {
             elementwise: images::load_embedded("elementwise")?,
             deltanet: images::load_embedded("deltanet")?,
             dflash: images::load_embedded("dflash")?,
+            diffusion: images::load_embedded("diffusion")?,
             qsa: images::load_embedded("qsa")?,
+            quant_media: images::load_embedded("quant_media")?,
             moe: images::load_embedded("moe")?,
             w3: None,
             moe_iq: images::load_embedded("moe_iq")?,
             gemv: images::load_embedded("gemv")?,
             sample: images::load_embedded("sample")?,
             speculative: images::load_embedded("speculative")?,
+            vision: images::load_embedded("vision")?,
+            sage_scratch: Mutex::new(None),
         })
+    }
+
+    /// Synchronizes `stream` and releases transient attention scratch VRAM between stages.
+    pub fn release_scratch(&self, stream: &Stream) -> Result<()> {
+        let mut guard = self.sage_scratch.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_some() {
+            stream.synchronize()?;
+            *guard = None;
+        }
+        Ok(())
     }
 }
 

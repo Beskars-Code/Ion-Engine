@@ -15,6 +15,8 @@ pub enum KernelError {
     },
     #[error("invalid W3 launch: {0}")]
     InvalidW3(&'static str),
+    #[error("invalid media linear arguments: {0}")]
+    InvalidArgs(String),
     #[error("sanity kernel wrote {actual} at index {index}, expected {expected}")]
     SanityMismatch {
         index: usize,
