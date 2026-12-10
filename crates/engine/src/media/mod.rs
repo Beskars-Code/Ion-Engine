@@ -4,6 +4,7 @@
 pub mod codec;
 pub mod factory;
 pub mod flux2;
+pub mod ideogram46;
 pub mod minimax_h3;
 pub mod qwen3_vl;
 pub mod qwen_image21;

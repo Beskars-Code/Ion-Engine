@@ -15,9 +15,10 @@ pub mod tokenizer;
 
 pub use arch::{Architecture, FfnSpec, LayerSpec, MixerSpec, ModelConfig, WeightClass};
 pub use diffusion::{
-    Flux2TransformerConfig, Flux2VaeConfig, LoraAdapter, LoraLayer, LoraTargetMapping,
-    MiniMaxH3AudioVaeConfig, MiniMaxH3DiTConfig, MiniMaxH3VideoVaeConfig, Qwen3VlConfig,
-    Qwen3VlTextConfig, Qwen3VlVisionConfig, QwenImage21Config, QwenImage21VaeConfig,
+    Flux2TransformerConfig, Flux2VaeConfig, Ideogram46Config, LoraAdapter, LoraLayer,
+    LoraTargetMapping, MiniMaxH3AudioVaeConfig, MiniMaxH3DiTConfig, MiniMaxH3VideoVaeConfig,
+    Qwen3VlConfig, Qwen3VlTextConfig, Qwen3VlVisionConfig, QwenImage21Config,
+    QwenImage21VaeConfig,
 };
 pub use error::{ModelError, Result};
 pub use hf::{

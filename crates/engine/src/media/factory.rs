@@ -10,6 +10,7 @@ use ion_hal::Context;
 use ion_model::{ModelCapability, ModelKind, ModelManifest};
 
 use super::flux2::Flux2KleinPipeline;
+use super::ideogram46::Ideogram46Pipeline;
 use super::minimax_h3::MiniMaxH3Pipeline;
 use super::qwen_image21::{QwenImage21Pipeline, estimate_edit_prefix_kv_bytes};
 use super::{
@@ -253,8 +254,75 @@ impl MediaFamily for Flux2KleinFamily {
     }
 }
 
-static MEDIA_FAMILIES: &[&dyn MediaFamily] =
-    &[&QwenImage21Family, &MiniMaxH3Family, &Flux2KleinFamily];
+struct Ideogram46Family;
+
+impl MediaFamily for Ideogram46Family {
+    fn family(&self) -> &'static str {
+        "ideogram46"
+    }
+
+    fn diffusers_class_name(&self) -> Option<&'static str> {
+        Some("Ideogram46Pipeline")
+    }
+
+    fn normalize_manifest(&self, manifest: &mut ModelManifest) {
+        manifest.family = self.family().to_owned();
+        manifest.kind = ModelKind::Image;
+        if manifest.capabilities.is_empty() {
+            manifest.capabilities = vec![ModelCapability::TextToImage, ModelCapability::ImageEdit];
+        }
+    }
+
+    fn validate_manifest(&self, manifest: &ModelManifest) -> Result<()> {
+        require_weighted_component(manifest, "transformer")?;
+        require_weighted_component(manifest, "vae")?;
+        require_weighted_component(manifest, "text_encoder")?;
+        require_path_component(manifest, "tokenizer")?;
+        Ok(())
+    }
+
+    fn validate_image_input_headers(
+        &self,
+        dims: &[(u32, u32)],
+        _guidance_scale: f32,
+    ) -> Result<()> {
+        if dims.len() > MAX_IMAGE_INPUTS {
+            return Err(EngineError::InvalidMediaRequest(format!(
+                "at most {MAX_IMAGE_INPUTS} input reference images are supported"
+            )));
+        }
+        Ok(())
+    }
+
+    fn validate_image_request(&self, _manifest: &ModelManifest, req: &ImageRequest) -> Result<()> {
+        if req.width < 256 || req.height < 256 {
+            return Err(EngineError::InvalidMediaRequest(format!(
+                "Ideogram-4.6 output {}x{} requires each side >= 256",
+                req.width, req.height
+            )));
+        }
+        let dims: Vec<(u32, u32)> = req
+            .input_images
+            .iter()
+            .map(|img| (img.width, img.height))
+            .collect();
+        self.validate_image_input_headers(&dims, req.guidance_scale)
+    }
+
+    fn load(&self, manifest: &ModelManifest, ctx: &Arc<Context>) -> Result<Box<dyn MediaPipeline>> {
+        Ok(Box::new(Ideogram46Pipeline::open(
+            manifest.clone(),
+            Arc::clone(ctx),
+        )?))
+    }
+}
+
+static MEDIA_FAMILIES: &[&dyn MediaFamily] = &[
+    &QwenImage21Family,
+    &MiniMaxH3Family,
+    &Flux2KleinFamily,
+    &Ideogram46Family,
+];
 
 pub fn find_media_family(family_or_class: &str) -> Result<&'static dyn MediaFamily> {
     MEDIA_FAMILIES

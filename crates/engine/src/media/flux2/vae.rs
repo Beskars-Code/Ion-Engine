@@ -88,12 +88,19 @@ impl Flux2Vae {
         }
         let weights = WeightIndex::open_files(weight_paths)?;
         let patch_ch = cfg.patch_channels();
-        let bn_mean = read_host_f32_vec(&weights, "bn.running_mean", patch_ch)?;
-        let bn_var = read_host_f32_vec(&weights, "bn.running_var", patch_ch)?;
-        let bn_std = bn_var
-            .iter()
-            .map(|&v| (v.max(0.0) + cfg.batch_norm_eps).sqrt())
-            .collect();
+        let (bn_mean, bn_std) = if weights.contains("bn.running_mean")
+            && weights.contains("bn.running_var")
+        {
+            let mean = read_host_f32_vec(&weights, "bn.running_mean", patch_ch)?;
+            let var = read_host_f32_vec(&weights, "bn.running_var", patch_ch)?;
+            let std = var
+                .iter()
+                .map(|&v| (v.max(0.0) + cfg.batch_norm_eps).sqrt())
+                .collect();
+            (mean, std)
+        } else {
+            (vec![0.0f32; patch_ch], vec![1.0f32; patch_ch])
+        };
         Ok(Self {
             cfg,
             weights,
@@ -406,6 +413,319 @@ impl Flux2Vae {
             }
         }
         Ok(packed)
+    }
+
+    /// Encodes an RGBA8 image (`W x H`, divisible by 8) into raw unnormalized
+    /// `[latent_channels, H/8, W/8]` F32 latents (after `quant_conv`, skipping FLUX.2 BN/patchify).
+    /// Used by `Ideogram-4.6-dev` reference image conditioning.
+    pub fn encode_raw_32ch(
+        &self,
+        ops: &KernelOps,
+        linear: &MediaLinearRunner,
+        stream: &Stream,
+        img: &ImageBuffer,
+    ) -> Result<Vec<f32>> {
+        let scale = self.cfg.vae_scale_factor();
+        let lat_h = (img.height as usize) / scale;
+        let lat_w = (img.width as usize) / scale;
+        let tile_lat = VAE_TILE_PACKED * 2; // 128 -> 1024px
+        let ov_lat = VAE_TILE_OVERLAP * 2;  // 16 -> 128px
+        if lat_h <= tile_lat && lat_w <= tile_lat {
+            return self.encode_tile_raw_32ch(ops, linear, stream, img);
+        }
+        let full_w = img.width as usize;
+        let z_ch = self.cfg.latent_channels;
+        let stride = tile_lat - ov_lat;
+        let ys = tile_spans(lat_h, tile_lat, stride);
+        let xs = tile_spans(lat_w, tile_lat, stride);
+        let mut accum_lat = vec![0.0f32; z_ch * lat_h * lat_w];
+        let mut accum_w = vec![0.0f32; lat_h * lat_w];
+
+        for &(y0, y1) in &ys {
+            let th = y1 - y0;
+            let wy = feather_weights_1d(th, ov_lat, y0 > 0, y1 < lat_h);
+            let py0 = y0 * scale;
+            let tile_h_px = th * scale;
+            for &(x0, x1) in &xs {
+                let tw = x1 - x0;
+                let wx = feather_weights_1d(tw, ov_lat, x0 > 0, x1 < lat_w);
+                let px0 = x0 * scale;
+                let tile_w_px = tw * scale;
+                let mut tile_rgba = vec![0u8; tile_h_px * tile_w_px * 4];
+                for dy in 0..tile_h_px {
+                    let src_off = ((py0 + dy) * full_w + px0) * 4;
+                    let dst_off = dy * tile_w_px * 4;
+                    tile_rgba[dst_off..dst_off + tile_w_px * 4]
+                        .copy_from_slice(&img.rgba[src_off..src_off + tile_w_px * 4]);
+                }
+                let tile_img = ImageBuffer::new(tile_w_px as u32, tile_h_px as u32, tile_rgba)?;
+                let tile_lat_z = self.encode_tile_raw_32ch(ops, linear, stream, &tile_img)?;
+                for (dy, &fy) in wy.iter().enumerate() {
+                    let gy = y0 + dy;
+                    for (dx, &fx) in wx.iter().enumerate() {
+                        let gx = x0 + dx;
+                        let w = fy * fx;
+                        let g_idx = gy * lat_w + gx;
+                        let t_idx = dy * tw + dx;
+                        accum_w[g_idx] += w;
+                        for c in 0..z_ch {
+                            accum_lat[c * lat_h * lat_w + g_idx] +=
+                                tile_lat_z[c * th * tw + t_idx] * w;
+                        }
+                    }
+                }
+            }
+        }
+        let spatial = lat_h * lat_w;
+        for (p, &w_sum) in accum_w.iter().enumerate() {
+            let inv = if w_sum > 1e-6 { 1.0 / w_sum } else { 0.0 };
+            for c in 0..z_ch {
+                accum_lat[c * spatial + p] *= inv;
+            }
+        }
+        Ok(accum_lat)
+    }
+
+    fn encode_tile_raw_32ch(
+        &self,
+        ops: &KernelOps,
+        linear: &MediaLinearRunner,
+        stream: &Stream,
+        img: &ImageBuffer,
+    ) -> Result<Vec<f32>> {
+        let mut cur_h = img.height as usize;
+        let mut cur_w = img.width as usize;
+        let input_rgb = rgba_to_rgb_chw_f32(img);
+        let mut x = GpuBuffer::from_f32(&input_rgb)?;
+        let mut ch = self.cfg.in_channels;
+
+        let first_ch = self.cfg.block_out_channels[0];
+        x = self.conv2d(
+            ops, linear, stream, &x, "encoder.conv_in", ch, first_ch, cur_h, cur_w, cur_h, cur_w,
+            3, 1, 1,
+        )?;
+        ch = first_ch;
+
+        let num_stages = self.cfg.block_out_channels.len();
+        for (stage, &out_ch) in self.cfg.block_out_channels.iter().enumerate() {
+            for r in 0..self.cfg.layers_per_block {
+                let prefix = format!("encoder.down_blocks.{stage}.resnets.{r}");
+                let in_c = if r == 0 { ch } else { out_ch };
+                x = self.resblock(ops, linear, stream, &x, &prefix, in_c, out_ch, cur_h, cur_w)?;
+            }
+            ch = out_ch;
+            if stage + 1 < num_stages {
+                let nh = cur_h / 2;
+                let nw = cur_w / 2;
+                let ds = format!("encoder.down_blocks.{stage}.downsamplers.0.conv");
+                x = self.conv2d(
+                    ops, linear, stream, &x, &ds, ch, ch, cur_h, cur_w, nh, nw, 3, 2, 0,
+                )?;
+                cur_h = nh;
+                cur_w = nw;
+            }
+        }
+
+        x = self.resblock(
+            ops, linear, stream, &x, "encoder.mid_block.resnets.0", ch, ch, cur_h, cur_w,
+        )?;
+        if self.cfg.mid_block_add_attention {
+            x = self.mid_attention(
+                ops, linear, stream, &x, "encoder.mid_block.attentions.0", ch, cur_h, cur_w,
+            )?;
+        }
+        x = self.resblock(
+            ops, linear, stream, &x, "encoder.mid_block.resnets.1", ch, ch, cur_h, cur_w,
+        )?;
+
+        x = self.groupnorm(ops, stream, &x, "encoder.conv_norm_out", ch, cur_h, cur_w, true)?;
+        let z2 = self.cfg.latent_channels * 2;
+        x = self.conv2d(
+            ops, linear, stream, &x, "encoder.conv_out", ch, z2, cur_h, cur_w, cur_h, cur_w, 3, 1,
+            1,
+        )?;
+        if self.cfg.use_quant_conv {
+            x = self.conv2d(
+                ops, linear, stream, &x, "quant_conv", z2, z2, cur_h, cur_w, cur_h, cur_w, 1, 1, 0,
+            )?;
+        }
+        stream.synchronize()?;
+        let moments = x.read_f32(z2 * cur_h * cur_w)?;
+        Ok(moments[..self.cfg.latent_channels * cur_h * cur_w].to_vec())
+    }
+
+    /// Decodes raw `[latent_channels, lat_h, lat_w]` F32 latents (after caller-applied
+    /// unpatching and denormalization) into an RGBA8 image (`lat_w*8 x lat_h*8`).
+    /// Used by `Ideogram-4.6-dev`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_raw_32ch(
+        &self,
+        ops: &KernelOps,
+        linear: &MediaLinearRunner,
+        stream: &Stream,
+        z_32ch: &[f32],
+        lat_h: usize,
+        lat_w: usize,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<ImageBuffer> {
+        let tile_lat = VAE_TILE_PACKED * 2; // 128 -> 1024px
+        let ov_lat = VAE_TILE_OVERLAP * 2;  // 16 -> 128px
+        if lat_h <= tile_lat && lat_w <= tile_lat {
+            check_cancelled(cancel)?;
+            return self.decode_tile_raw_32ch(ops, linear, stream, z_32ch, lat_h, lat_w);
+        }
+        let scale = self.cfg.vae_scale_factor();
+        let out_h = lat_h * scale;
+        let out_w = lat_w * scale;
+        let stride = tile_lat - ov_lat;
+        let overlap_px = ov_lat * scale;
+        let ys = tile_spans(lat_h, tile_lat, stride);
+        let xs = tile_spans(lat_w, tile_lat, stride);
+
+        let mut accum_rgba = vec![0.0f32; out_h * out_w * 4];
+        let mut accum_w = vec![0.0f32; out_h * out_w];
+
+        for &(y0, y1) in &ys {
+            let th = y1 - y0;
+            let tile_h_px = th * scale;
+            let wy = feather_weights_1d(tile_h_px, overlap_px, y0 > 0, y1 < lat_h);
+            for &(x0, x1) in &xs {
+                check_cancelled(cancel)?;
+                let tw = x1 - x0;
+                let tile_w_px = tw * scale;
+                let wx = feather_weights_1d(tile_w_px, overlap_px, x0 > 0, x1 < lat_w);
+
+                let tile_z = slice_latent_tile(
+                    z_32ch,
+                    self.cfg.latent_channels,
+                    lat_h,
+                    lat_w,
+                    y0,
+                    y1,
+                    x0,
+                    x1,
+                );
+                let tile_img = self.decode_tile_raw_32ch(ops, linear, stream, &tile_z, th, tw)?;
+                let py0 = y0 * scale;
+                let px0 = x0 * scale;
+                for (dy, &fy) in wy.iter().enumerate() {
+                    let gy = py0 + dy;
+                    for (dx, &fx) in wx.iter().enumerate() {
+                        let gx = px0 + dx;
+                        let w = fy * fx;
+                        let src = (dy * tile_w_px + dx) * 4;
+                        let dst_px = gy * out_w + gx;
+                        let dst = dst_px * 4;
+                        accum_w[dst_px] += w;
+                        for c in 0..3 {
+                            accum_rgba[dst + c] += (tile_img.rgba[src + c] as f32) * w;
+                        }
+                    }
+                }
+            }
+        }
+        let mut rgba = vec![255u8; out_h * out_w * 4];
+        for (p, &w_sum) in accum_w.iter().enumerate() {
+            let inv = if w_sum > 1e-6 { 1.0 / w_sum } else { 0.0 };
+            let base = p * 4;
+            for c in 0..3 {
+                rgba[base + c] = (accum_rgba[base + c] * inv).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        ImageBuffer::new(out_w as u32, out_h as u32, rgba)
+    }
+
+    fn decode_tile_raw_32ch(
+        &self,
+        ops: &KernelOps,
+        linear: &MediaLinearRunner,
+        stream: &Stream,
+        z_32ch: &[f32],
+        lat_h: usize,
+        lat_w: usize,
+    ) -> Result<ImageBuffer> {
+        let mut cur_h = lat_h;
+        let mut cur_w = lat_w;
+        let mut ch = self.cfg.latent_channels;
+        let mut x = GpuBuffer::from_f32(z_32ch)?;
+
+        if self.cfg.use_post_quant_conv {
+            x = self.conv2d(
+                ops, linear, stream, &x, "post_quant_conv", ch, ch, cur_h, cur_w, cur_h, cur_w, 1,
+                1, 0,
+            )?;
+        }
+
+        let rev_channels: Vec<usize> = self.cfg.block_out_channels.iter().copied().rev().collect();
+        let top_ch = rev_channels[0];
+        x = self.conv2d(
+            ops, linear, stream, &x, "decoder.conv_in", ch, top_ch, cur_h, cur_w, cur_h, cur_w, 3,
+            1, 1,
+        )?;
+        ch = top_ch;
+
+        x = self.resblock(
+            ops, linear, stream, &x, "decoder.mid_block.resnets.0", ch, ch, cur_h, cur_w,
+        )?;
+        if self.cfg.mid_block_add_attention {
+            x = self.mid_attention(
+                ops, linear, stream, &x, "decoder.mid_block.attentions.0", ch, cur_h, cur_w,
+            )?;
+        }
+        x = self.resblock(
+            ops, linear, stream, &x, "decoder.mid_block.resnets.1", ch, ch, cur_h, cur_w,
+        )?;
+
+        let num_stages = rev_channels.len();
+        let resnets_per_up = self.cfg.layers_per_block + 1;
+        for (stage, &out_ch) in rev_channels.iter().enumerate() {
+            for r in 0..resnets_per_up {
+                let prefix = format!("decoder.up_blocks.{stage}.resnets.{r}");
+                let in_c = if r == 0 { ch } else { out_ch };
+                x = self.resblock(ops, linear, stream, &x, &prefix, in_c, out_ch, cur_h, cur_w)?;
+            }
+            ch = out_ch;
+            if stage + 1 < num_stages {
+                let nh = cur_h * 2;
+                let nw = cur_w * 2;
+                let up = GpuBuffer::alloc(ch * nh * nw * 4)?;
+                unsafe {
+                    ops.upsample_nearest_3d_f32(
+                        stream, x.ptr(), up.ptr(), ch as u32, 1, cur_h as u32, cur_w as u32, 1, 2,
+                        2,
+                    )?;
+                }
+                stream.synchronize()?;
+                cur_h = nh;
+                cur_w = nw;
+                let us = format!("decoder.up_blocks.{stage}.upsamplers.0.conv");
+                x = self.conv2d(
+                    ops, linear, stream, &up, &us, ch, ch, cur_h, cur_w, cur_h, cur_w, 3, 1, 1,
+                )?;
+            }
+        }
+
+        x = self.groupnorm(ops, stream, &x, "decoder.conv_norm_out", ch, cur_h, cur_w, true)?;
+        x = self.conv2d(
+            ops,
+            linear,
+            stream,
+            &x,
+            "decoder.conv_out",
+            ch,
+            self.cfg.out_channels,
+            cur_h,
+            cur_w,
+            cur_h,
+            cur_w,
+            3,
+            1,
+            1,
+        )?;
+
+        stream.synchronize()?;
+        let rgb_chw = x.read_f32(self.cfg.out_channels * cur_h * cur_w)?;
+        rgb_chw_f32_to_rgba(&rgb_chw, cur_w, cur_h)
     }
 
     /// Decodes BN-normalized packed `[128, lh, lw]` F32 latents into an RGBA8 image

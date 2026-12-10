@@ -401,6 +401,29 @@ impl KernelOps {
         {
             return Ok(());
         }
+        if args.head_dim == 256 {
+            let func = self.diffusion.function(c"ion_flash_attn_mma_d256_bf16")?;
+            let mut params = [
+                (&raw mut q).cast::<c_void>(),
+                (&raw mut k).cast::<c_void>(),
+                (&raw mut v).cast::<c_void>(),
+                (&raw mut out).cast::<c_void>(),
+                (&raw mut ql).cast::<c_void>(),
+                (&raw mut kvl).cast::<c_void>(),
+                (&raw mut qh).cast::<c_void>(),
+                (&raw mut kvh).cast::<c_void>(),
+                (&raw mut scale).cast::<c_void>(),
+                (&raw mut mode).cast::<c_void>(),
+                (&raw mut aux).cast::<c_void>(),
+            ];
+            let cfg = LaunchConfig {
+                grid: [args.q_len.div_ceil(64), args.q_heads, 1],
+                block: [128, 1, 1],
+                shared_mem_bytes: 0,
+            };
+            unsafe { func.launch(stream, cfg, &mut params)? };
+            return Ok(());
+        }
         if args.head_dim == 128 || args.head_dim == 64 {
             let sym = if args.head_dim == 128 {
                 c"ion_flash_attn_mma_d128_bf16"
