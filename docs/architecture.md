@@ -13,12 +13,12 @@ cli --> engine --> model --> kernels --> hal --> CUDA Driver API, cuBLASLt
 
 | Crate | Job | Public surface | Never does |
 | --- | --- | --- | --- |
-| `hal` | Owns every call into the CUDA driver | `Context`, `DeviceProfile`, `MemoryBackend` + three arenas, `Stream`, `Event`, `GraphCapture`/`CudaGraph`, `Module`/`Function`, `CublasLt`, `host_memory_bytes`, raw `ffi` | Know about models or kernels |
+| `hal` | Owns every call into the CUDA driver | `Context`, `DeviceProfile`, `MemoryBackend` + three arenas, `Stream`, `Event`, `GraphCapture`/`CudaGraph`, `Module`/`Function`, `CublasLt`, `host_memory_bytes`, `HardwareMonitor` (NVML and OS counters, every sensor optional), raw `ffi` | Know about models or kernels |
 | `kernels` | Custom CUDA code and linear-layer dispatch | `LinearBackend`, `MediaLinearRunner`, `WeightFormat`, `backend_for`, embedded fatbins, `KernelOps`, autotune schema | Decide placement or batching |
 | `model` | What a checkpoint is | `Model::open`, `ModelManifest`, `discover_models`, `WeightIndex`, `SafetensorsFile`, `Architecture`, `LoraAdapter`, `QuantScheme` | Touch the GPU |
 | `engine` | How the model runs here | `HardwarePlanner`, `ExecutionPlan`, `DecodeStrategy`, `Scheduler`, `HybridCacheManager`, `MediaFamily`, `MediaPipeline`, `FlowMatchEulerScheduler`, `ModelRegistry`, `ResidencyManager`, `WorkflowGraph` | Parse HTTP or draw UI |
 | `cli` | The `ion` binary | `info`, `serve` (multi-model selector for text, image, video), `chat` (TUI), `image`, `video`, `ui`, `bench`, `verify` | Contain engine logic |
-| `ui` | The `ion-ui` Zed GPUI desktop studio | Single-window dark studio (`docs/design.md`), model selector bar, image attachment, output preview/chaining | Load GPU weights directly |
+| `ui` | The `ion-ui` Zed GPUI desktop studio | Single-window dark app (`docs/design.md`): a sidebar (views, media history, hardware gauges) beside the Chat, Image and Video creation views (markdown chat thread, output stage, composer with model picker, image attachment and output chaining) and the Monitor page (hardware charts, model table, engine internals, request log) over one `TelemetryStore` | Load GPU weights directly, or measure hardware itself |
 
 ### The CUDA boundary (`hal`)
 
@@ -116,7 +116,7 @@ This is the `HybridCacheManager` contract in `engine/src/cache.rs`.
 
 ### Client-server CLI workflow (`ion serve`, `ion chat`, `ion bench`)
 
-- **`ion serve <model>`** hosts OpenAI-compatible `GET /v1/models`, `POST /v1/chat/completions` (streaming SSE with final `usage` and non-streaming JSON), `GET /health`, and `GET /v1/status` (live `ServerStatusSnapshot`: active batch, KV pool free/total pages, prefix cache hits and tokens saved, VRAM and pinned host RAM, tiered expert cache hit rate/promotions/PCIe traffic, and MTP speculative acceptance).
+- **`ion serve <model>`** hosts OpenAI-compatible `GET /v1/models`, `POST /v1/chat/completions` (streaming SSE with final `usage` and non-streaming JSON), `GET /health`, and `GET /v1/status` (live `ServerStatusSnapshot`: active batch, KV pool free/total pages, prefix cache hits and tokens saved, VRAM and pinned host RAM, tiered expert cache hit rate/promotions/PCIe traffic, and MTP speculative acceptance). `GET /v1/telemetry` adds what one model's engine cannot know: the machine (`hal::HardwareMonitor`: GPU utilization, VRAM, temperature, power and fan through NVML loaded at runtime, host CPU and RAM, the server's own CPU and RSS), every catalog model's state, VRAM, load time and last throughput, the last 50 requests from any client, and token counters that keep growing across model switches. A sensor that cannot be read is `null`, and a missing NVML only removes the `gpu` object; telemetry never fails a request.
 - **`ion chat`** connects to a running `ion serve` instance (`--url`, default `http://127.0.0.1:8080`) and opens a `ratatui` terminal UI with the live telemetry panel always visible by default, streaming responses, `Esc` cancellation, and slash commands (`/bench`, `/reset`, `/system`, `/temp`, `/max-tokens`, `/quit`), plus `--prompt` one-shot streaming mode.
 - **`ion bench`** runs an autonomous chat benchmark loop (`cold-short`, `prefix-cold`, `prefix-warm`, `multi-turn-3x`, and concurrent burst `c<=N`) against a running `ion serve` instance when `<model>` is omitted, or runs the direct offline GPU roofline benchmark when `<model>` is provided.
 

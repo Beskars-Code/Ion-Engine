@@ -102,6 +102,8 @@ pub struct TextInputConfig {
     pub min_lines: usize,
     pub max_lines: usize,
     pub tab_index: isize,
+    /// Draws the input's own padding, fill and focus border. Off when a card around it does.
+    pub framed: bool,
 }
 
 impl Default for TextInputConfig {
@@ -116,6 +118,7 @@ impl Default for TextInputConfig {
             min_lines: 1,
             max_lines: 5,
             tab_index: 0,
+            framed: true,
         }
     }
 }
@@ -172,10 +175,6 @@ impl TextInput {
 
     pub fn text(&self) -> &str {
         &self.content
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.content.is_empty()
     }
 
     pub fn set_text(&mut self, value: impl Into<String>, cx: &mut Context<Self>) {
@@ -1086,7 +1085,7 @@ impl Element for TextElement {
 
         let mut selections = Vec::new();
         if !is_placeholder && !selected_range.is_empty() {
-            let sel_color = rgba(0x22d3ee45);
+            let sel_color = rgba(0xff174445);
             for para in &paragraphs {
                 collect_selection_quads(
                     para,
@@ -1178,22 +1177,11 @@ impl Element for TextElement {
 
 impl Render for TextInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let focused = self.focus_handle.is_focused(window);
         let mut container = div()
             .w_full()
             .key_context("TextInput")
             .track_focus(&self.focus_handle)
             .cursor(CursorStyle::IBeam)
-            .px_3()
-            .py_2()
-            .rounded_sm()
-            .bg(theme::input_bg())
-            .border_1()
-            .border_color(if focused {
-                theme::accent()
-            } else {
-                theme::border()
-            })
             .text_size(px(self.config.font_size_px))
             .line_height(px(self.config.line_height_px))
             .on_action(cx.listener(Self::on_backspace))
@@ -1231,6 +1219,20 @@ impl Render for TextInput {
 
         if self.config.monospace {
             container = container.font_family(theme::mono_font());
+        }
+        if self.config.framed {
+            let edge = if self.focus_handle.is_focused(window) {
+                theme::accent()
+            } else {
+                theme::border()
+            };
+            container = container
+                .px_3()
+                .py_2()
+                .rounded_sm()
+                .bg(theme::input_bg())
+                .border_1()
+                .border_color(edge);
         }
         container.child(TextElement { input: cx.entity() })
     }

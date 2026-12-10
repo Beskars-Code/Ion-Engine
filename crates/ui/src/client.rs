@@ -12,6 +12,13 @@ use ion_model::{MediaDefaults, ModelCapability, ModelKind};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::telemetry::TelemetrySnapshot;
+
+/// Generation requests may hold the socket for minutes between bytes.
+const GENERATION_READ_TIMEOUT: Duration = Duration::from_secs(600);
+/// A telemetry poll that takes longer than this counts as a dropped link.
+const TELEMETRY_READ_TIMEOUT: Duration = Duration::from_secs(3);
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct ServedModel {
     pub id: String,
@@ -55,25 +62,58 @@ impl ServedModel {
     }
 }
 
+/// The media job the server is running right now.
 #[derive(Clone, Debug, Default, Deserialize)]
+pub struct ActiveJob {
+    pub job_id: String,
+    #[serde(default)]
+    pub stage: String,
+    #[serde(default)]
+    pub step: u32,
+    #[serde(default)]
+    pub total_steps: u32,
+}
+
+/// Engine status from `GET /v1/status`. Counters are zero unless a text model is resident.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
 pub struct ServedStatus {
     pub model_id: String,
-    #[serde(default)]
     pub model_kind: Option<ModelKind>,
-    #[serde(default)]
     pub capabilities: Vec<ModelCapability>,
-    #[serde(default)]
+    pub active_job: Option<ActiveJob>,
     pub architecture: String,
-    #[serde(default)]
     pub weight_format: String,
-    #[serde(default)]
     pub device_name: String,
-    #[serde(default)]
     pub device_sm: String,
-    #[serde(default)]
+    pub max_context: u64,
+    pub max_batch: u64,
+    pub speculation_depth: u32,
+    pub total_experts: u64,
+    pub resident_experts: u64,
     pub vram_used_bytes: u64,
-    #[serde(default)]
     pub vram_total_bytes: u64,
+    pub host_pinned_bytes: u64,
+    pub requests_total: u64,
+    pub active_requests: u64,
+    pub active_batch_size: u64,
+    pub prompt_tokens_total: u64,
+    pub generated_tokens_total: u64,
+    pub prefix_cache_hits_total: u64,
+    pub prefix_cache_tokens_saved_total: u64,
+    pub total_kv_blocks: u64,
+    pub free_kv_blocks: u64,
+    pub last_ttft_ms: f64,
+    pub last_decode_tok_s: f64,
+    pub expert_hits: u64,
+    pub expert_misses: u64,
+    pub expert_promotions: u64,
+    pub expert_zero_copy_fallbacks: u64,
+    pub expert_pcie_bytes: u64,
+    pub spec_steps: u64,
+    pub spec_drafted_tokens: u64,
+    pub spec_accepted_tokens: u64,
+    pub spec_emitted_tokens: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -186,6 +226,12 @@ impl StudioClient {
 
     pub fn status(&self) -> anyhow::Result<ServedStatus> {
         let val = self.get_json("/v1/status")?;
+        Ok(serde_json::from_value(val)?)
+    }
+
+    /// Hardware, engine, per-model and request telemetry in one read-only call.
+    pub fn telemetry(&self) -> anyhow::Result<TelemetrySnapshot> {
+        let val = self.get_json_within("/v1/telemetry", TELEMETRY_READ_TIMEOUT)?;
         Ok(serde_json::from_value(val)?)
     }
 
@@ -498,20 +544,35 @@ impl StudioClient {
     }
 
     fn connect(&self) -> anyhow::Result<TcpStream> {
+        self.connect_within(GENERATION_READ_TIMEOUT)
+    }
+
+    fn connect_within(&self, read_timeout: Duration) -> anyhow::Result<TcpStream> {
         let stream = TcpStream::connect(&self.addr)
             .with_context(|| format!("connect to {}", self.base_url))?;
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(600)));
+        let _ = stream.set_read_timeout(Some(read_timeout));
         Ok(stream)
     }
 
     fn get_json(&self, path: &str) -> anyhow::Result<Value> {
-        let mut stream = self.connect()?;
+        self.get_json_within(path, GENERATION_READ_TIMEOUT)
+    }
+
+    fn get_json_within(&self, path: &str, read_timeout: Duration) -> anyhow::Result<Value> {
+        let mut stream = self.connect_within(read_timeout)?;
         let req = format!(
-            "GET {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+            "GET {path} HTTP/1.1
+Host: {}
+Connection: close
+
+",
             self.host
         );
         stream.write_all(req.as_bytes())?;
         let (status, payload) = read_response(stream)?;
+        if status == 404 {
+            bail!("this server has no {path} (update `ion serve`)");
+        }
         let val: Value = serde_json::from_slice(&payload)?;
         if status >= 400 {
             bail!(

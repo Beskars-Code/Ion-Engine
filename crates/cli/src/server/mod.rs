@@ -6,6 +6,7 @@ mod media_handlers;
 mod reasoning;
 pub use reasoning::ReasoningEffort;
 mod metrics;
+mod telemetry;
 mod types;
 mod worker;
 
@@ -46,6 +47,7 @@ pub fn run_server(
             .route("/v1/models/select", post(media_handlers::select_model))
             .route("/v1/models/unload", post(media_handlers::unload_model))
             .route("/v1/status", get(media_handlers::status))
+            .route("/v1/telemetry", get(media_handlers::telemetry))
             .route("/v1/chat/completions", post(media_handlers::chat_completions))
             .route("/v1/completions", post(media_handlers::completions))
             .route("/v1/images/generations", post(media_handlers::image_generations))

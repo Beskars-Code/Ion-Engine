@@ -18,6 +18,7 @@ gpui = "0.2.2"
 image.workspace = true
 ion-engine.workspace = true
 ion-model.workspace = true
+pulldown-cmark = { version = "0.13", default-features = false }
 rfd = "0.15"
 serde.workspace = true
 serde_json.workspace = true

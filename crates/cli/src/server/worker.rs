@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
 use super::metrics::ServerMetrics;
+use super::telemetry::{Outcome, Recorder, RequestRecord};
 use crate::RuntimeArgs;
 use crate::report::print_session;
 use crate::session::Session;
@@ -139,6 +140,7 @@ impl WorkerHandle {
         public_model_id: String,
         ordinal: usize,
         runtime_args: RuntimeArgs,
+        recorder: Recorder,
     ) -> anyhow::Result<Self> {
         let (job_tx, job_rx) = mpsc::channel(MAX_INFLIGHT_REQUESTS);
         let permits = Arc::new(Semaphore::new(MAX_INFLIGHT_REQUESTS));
@@ -151,15 +153,9 @@ impl WorkerHandle {
         let handle = thread::Builder::new()
             .name("ion-gpu-worker".to_owned())
             .spawn(move || {
-                run_worker_thread(
-                    spec,
-                    model_id_bg,
-                    ordinal,
-                    runtime_args,
-                    worker_metrics,
-                    ready_tx,
-                    job_rx,
-                );
+                // The model opens here: the worker thread owns its GPU context.
+                let startup = init_worker(&spec, &model_id_bg, ordinal, runtime_args, recorder);
+                run_worker_thread(startup, worker_metrics, ready_tx, job_rx);
             })?;
 
         let startup = ready_rx
@@ -234,7 +230,24 @@ struct WorkerState {
     max_context: usize,
     total_kv_blocks: usize,
     status: Arc<RwLock<ServerStatusSnapshot>>,
+    model_id: String,
+    recorder: Recorder,
     _context: ion_hal::Context,
+}
+
+impl WorkerState {
+    fn record_aborted(&self, job: &LiveJob, outcome: Outcome, error: Option<String>) {
+        self.recorder.record(
+            &self.model_id,
+            RequestRecord::text_aborted(
+                job.started_at,
+                job.prompt_tokens.len() as u64,
+                u64::from(job.generated),
+                outcome,
+                error,
+            ),
+        );
+    }
 }
 
 struct LiveJob {
@@ -369,6 +382,7 @@ fn init_worker(
     public_model_id: &str,
     ordinal: usize,
     runtime_args: RuntimeArgs,
+    recorder: Recorder,
 ) -> anyhow::Result<WorkerState> {
     let session = Session::open(spec, ordinal, &runtime_args)?;
     print_session(&session);
@@ -437,20 +451,19 @@ fn init_worker(
         max_context,
         total_kv_blocks,
         status: Arc::new(RwLock::new(initial_status)),
+        model_id: public_model_id.to_owned(),
+        recorder,
         _context: context,
     })
 }
 
 fn run_worker_thread(
-    spec: String,
-    public_model_id: String,
-    ordinal: usize,
-    runtime_args: RuntimeArgs,
+    startup: anyhow::Result<WorkerState>,
     metrics: Arc<ServerMetrics>,
     ready_tx: oneshot::Sender<anyhow::Result<WorkerStartup>>,
     mut job_rx: mpsc::Receiver<QueuedJob>,
 ) {
-    let mut state = match init_worker(&spec, &public_model_id, ordinal, runtime_args) {
+    let mut state = match startup {
         Ok(state) => {
             sync_telemetry(&state, &metrics);
             let _ = ready_tx.send(Ok(WorkerStartup {
@@ -490,10 +503,11 @@ fn run_worker_thread(
             if started.elapsed() >= SHUTDOWN_DRAIN_TIMEOUT {
                 // Bounded shutdown drain: release GPU allocations even if a stalled
                 // HTTP reader stopped consuming buffered response events.
-                for (id, _) in live_jobs.drain() {
+                for (id, job) in live_jobs.drain() {
                     state.scheduler.cancel(id, &mut state.cache);
                     state.strategy.release_sequence(id);
                     metrics.request_aborted();
+                    state.record_aborted(&job, Outcome::Cancelled, None);
                 }
                 draining.clear();
                 break;
@@ -565,8 +579,10 @@ fn flush_and_cancel_disconnected(
     for id in disconnected {
         state.scheduler.cancel(id, &mut state.cache);
         state.strategy.release_sequence(id);
-        live_jobs.remove(&id);
         metrics.request_aborted();
+        if let Some(job) = live_jobs.remove(&id) {
+            state.record_aborted(&job, Outcome::Cancelled, None);
+        }
     }
 }
 
@@ -604,6 +620,7 @@ fn admit_and_register(
             state.strategy.release_sequence(id);
             if let Some(mut job) = live_jobs.remove(&id) {
                 metrics.request_aborted();
+                state.record_aborted(&job, Outcome::Failed, Some(err.to_string()));
                 job.send_terminal(StreamEvent::Failed(err.to_string()));
                 job.finish_into(draining);
             }
@@ -626,13 +643,13 @@ fn execute_scheduled_batch(
         }
     };
     if !batch.prefill.is_empty() {
-        metrics.record_prefill(
-            batch
-                .prefill
-                .iter()
-                .map(|chunk| chunk.tokens.len() as u64)
-                .sum(),
-        );
+        let prefilled = batch
+            .prefill
+            .iter()
+            .map(|chunk| chunk.tokens.len() as u64)
+            .sum();
+        metrics.record_prefill(prefilled);
+        state.recorder.tokens_prefilled(prefilled);
     }
     snapshot_prefill_boundaries(state, live_jobs, batch);
     let mut to_close = dispatch_emitted_tokens(state, live_jobs, &step_out.tokens);
@@ -706,6 +723,7 @@ fn fail_batch(
         state.strategy.release_sequence(id);
         if let Some(mut job) = live_jobs.remove(&id) {
             metrics.request_aborted();
+            state.record_aborted(&job, Outcome::Failed, Some(msg.to_owned()));
             job.send_terminal(StreamEvent::Failed(msg.to_owned()));
             job.finish_into(draining);
         }
@@ -765,6 +783,7 @@ fn dispatch_emitted_tokens(
                 break;
             }
             job.generated += 1;
+            state.recorder.tokens_decoded(1);
             let skip_special = !state.preserve_special_tokens.contains(&tok);
             let piece =
                 state
@@ -822,6 +841,7 @@ fn finalize_closed_jobs(
         };
         if job.disconnected || job.event_tx.is_closed() {
             metrics.request_aborted();
+            state.record_aborted(&job, Outcome::Cancelled, None);
             continue;
         }
         let mut finish_reason = job.finish_reason.unwrap_or("length");
@@ -851,6 +871,16 @@ fn finalize_closed_jobs(
         let prompt_len = job.prompt_tokens.len() as u32;
         let cached_prompt_tokens = job.cached_prompt_tokens;
         let generated = job.generated;
+        state.recorder.record(
+            &state.model_id,
+            RequestRecord::text_ok(
+                job.started_at,
+                u64::from(prompt_len),
+                u64::from(generated),
+                ttft_secs,
+                decode_secs,
+            ),
+        );
         job.send_terminal(StreamEvent::Finished {
             prompt_tokens: prompt_len,
             cached_prompt_tokens,
@@ -902,11 +932,17 @@ fn submit_job(
     queued: QueuedJob,
 ) {
     let QueuedJob { job, permit } = queued;
+    let prompt_len = job.prompt_tokens.len();
+    let unstarted = |outcome, error| {
+        RequestRecord::text_aborted(Instant::now(), prompt_len as u64, 0, outcome, error)
+    };
     if job.event_tx.is_closed() {
         metrics.request_aborted();
+        state
+            .recorder
+            .record(&state.model_id, unstarted(Outcome::Cancelled, None));
         return;
     }
-    let prompt_len = job.prompt_tokens.len();
     let max_new_tokens = job
         .max_tokens
         .min(state.max_context.saturating_sub(prompt_len) as u32);
@@ -925,6 +961,10 @@ fn submit_job(
             });
         }
         metrics.request_finished(prompt_len as u64, 0, 0.0, 0.0);
+        state.recorder.record(
+            &state.model_id,
+            RequestRecord::text_ok(Instant::now(), prompt_len as u64, 0, 0.0, 0.0),
+        );
         return;
     }
 
@@ -939,6 +979,10 @@ fn submit_job(
     };
     if let Err(err) = state.scheduler.submit(request) {
         metrics.request_aborted();
+        state.recorder.record(
+            &state.model_id,
+            unstarted(Outcome::Failed, Some(err.to_string())),
+        );
         let ev = StreamEvent::Failed(err.to_string());
         if let Err(mpsc::error::TrySendError::Full(item)) = job.event_tx.try_send(ev) {
             draining.push(DrainingJob {

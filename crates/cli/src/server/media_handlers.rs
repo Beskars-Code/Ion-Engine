@@ -23,6 +23,7 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use super::handlers;
 use super::hub::{HubError, ServerHub, is_terminal_status};
+use super::telemetry::TelemetrySnapshot;
 use super::types::{
     ChatCompletionRequest, CompletionRequest, ErrorDetail, ErrorEnvelope,
     ImageGenerationApiRequest, JobAcceptedResponse, ModelListResponse, ModelObject,
@@ -59,6 +60,10 @@ pub async fn list_models(State(hub): State<ServerHub>) -> Json<ModelListResponse
 
 pub async fn status(State(hub): State<ServerHub>) -> Json<ServerStatusSnapshot> {
     Json(hub.status_snapshot())
+}
+
+pub async fn telemetry(State(hub): State<ServerHub>) -> Json<TelemetrySnapshot> {
+    Json(hub.telemetry_snapshot())
 }
 
 pub async fn select_model(

@@ -15,6 +15,7 @@ mod memory;
 mod module;
 mod nvrtc;
 mod stream;
+mod telemetry;
 
 pub use context::Context;
 pub use cublaslt::CublasLt;
@@ -30,3 +31,4 @@ pub use memory::{
 pub use module::{Function, LaunchConfig, Module};
 pub use nvrtc::{compile_ptx, nvrtc_available};
 pub use stream::{Event, Stream};
+pub use telemetry::{GpuSample, HardwareMonitor, HardwareSample, HostSample};

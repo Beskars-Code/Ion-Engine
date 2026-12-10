@@ -18,6 +18,7 @@ use ion_hal::{Context, DeviceProfile};
 use ion_model::{ModelKind, ModelManifest};
 use tokio::sync::{Notify, OwnedRwLockReadGuard, RwLockWriteGuard, broadcast, mpsc, oneshot};
 
+use super::telemetry::{RequestRecord, Telemetry, TelemetrySnapshot};
 use super::types::{
     ImageDataItem, ImageGenerationApiResponse, JobStatusResponse, VideoGenerationApiResponse,
 };
@@ -442,6 +443,7 @@ struct HubInner {
     media_worker: MediaWorker,
     jobs: Mutex<JobStore>,
     artifacts: Mutex<ArtifactStore>,
+    telemetry: Telemetry,
 }
 
 impl ServerHub {
@@ -479,6 +481,7 @@ impl ServerHub {
                 media_worker,
                 jobs: Mutex::new(JobStore::new()),
                 artifacts: Mutex::new(ArtifactStore::new()),
+                telemetry: Telemetry::new(ordinal),
             }),
         };
 
@@ -614,23 +617,45 @@ impl ServerHub {
         // Release any resident text worker or media pipeline before loading the target.
         self.unload_residency_locked().await?;
 
-        // 3. Bring up the requested target model and publish active_state only on success.
+        let load_started = self.inner.telemetry.load_started(&manifest.id);
+        let loaded = self.load_target(manifest).await;
+        let recorder = self.inner.telemetry.recorder();
+        match &loaded {
+            Ok(weight_format) => {
+                // A media pipeline reads its weights inside its first job, so activating
+                // it here says nothing about how long the model takes to load.
+                let weights_load =
+                    (manifest.kind == ModelKind::Text).then(|| load_started.elapsed());
+                recorder.load_finished(&manifest.id, weights_load, weight_format.clone());
+            }
+            Err(_) => recorder.load_failed(&manifest.id),
+        }
+        loaded?;
+        Ok(manifest.clone())
+    }
+
+    /// Brings up `manifest` on the freed GPU and publishes `active_state` only on
+    /// success. Returns the weight format a text engine reports.
+    async fn load_target(&self, manifest: &ModelManifest) -> Result<Option<String>, HubError> {
         match manifest.kind {
             ModelKind::Text => {
                 let path = manifest.root.display().to_string();
                 let public_id = manifest.id.clone();
                 let ordinal = self.inner.ordinal;
                 let args = self.inner.runtime_args.clone();
+                let recorder = self.inner.telemetry.recorder().clone();
                 let worker = tokio::task::spawn_blocking(move || {
-                    WorkerHandle::spawn(path, public_id, ordinal, args)
+                    WorkerHandle::spawn(path, public_id, ordinal, args, recorder)
                 })
                 .await
                 .map_err(|e| HubError::Internal(format!("spawn text worker failed: {e}")))?
                 .map_err(|e| HubError::Internal(e.to_string()))?;
+                let weight_format = worker.status_snapshot().weight_format;
                 let mut st = self.inner.active_state.write().unwrap();
                 st.model_id = Some(manifest.id.clone());
                 st.text_worker = Some(worker);
                 st.media_vram_bytes = 0;
+                Ok(Some(weight_format))
             }
             ModelKind::Image | ModelKind::Video => {
                 let vram = self
@@ -643,9 +668,9 @@ impl ServerHub {
                 st.model_id = Some(manifest.id.clone());
                 st.text_worker = None;
                 st.media_vram_bytes = vram;
+                Ok(None)
             }
         }
-        Ok(manifest.clone())
     }
 
     /// Acquires the resident text [`WorkerHandle`] together with a shared
@@ -722,6 +747,14 @@ impl ServerHub {
         }
     }
 
+    /// Live telemetry for `GET /v1/telemetry`. Never waits on `residency_gate`,
+    /// so it answers during loads and generations.
+    pub fn telemetry_snapshot(&self) -> TelemetrySnapshot {
+        self.inner
+            .telemetry
+            .snapshot(&self.inner.registry, self.status_snapshot())
+    }
+
     pub fn render_metrics(&self) -> String {
         let st = self.inner.active_state.read().unwrap();
         if let Some(worker) = st.text_worker.as_ref() {
@@ -791,7 +824,8 @@ impl ServerHub {
                 let mut cancelled = entry.status.clone();
                 cancelled.status = "cancelled".to_owned();
                 cancelled.error = Some("generation cancelled".to_owned());
-                let evicted = store.mark_terminal(job_id, cancelled.clone(), Vec::new());
+                let evicted =
+                    self.finish_job_entry(&mut store, job_id, cancelled.clone(), Vec::new());
                 (cancelled, evicted)
             } else {
                 (entry.status.clone(), Vec::new())
@@ -878,6 +912,28 @@ impl ServerHub {
         Ok((id, cancel, notify, slot_guard))
     }
 
+    /// Moves a job to its terminal status and records it as a finished request
+    /// the one time that transition happens.
+    fn finish_job_entry(
+        &self,
+        store: &mut JobStore,
+        job_id: &str,
+        final_status: JobStatusResponse,
+        artifact_ids: Vec<String>,
+    ) -> Vec<String> {
+        let record = store.map.get(job_id).and_then(|entry| {
+            let kind = self.inner.registry.get(&final_status.model_id).ok()?.kind;
+            RequestRecord::media(kind, &entry.status, &final_status)
+        });
+        if let Some(record) = record {
+            self.inner
+                .telemetry
+                .recorder()
+                .record(&final_status.model_id, record);
+        }
+        store.mark_terminal(job_id, final_status, artifact_ids)
+    }
+
     fn emit_switching_progress(&self, job_id: &str, model_id: &str) {
         let ev = ProgressEvent {
             stage: ProgressStage::Switching,
@@ -958,14 +1014,14 @@ impl ServerHub {
                     let mut next = existing.status.clone();
                     next.status = "cancelled".to_owned();
                     next.error = Some("generation cancelled".to_owned());
-                    store.mark_terminal(job_id, next, Vec::new())
+                    self.finish_job_entry(&mut store, job_id, next, Vec::new())
                 } else {
                     Vec::new()
                 };
                 evicted.extend(artifact_ids);
                 (false, evicted)
             } else {
-                let evicted = store.mark_terminal(job_id, final_status, artifact_ids);
+                let evicted = self.finish_job_entry(&mut store, job_id, final_status, artifact_ids);
                 (true, evicted)
             }
         };
@@ -994,7 +1050,7 @@ impl ServerHub {
                     "failed".to_owned()
                 };
                 next.error = Some(err);
-                store.mark_terminal(job_id, next, Vec::new())
+                self.finish_job_entry(&mut store, job_id, next, Vec::new())
             } else {
                 Vec::new()
             }

@@ -2,12 +2,17 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod charts;
 mod client;
 mod draft;
 mod launcher;
+mod markdown;
 mod media;
+mod monitor;
+mod telemetry;
 mod text_input;
 mod theme;
+mod ui;
 mod viz;
 mod workflow;
 
@@ -21,6 +26,10 @@ use gpui::{
 use crate::app::IonStudioApp;
 use crate::client::StudioClient;
 use crate::launcher::ManagedServer;
+
+/// The smallest window in which the sidebar, the composer and its model menu all fit.
+const MIN_WIDTH: f32 = 900.0;
+const MIN_HEIGHT: f32 = 620.0;
 
 #[derive(Parser)]
 #[command(name = "ion-ui", version, about = "Zed GPUI desktop studio for Ion-Engine")]
@@ -76,6 +85,7 @@ fn main() -> anyhow::Result<()> {
         let bounds = Bounds::centered(None, size(px(1400.0), px(880.0)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(MIN_WIDTH), px(MIN_HEIGHT))),
             titlebar: Some(TitlebarOptions {
                 title: Some("Ion Studio".into()),
                 ..Default::default()
