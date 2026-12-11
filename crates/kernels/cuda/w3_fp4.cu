@@ -7,6 +7,19 @@ static __device__ __forceinline__ int route_for(unsigned token, unsigned low, un
     return bits ? int(token * 8 + __ffs(bits) - 1) : -1;
 }
 
+template <bool GateUp>
+static __device__ __forceinline__ bool skip_fp4_route(
+    unsigned expert, unsigned route, __nv_bfloat16* result
+) {
+    if (expert != 0xFFFFFFFFu) return false;
+    if constexpr (GateUp) {
+        if (threadIdx.x < 16u) {
+            result[route * 1024u + blockIdx.x * 16u + threadIdx.x] = __float2bfloat16_rn(0.0f);
+        }
+    }
+    return true;
+}
+
 template <bool GateUp, bool V2>
 static __device__ __forceinline__ void routed(const unsigned long long *data, const unsigned *x,
                                               const unsigned *xs, const float *xt,
@@ -16,6 +29,7 @@ static __device__ __forceinline__ void routed(const unsigned long long *data, co
     unsigned leader = blockIdx.y, lane = threadIdx.x % 32, slice = threadIdx.x / 32,
              warps = blockDim.x / 32;
     unsigned expert = ids[leader];
+    if (skip_fp4_route<GateUp>(expert, leader, result)) return;
     unsigned low = __ballot_sync(0xffffffff, ids[lane] == expert);
     unsigned high = __ballot_sync(0xffffffff, ids[lane + 32] == expert);
     if ((low ? __ffs(low) - 1 : 32 + __ffs(high) - 1) != leader)
@@ -95,6 +109,7 @@ static __device__ __forceinline__ void routed_m16(const unsigned long long *__re
     const unsigned slice = threadIdx.x >> 5;
     const unsigned warps = blockDim.x >> 5;
     const unsigned expert = ids[leader];
+    if (skip_fp4_route<GateUp>(expert, leader, result)) return;
     const unsigned m0 = __ballot_sync(0xffffffffu, ids[lane] == expert);
     const unsigned m1 = __ballot_sync(0xffffffffu, ids[lane + 32u] == expert);
     const unsigned m2 = __ballot_sync(0xffffffffu, ids[lane + 64u] == expert);
@@ -232,6 +247,7 @@ static __device__ __forceinline__ void routed_w2(const unsigned long long *data,
     unsigned leader = blockIdx.y, lane = threadIdx.x % 32, slice = threadIdx.x / 32,
              warps = blockDim.x / 32;
     unsigned expert = ids[leader];
+    if (skip_fp4_route<GateUp>(expert, leader, result)) return;
     unsigned low = __ballot_sync(0xffffffff, ids[lane] == expert);
     unsigned high = __ballot_sync(0xffffffff, ids[lane + 32] == expert);
     if ((low ? __ffs(low) - 1 : 32 + __ffs(high) - 1) != leader)
@@ -305,6 +321,7 @@ static __device__ __forceinline__ void routed_w2_m16(const unsigned long long *_
     const unsigned slice = threadIdx.x >> 5;
     const unsigned warps = blockDim.x >> 5;
     const unsigned expert = ids[leader];
+    if (skip_fp4_route<GateUp>(expert, leader, result)) return;
     const unsigned m0 = __ballot_sync(0xffffffffu, ids[lane] == expert);
     const unsigned m1 = __ballot_sync(0xffffffffu, ids[lane + 32u] == expert);
     const unsigned m2 = __ballot_sync(0xffffffffu, ids[lane + 64u] == expert);
@@ -840,6 +857,7 @@ static __device__ __forceinline__ void routed_ns(const unsigned long long *__res
     const unsigned leader = blockIdx.y, lane = threadIdx.x & 31u, slice = threadIdx.x >> 5,
                    warps = blockDim.x >> 5;
     const unsigned expert = ids[leader];
+    if (skip_fp4_route<GateUp>(expert, leader, result)) return;
     const unsigned low = __ballot_sync(0xffffffffu, ids[lane] == expert);
     const unsigned high = __ballot_sync(0xffffffffu, ids[lane + 32u] == expert);
     if ((low ? __ffs(low) - 1u : 32u + __ffs(high) - 1u) != leader)
@@ -947,6 +965,7 @@ static __device__ __forceinline__ void routed_ns_m16(const unsigned long long *_
     const unsigned leader = blockIdx.y, lane = threadIdx.x & 31u, slice = threadIdx.x >> 5,
                    warps = blockDim.x >> 5;
     const unsigned expert = ids[leader];
+    if (skip_fp4_route<GateUp>(expert, leader, result)) return;
     const unsigned m0 = __ballot_sync(0xffffffffu, ids[lane] == expert);
     const unsigned m1 = __ballot_sync(0xffffffffu, ids[lane + 32u] == expert);
     const unsigned m2 = __ballot_sync(0xffffffffu, ids[lane + 64u] == expert);

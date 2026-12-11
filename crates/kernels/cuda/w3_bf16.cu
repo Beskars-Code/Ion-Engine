@@ -52,12 +52,24 @@ __device__ __forceinline__ float w3_dot(const unsigned *bank, unsigned row,
     return sum;
 }
 
+static __device__ __forceinline__ bool skip_bf16_route(
+    unsigned expert, unsigned row, __nv_bfloat16* activation
+) {
+    if (expert != 0xFFFFFFFFu) return false;
+    if ((threadIdx.x & 31u) == 0u) {
+        activation[blockIdx.y * 512u + row] = __float2bfloat16_rn(0.0f);
+    }
+    return true;
+}
+
 template <bool V2>
 static __device__ __forceinline__ void project_gate16(const unsigned long long *experts,
                                                       const unsigned *ids, const __nv_bfloat16 *x,
                                                       __nv_bfloat16 *out) {
     const unsigned route = blockIdx.y, row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
-    const auto *bank = reinterpret_cast<const unsigned *>(experts[ids[route]]);
+    const unsigned expert = ids[route];
+    if (skip_bf16_route(expert, row, out)) return;
+    const auto *bank = reinterpret_cast<const unsigned *>(experts[expert]);
     x += (route / 8) * 2048;
     float g = w3_dot<V2, 2048, 512>(bank, row, x),
           u = w3_dot<V2, 2048, 512>(bank + 409600 / 4, row, x);
@@ -73,7 +85,9 @@ static __device__ __forceinline__ void project_down16(const unsigned long long *
                                                       const unsigned *ids, const __nv_bfloat16 *x,
                                                       __nv_bfloat16 *out) {
     const unsigned route = blockIdx.y, row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
-    const auto *bank = reinterpret_cast<const unsigned *>(experts[ids[route]]);
+    const unsigned expert = ids[route];
+    if (expert == 0xFFFFFFFFu) return;
+    const auto *bank = reinterpret_cast<const unsigned *>(experts[expert]);
     const float sum = w3_dot<V2, 512, 2048>(bank, row, x + route * 512);
     if (threadIdx.x % 32 == 0)
         out[route * 2048 + row] = __float2bfloat16_rn(sum);
@@ -121,7 +135,9 @@ extern "C" __global__ void w3_down16(ARGS) { project_down16<false>(experts, ids,
 extern "C" __global__ void w3_down16_v2(ARGS) { project_down16<true>(experts, ids, x, out); }
 extern "C" __global__ void w2_gate16(ARGS) {
     const unsigned route = blockIdx.y, row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
-    const auto *bank = reinterpret_cast<const unsigned *>(experts[ids[route]]);
+    const unsigned expert = ids[route];
+    if (skip_bf16_route(expert, row, out)) return;
+    const auto *bank = reinterpret_cast<const unsigned *>(experts[expert]);
     x += (route / 8) * 2048;
     float g = w2_dot<2048, 512>(bank, row, x),
           u = w2_dot<2048, 512>(bank + 278528 / 4, row, x);
@@ -133,7 +149,9 @@ extern "C" __global__ void w2_gate16(ARGS) {
 }
 extern "C" __global__ void w2_down16(ARGS) {
     const unsigned route = blockIdx.y, row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
-    const auto *bank = reinterpret_cast<const unsigned *>(experts[ids[route]]);
+    const unsigned expert = ids[route];
+    if (expert == 0xFFFFFFFFu) return;
+    const auto *bank = reinterpret_cast<const unsigned *>(experts[expert]);
     const float sum = w2_dot<512, 2048>(bank, row, x + route * 512);
     if (threadIdx.x % 32 == 0)
         out[route * 2048 + row] = __float2bfloat16_rn(sum);
@@ -236,6 +254,7 @@ extern "C" __global__ void wns_gate16(const unsigned long long *experts,
                                       const __nv_bfloat16 *x, __nv_bfloat16 *out) {
     const unsigned route = blockIdx.y, row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
     const unsigned exp = ids[route];
+    if (skip_bf16_route(exp, row, out)) return;
     const unsigned s = splits[exp];
     const auto *bank = reinterpret_cast<const unsigned *>(experts[exp]);
     const unsigned side_u32 = 69632u + s * 4096u;
@@ -254,6 +273,7 @@ extern "C" __global__ void wns_down16(const unsigned long long *experts,
                                       const __nv_bfloat16 *x, __nv_bfloat16 *out) {
     const unsigned route = blockIdx.y, row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
     const unsigned exp = ids[route];
+    if (exp == 0xFFFFFFFFu) return;
     const unsigned s = splits[exp];
     const auto *bank = reinterpret_cast<const unsigned *>(experts[exp]);
     const float sum = wns_down_dot(bank, s, row, x + route * 512, 1.f / 512.f);
@@ -294,6 +314,7 @@ extern "C" __global__ void wns_v3_gate16(const unsigned long long *experts,
                                          __nv_bfloat16 *out) {
     const unsigned route = blockIdx.y, row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
     const unsigned exp = ids[route];
+    if (skip_bf16_route(exp, row, out)) return;
     const unsigned s_gate = splits[2u * exp];
     const unsigned s_up = splits[2u * exp + 1u];
     const float sc_gate = bank_scales[2u * exp];
@@ -318,6 +339,7 @@ extern "C" __global__ void wns_v3_down16(const unsigned long long *experts,
                                          __nv_bfloat16 *out) {
     const unsigned route = blockIdx.y, row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
     const unsigned exp = ids[route];
+    if (exp == 0xFFFFFFFFu) return;
     const unsigned s_dn = splits[exp];
     const float sc_dn = bank_scales[exp];
     const auto *bank = reinterpret_cast<const unsigned *>(experts[exp]);

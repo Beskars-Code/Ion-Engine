@@ -150,11 +150,10 @@ extern "C" __global__ void ion_moe_route_warp_thresh(
     if (lane == 0) {
         const uint32_t keep_min = min(min_experts, topk);
         const float cutoff = weights[0] * threshold;
-        const uint32_t primary = ids[0];
         float surviving_sum = 0.0f;
         for (uint32_t k = 0; k < topk; ++k) {
             if (k >= keep_min && weights[k] < cutoff) {
-                ids[k] = primary;
+                ids[k] = 0xFFFFFFFFu;
                 weights[k] = 0.0f;
             } else {
                 surviving_sum += weights[k];
@@ -343,6 +342,11 @@ extern "C" __global__ void ion_moe_grouped_gate_up_swiglu_bf16(
     if (row >= inter || k_slot >= topk || tok >= tokens) return;
 
     uint32_t expert_id = topk_ids[static_cast<uint64_t>(tok) * topk + k_slot];
+    if (expert_id == 0xFFFFFFFFu) {
+        if (lane == 0u) exp_act[(static_cast<uint64_t>(tok) * topk + k_slot) * inter + row] =
+            __float2bfloat16(0.0f);
+        return;
+    }
     const __nv_bfloat16* w_gu = reinterpret_cast<const __nv_bfloat16*>(expert_gate_up_ptrs[expert_id]);
     const __nv_bfloat16* x_row = x_norm + static_cast<uint64_t>(tok) * hidden;
 
@@ -386,6 +390,7 @@ extern "C" __global__ void ion_moe_grouped_down_accum_bf16(
     for (uint32_t k_slot = 0u; k_slot < topk; ++k_slot) {
         uint64_t route_idx = static_cast<uint64_t>(tok) * topk + k_slot;
         uint32_t expert_id = topk_ids[route_idx];
+        if (expert_id == 0xFFFFFFFFu) continue;
         float weight = topk_weights[route_idx];
         const __nv_bfloat16* w_down = reinterpret_cast<const __nv_bfloat16*>(expert_down_ptrs[expert_id]);
         const __nv_bfloat16* w_row = w_down + static_cast<uint64_t>(h_row) * inter;
@@ -631,6 +636,11 @@ extern "C" __global__ void ion_moe_grouped_gate_up_swiglu_quant(
     if (row >= inter) return;
 
     uint32_t expert_id = topk_ids[static_cast<uint64_t>(tok) * topk + k_slot];
+    if (expert_id == 0xFFFFFFFFu) {
+        if (lane == 0u) exp_act[(static_cast<uint64_t>(tok) * topk + k_slot) * inter + row] =
+            __float2bfloat16(0.0f);
+        return;
+    }
     uint64_t data_addr = expert_data_ptrs[expert_id];
     uint64_t scale_addr = expert_scale_ptrs ? expert_scale_ptrs[expert_id] : 0ull;
     uint64_t meta_addr = expert_meta_ptrs ? expert_meta_ptrs[expert_id] : 0ull;
@@ -705,6 +715,7 @@ extern "C" __global__ void ion_moe_grouped_down_accum_quant(
     for (uint32_t k_slot = 0u; k_slot < topk; ++k_slot) {
         uint64_t route_idx = static_cast<uint64_t>(tok) * topk + k_slot;
         uint32_t expert_id = topk_ids[route_idx];
+        if (expert_id == 0xFFFFFFFFu) continue;
         float weight = topk_weights[route_idx];
         uint64_t data_addr = expert_data_ptrs[expert_id];
         uint64_t scale_addr = expert_scale_ptrs ? expert_scale_ptrs[expert_id] : 0ull;
@@ -1227,13 +1238,19 @@ __device__ __forceinline__ void verify_nvfp4_rows(
 ) {
     const unsigned leader = blockIdx.y;
     const unsigned lane = threadIdx.x & 31;
+    const unsigned row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
     const unsigned expert = ids[leader];
+    if (expert == 0xFFFFFFFFu) {
+        if constexpr (GateUp) {
+            if (lane == 0u) output[leader * output_dim + row] = __float2bfloat16(0.0f);
+        }
+        return;
+    }
     unsigned lower = __ballot_sync(0xffffffffu, lane < route_count && ids[lane] == expert);
     unsigned upper = __ballot_sync(0xffffffffu, lane + 32 < route_count && ids[lane + 32] == expert);
     const unsigned first = lower ? __ffs(lower) - 1 : 32 + __ffs(upper) - 1;
     if (first != leader) return;
 
-    const unsigned row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
     constexpr unsigned groups = K / 16, rounds = groups / 32;
     const uint2* packed = reinterpret_cast<const uint2*>(data_ptrs[expert]) + row * groups + lane;
     const uint8_t* scales = reinterpret_cast<const uint8_t*>(scale_ptrs[expert]) + row * groups + lane;

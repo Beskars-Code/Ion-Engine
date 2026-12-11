@@ -37,7 +37,7 @@ use super::scratch::{
     kv_row_and_scale_bytes,
 };
 use super::state::{
-    MtpKvPool, PagedKvLayer, PagedKvPool, RecurrentSnapshot, SequenceState,
+    MtpKvPool, PagedKvLayer, PagedKvPool, PinnedU32Upload, RecurrentSnapshot, SequenceState,
     SpeculativeRollbackRing, StateMemoryLayout,
 };
 use super::weights::{
@@ -300,6 +300,13 @@ struct DecodeInputStaging {
     in_flight: bool,
 }
 
+enum PrefillOutput {
+    State,
+    LastLogits,
+    AllHidden,
+    AllLogits,
+}
+
 impl DecodeInputStaging {
     fn new() -> Result<Self> {
         let meta_size = size_of::<ion_kernels::ops::TreeVerifyMeta>().next_multiple_of(PLE_ALIGN);
@@ -504,6 +511,8 @@ pub struct Qwen4Runtime {
     /// Per-step GDN snapshot ring for M5 speculative verification rollback.
     spec_ring: Option<SpeculativeRollbackRing>,
     ple_ring: Option<PleAsyncRing>,
+    prefill_inputs: [PinnedU32Upload; 2],
+    prefill_input_index: usize,
     decode_inputs: DecodeInputStaging,
     graphs: DecodeGraphCache,
     max_context: usize,
@@ -601,7 +610,12 @@ impl Qwen4Runtime {
             let start = slot_idx * pages_per_seq;
             let default_blocks: Vec<u32> =
                 (start..start + pages_per_seq).map(|b| b as u32).collect();
-            slot.set_kv_blocks(&default_blocks, total_kv_blocks, kv_pool.hot_vram_blocks())?;
+            slot.set_kv_blocks(
+                &default_blocks,
+                total_kv_blocks,
+                kv_pool.hot_vram_blocks(),
+                &stream,
+            )?;
         }
 
         let spec_ring = if state_mem.effective_spec_depth > 0 {
@@ -661,6 +675,11 @@ impl Qwen4Runtime {
             snapshots,
             spec_ring,
             ple_ring,
+            prefill_inputs: [
+                PinnedU32Upload::new(scratch_tokens)?,
+                PinnedU32Upload::new(scratch_tokens)?,
+            ],
+            prefill_input_index: 0,
             decode_inputs,
             graphs: DecodeGraphCache::default(),
             max_context,
@@ -880,6 +899,7 @@ impl Qwen4Runtime {
             &default_blocks,
             self.kv_pool.total_blocks(),
             self.kv_pool.hot_vram_blocks(),
+            &self.stream,
         )?;
         self.last_logits_rows = 0;
         self.seq_draw_counter = 0;
@@ -908,6 +928,7 @@ impl Qwen4Runtime {
             &default_blocks,
             self.kv_pool.total_blocks(),
             self.kv_pool.hot_vram_blocks(),
+            &self.stream,
         )?;
         self.slot_draw_counters[slot] = 0;
         self.slot_map.insert(id, slot);
@@ -925,6 +946,7 @@ impl Qwen4Runtime {
             &raw,
             self.kv_pool.total_blocks(),
             self.kv_pool.hot_vram_blocks(),
+            &self.stream,
         )
     }
 
@@ -1045,6 +1067,13 @@ impl Qwen4Runtime {
             .iter()
             .map(RecurrentSnapshot::pinned_host_used_bytes)
             .sum();
+        let kv_upload_bytes: usize = self
+            .slots
+            .iter()
+            .map(SequenceState::pinned_upload_bytes)
+            .sum();
+        let prefill_upload_bytes: usize =
+            self.prefill_inputs.iter().map(PinnedU32Upload::bytes).sum();
         self.weights.pinned_used_bytes()
             + self
                 .dflash
@@ -1056,6 +1085,8 @@ impl Qwen4Runtime {
                 .map_or(0, TieredExpertCache::host_pinned_bytes)
             + self.kv_pool.pinned_host_used_bytes()
             + host_snap_bytes
+            + kv_upload_bytes
+            + prefill_upload_bytes
             + self.ple_ring.as_ref().map_or(0, PleAsyncRing::used_bytes)
             + self.decode_inputs.used_bytes()
     }
@@ -1153,7 +1184,7 @@ impl Qwen4Runtime {
 
     /// Runs a forward pass over `tokens` on slot 0, leaving logits in device memory.
     pub fn forward_tokens(&mut self, tokens: &[u32]) -> Result<()> {
-        self.forward_tokens_slot(0, tokens)
+        self.forward_tokens_slot(0, tokens, PrefillOutput::LastLogits)
     }
 
     /// Runs a forward pass over `tokens` on the slot owned by `id`.
@@ -1162,18 +1193,37 @@ impl Qwen4Runtime {
             .slot_map
             .get(&id)
             .ok_or(EngineError::InvalidSequence(id.0))?;
-        self.forward_tokens_slot(slot, tokens)
+        self.forward_tokens_slot(slot, tokens, PrefillOutput::LastLogits)
     }
 
-    fn forward_tokens_slot(&mut self, slot: usize, tokens: &[u32]) -> Result<()> {
+    pub(crate) fn forward_prefill_state_seq(
+        &mut self,
+        id: SequenceId,
+        tokens: &[u32],
+    ) -> Result<()> {
+        let slot = *self
+            .slot_map
+            .get(&id)
+            .ok_or(EngineError::InvalidSequence(id.0))?;
+        self.forward_tokens_slot(slot, tokens, PrefillOutput::State)
+    }
+
+    fn forward_tokens_slot(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+        last_output: PrefillOutput,
+    ) -> Result<()> {
         if tokens.is_empty() {
             return Ok(());
         }
         self.validate_input_tokens_slot(slot, tokens)?;
-        for chunk in tokens.chunks(self.scratch.max_tokens) {
-            self.forward_chunk_slot(slot, chunk, None, None)?;
+        let mut chunks = tokens.chunks(self.scratch.max_tokens);
+        let last = chunks.next_back().expect("nonempty tokens");
+        for chunk in chunks {
+            self.forward_prefill_chunk(slot, chunk, PrefillOutput::State, None, None)?;
         }
-        Ok(())
+        self.forward_prefill_chunk(slot, last, last_output, None, None)
     }
 
     /// Runs a forward pass over `tokens` on slot 0 and invokes `sink` after each
@@ -1217,6 +1267,7 @@ impl Qwen4Runtime {
                 .qsa_kv_stage
                 .as_ref()
                 .map(|_| self.kv_precision);
+            self.prefill_inputs = [PinnedU32Upload::new(rows)?, PinnedU32Upload::new(rows)?];
             self.scratch =
                 ForwardScratch::new(&self.config, rows, self.max_context, rows, stage_prec)?;
             if let Some(df) = &mut self.dflash {
@@ -1279,7 +1330,7 @@ impl Qwen4Runtime {
 
     /// Prefills `prompt` on slot 0 and samples the first generated token.
     pub fn prefill_and_sample(&mut self, prompt: &[u32], params: &SamplingParams) -> Result<u32> {
-        self.forward_tokens_slot(0, prompt)?;
+        self.forward_tokens_slot(0, prompt, PrefillOutput::LastLogits)?;
         self.sample_next(params)
     }
 
@@ -1294,7 +1345,7 @@ impl Qwen4Runtime {
             .slot_map
             .get(&id)
             .ok_or(EngineError::InvalidSequence(id.0))?;
-        self.forward_tokens_slot(slot, prompt)?;
+        self.forward_tokens_slot(slot, prompt, PrefillOutput::LastLogits)?;
         if self.last_logits_rows == 0 {
             return Err(EngineError::NoLogitsAvailable);
         }
@@ -3163,7 +3214,8 @@ impl Qwen4Runtime {
                                     block_size: indexer.block_tokens,
                                     kv_row_bytes: kv_row,
                                     scale_row_bytes: sc_row,
-                                    max_unique_blocks: batch_sel_stride,
+                                    max_unique_blocks: batch_sel_stride
+                                        .min(stage.max_unique_blocks),
                                 },
                             )?;
                             (
@@ -3499,6 +3551,32 @@ impl Qwen4Runtime {
         &mut self,
         slot: usize,
         tokens: &[u32],
+        capture: Option<&mut Vec<CapturedTensor>>,
+        moe_capture: Option<MoeCaptureCallback<'_>>,
+    ) -> Result<()> {
+        let output = if capture.is_some() {
+            PrefillOutput::AllLogits
+        } else {
+            PrefillOutput::AllHidden
+        };
+        self.forward_prefill_chunk(slot, tokens, output, capture, moe_capture)
+    }
+
+    fn upload_prefill_inputs(&mut self, tokens: &[u32]) -> Result<()> {
+        self.prefill_inputs[self.prefill_input_index].copy_to(
+            tokens,
+            &self.scratch.token_ids,
+            &self.stream,
+        )?;
+        self.prefill_input_index ^= 1;
+        Ok(())
+    }
+
+    fn forward_prefill_chunk(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+        output: PrefillOutput,
         mut capture: Option<&mut Vec<CapturedTensor>>,
         mut moe_capture: Option<MoeCaptureCallback<'_>>,
     ) -> Result<()> {
@@ -3509,10 +3587,8 @@ impl Qwen4Runtime {
         let start_pos = self.slots[slot].pos();
         self.prepare_tiered_step_prefill(t >= 4)?;
 
-        let token_bytes: Vec<u8> = tokens.iter().flat_map(|id| id.to_le_bytes()).collect();
-        self.scratch
-            .token_ids
-            .write_from_host_on_stream(&token_bytes, &self.stream)?;
+        self.last_logits_rows = 0;
+        self.upload_prefill_inputs(tokens)?;
         self.slots[slot].token_history.extend_from_slice(tokens);
 
         // SAFETY: `tokens` were validated against `vocab_size` and `t <= scratch.max_tokens`.
@@ -3578,15 +3654,23 @@ impl Qwen4Runtime {
         self.mark_tiered_step_logged(t)?;
         self.commit_dflash(slot, start_pos, 0, t)?;
 
-        run_final_norm(
-            &self.ops,
-            &self.linear,
-            &self.stream,
-            &self.weights.final_norm,
-            &self.scratch,
-            &self.config,
-            t,
-        )?;
+        let (norm_rows, logits_rows) = match output {
+            PrefillOutput::State => (0, 0),
+            PrefillOutput::LastLogits => (1, 1),
+            PrefillOutput::AllHidden => (t, 1),
+            PrefillOutput::AllLogits => (t, t),
+        };
+        if norm_rows > 0 {
+            run_final_norm_rows(
+                &self.ops,
+                &self.linear,
+                &self.stream,
+                &self.weights.final_norm,
+                &self.scratch,
+                &self.config,
+                t - norm_rows..t,
+            )?;
+        }
         if let Some(sink) = moe_capture {
             let fn_bytes_len = t * h as usize * 2;
             let mut fn_buf = vec![0u8; fn_bytes_len];
@@ -3608,8 +3692,6 @@ impl Qwen4Runtime {
         }
 
         let mut pending_mtp_sync: Option<(usize, usize)> = None;
-        let logits_rows = if capture.is_some() { t } else { 1 };
-        // SAFETY: `final_norm` is `[t, h]` and `logits` is `[t, vocab_size]` BF16.
         unsafe {
             if self.weights.mtp.is_some() && t > 0 {
                 let h_bytes = h as usize * 2;
@@ -3648,17 +3730,19 @@ impl Qwen4Runtime {
                         pending_mtp_sync = Some((0, 1));
                     }
                 }
-                self.slots[slot]
-                    .last_hidden
-                    .device_ptr()
-                    .copy_from_device_async(
-                        self.scratch
-                            .final_norm
-                            .device_ptr()
-                            .offset((t - 1) * h_bytes),
-                        h_bytes,
-                        &self.stream,
-                    )?;
+                if norm_rows > 0 {
+                    self.slots[slot]
+                        .last_hidden
+                        .device_ptr()
+                        .copy_from_device_async(
+                            self.scratch
+                                .final_norm
+                                .device_ptr()
+                                .offset((norm_rows - 1) * h_bytes),
+                            h_bytes,
+                            &self.stream,
+                        )?;
+                }
                 self.slots[slot]
                     .last_hidden_stream
                     .device_ptr()
@@ -3671,16 +3755,18 @@ impl Qwen4Runtime {
                         &self.stream,
                     )?;
             }
-            self.linear.forward(
-                &self.stream,
-                &self.weights.lm_head,
-                self.scratch
-                    .final_norm
-                    .device_ptr()
-                    .offset((t - logits_rows) * h as usize * 2),
-                self.scratch.logits.device_ptr(),
-                logits_rows,
-            )?;
+            if logits_rows > 0 {
+                self.linear.forward(
+                    &self.stream,
+                    &self.weights.lm_head,
+                    self.scratch
+                        .final_norm
+                        .device_ptr()
+                        .offset((norm_rows - logits_rows) * h as usize * 2),
+                    self.scratch.logits.device_ptr(),
+                    logits_rows,
+                )?;
+            }
         }
         self.last_logits_rows = logits_rows;
         if let Some(sink) = capture {
@@ -3693,10 +3779,14 @@ impl Qwen4Runtime {
             )?;
         }
         if let Some((mtp_start_pos, tok_offset)) = pending_mtp_sync {
-            self.sync_official_mtp_kv(
+            self.sync_official_mtp_kv_from_device(
                 slot,
                 mtp_start_pos,
-                &tokens[tok_offset..],
+                self.scratch
+                    .token_ids
+                    .device_ptr()
+                    .offset(tok_offset * size_of::<u32>()),
+                t - tok_offset,
                 self.scratch.ple_conv_out.device_ptr(),
             )?;
         }
@@ -3709,15 +3799,33 @@ impl Qwen4Runtime {
     ///
     /// Leaves `scratch.final_norm`, `scratch.logits`, and `scratch.sampled_token` untouched.
     fn sync_official_mtp_kv(
-        &self,
+        &mut self,
         slot: usize,
         mtp_start_pos: usize,
         tokens: &[u32],
         hidden_streams: DevicePtr,
     ) -> Result<()> {
-        if tokens.is_empty() {
+        if tokens.is_empty() || self.mtp_kv_pool.is_none() {
             return Ok(());
         }
+        self.upload_prefill_inputs(tokens)?;
+        self.sync_official_mtp_kv_from_device(
+            slot,
+            mtp_start_pos,
+            self.scratch.token_ids.device_ptr(),
+            tokens.len(),
+            hidden_streams,
+        )
+    }
+
+    fn sync_official_mtp_kv_from_device(
+        &self,
+        slot: usize,
+        mtp_start_pos: usize,
+        token_ids: DevicePtr,
+        tokens: usize,
+        hidden_streams: DevicePtr,
+    ) -> Result<()> {
         let Some(MtpWeights::Official(off)) = &self.weights.mtp else {
             return Ok(());
         };
@@ -3728,7 +3836,7 @@ impl Qwen4Runtime {
         if mtp_start_pos >= kv_cap {
             return Ok(());
         }
-        let count = tokens.len().min(kv_cap - mtp_start_pos);
+        let count = tokens.min(kv_cap - mtp_start_pos);
         if count == 0 {
             return Ok(());
         }
@@ -3736,21 +3844,13 @@ impl Qwen4Runtime {
         let h = self.config.hidden_size;
         let b = self.config.hyper_branches;
         let c_u32 = count as u32;
-        let tok_bytes: Vec<u8> = tokens[..count]
-            .iter()
-            .flat_map(|tok| tok.to_le_bytes())
-            .collect();
-        self.scratch
-            .token_ids
-            .write_from_host_on_stream(&tok_bytes, &self.stream)?;
-
         // SAFETY: `count <= scratch.max_tokens`, `hidden_streams` holds `count * b * h` BF16 values,
         // and all MTP weights / `mtp_pool` buffers stay live on `self.stream`.
         unsafe {
             self.ops.embed_gather(
                 &self.stream,
                 self.weights.embed_tokens,
-                self.scratch.token_ids.device_ptr(),
+                token_ids,
                 self.scratch.embed.device_ptr(),
                 c_u32,
                 h,
@@ -4579,21 +4679,31 @@ fn run_final_norm(
     config: &ModelConfig,
     t: usize,
 ) -> Result<()> {
+    run_final_norm_rows(ops, linear, stream, final_norm, scratch, config, 0..t)
+}
+
+fn run_final_norm_rows(
+    ops: &KernelOps,
+    linear: &LinearDispatcher,
+    stream: &Stream,
+    final_norm: &FinalNormWeights,
+    scratch: &ForwardScratch,
+    config: &ModelConfig,
+    rows: std::ops::Range<usize>,
+) -> Result<()> {
+    let t = rows.len();
     let t_u32 = t as u32;
     let h = config.hidden_size;
     let b = config.hyper_branches;
+    let residual = scratch
+        .residual_stream
+        .device_ptr()
+        .offset(rows.start * b as usize * h as usize * 2);
     match final_norm {
         FinalNormWeights::Legacy(weight) => {
             // SAFETY: head scratch buffers hold `t <= scratch.max_tokens` rows.
             unsafe {
-                ops.branch_mean(
-                    stream,
-                    scratch.residual_stream.device_ptr(),
-                    scratch.x_mixed.device_ptr(),
-                    t_u32,
-                    b,
-                    h,
-                )?;
+                ops.branch_mean(stream, residual, scratch.x_mixed.device_ptr(), t_u32, b, h)?;
                 ops.rmsnorm(
                     stream,
                     RmsNormArgs {
@@ -4617,7 +4727,7 @@ fn run_final_norm(
                 ops.grouped_rmsnorm(
                     stream,
                     GroupedRmsNormArgs {
-                        x: scratch.residual_stream.device_ptr(),
+                        x: residual,
                         weight: *hc_norm,
                         out: scratch.hc_normed.device_ptr(),
                         tokens: t_u32,
@@ -5866,6 +5976,7 @@ fn run_moe_ffn(
             min_experts,
         } => (threshold, min_experts),
     };
+    let adaptive_routes = routed_experts <= 256 && route_threshold > 0.0;
 
     // 1. Router logits (+ shared expert gate co-launched when present) and top-k selection on GPU.
     // SAFETY: router weights and routing buffers match `t` and `routed_experts`.
@@ -6127,6 +6238,12 @@ fn run_moe_ffn(
                         out: down.out.offset(start * h as usize * 2),
                         ..down
                     };
+                    if adaptive_routes {
+                        scratch
+                            .logits
+                            .subregion(0, sub_items as usize * expert_inter as usize * 4)?
+                            .zero_async(stream)?;
+                    }
                     ops.w3_moe_tiled(
                         stream,
                         moe.gu_data_ptrs,
@@ -6167,6 +6284,12 @@ fn run_moe_ffn(
                             num_experts: routed_experts,
                         },
                     )?;
+                    if adaptive_routes {
+                        scratch
+                            .logits
+                            .subregion(0, total_items as usize * expert_inter as usize * 4)?
+                            .zero_async(stream)?;
+                    }
                     ops.w3_moe_compact_m16(
                         stream,
                         gate_up,

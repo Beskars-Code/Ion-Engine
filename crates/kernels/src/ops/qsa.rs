@@ -1611,6 +1611,7 @@ impl KernelOps {
         );
         let (mut rows, mut sel_stride, mut hash_mask) =
             (args.rows, args.sel_stride, args.hash_mask);
+        let mut max_unique_blocks = args.max_unique_blocks;
         let mut dedup_params = [
             (&raw mut sel_blocks).cast::<c_void>(),
             (&raw mut sel_counts).cast::<c_void>(),
@@ -1622,6 +1623,7 @@ impl KernelOps {
             (&raw mut rows).cast::<c_void>(),
             (&raw mut sel_stride).cast::<c_void>(),
             (&raw mut hash_mask).cast::<c_void>(),
+            (&raw mut max_unique_blocks).cast::<c_void>(),
         ];
         let dedup_cfg = LaunchConfig {
             grid: [1, 1, 1],

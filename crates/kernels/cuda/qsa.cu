@@ -1596,7 +1596,8 @@ extern "C" __global__ void ion_qsa_dedup_blocks(
     uint32_t* stage_count,
     uint32_t rows,
     uint32_t sel_stride,
-    uint32_t hash_mask
+    uint32_t hash_mask,
+    uint32_t max_unique_blocks
 ) {
     __shared__ uint32_t s_unique_cnt;
     __shared__ uint32_t s_total_sel;
@@ -1630,8 +1631,8 @@ extern "C" __global__ void ion_qsa_dedup_blocks(
                 uint32_t prev = atomicCAS(&s_key[slot], 0xFFFFFFFFu, blk);
                 if (prev == 0xFFFFFFFFu) {
                     uint32_t u = atomicAdd(&s_unique_cnt, 1u);
-                    s_val[slot] = u;
-                    unique_blocks[u] = blk;
+                    s_val[slot] = u < max_unique_blocks ? u : 0xFFFFFFFFu;
+                    if (u < max_unique_blocks) unique_blocks[u] = blk;
                     break;
                 }
                 if (prev == blk) break;
@@ -1652,7 +1653,7 @@ extern "C" __global__ void ion_qsa_dedup_blocks(
             staged_sel_blocks[idx] = s_val[slot];
         }
         if (tid == 0u) {
-            stage_count[0] = s_unique_cnt;
+            stage_count[0] = min(s_unique_cnt, max_unique_blocks);
         }
         return;
     }
@@ -1673,8 +1674,8 @@ extern "C" __global__ void ion_qsa_dedup_blocks(
             uint32_t prev = atomicCAS(&hash_key[slot], 0xFFFFFFFFu, blk);
             if (prev == 0xFFFFFFFFu) {
                 uint32_t u = atomicAdd(&s_unique_cnt, 1u);
-                hash_val[slot] = u;
-                unique_blocks[u] = blk;
+                hash_val[slot] = u < max_unique_blocks ? u : 0xFFFFFFFFu;
+                if (u < max_unique_blocks) unique_blocks[u] = blk;
                 break;
             }
             if (prev == blk) break;
@@ -1695,8 +1696,15 @@ extern "C" __global__ void ion_qsa_dedup_blocks(
         staged_sel_blocks[idx] = hash_val[slot];
     }
     if (tid == 0u) {
-        stage_count[0] = s_unique_cnt;
+        stage_count[0] = min(s_unique_cnt, max_unique_blocks);
     }
+}
+
+__device__ __forceinline__ uint32_t qsa_block_start(
+    uint32_t block, const uint32_t* stage_orig_blocks, uint32_t block_size, uint32_t limit
+) {
+    if (block == 0xFFFFFFFFu) return limit;
+    return (stage_orig_blocks ? stage_orig_blocks[block] : block) * block_size;
 }
 
 // Gathers unique selected sparse KV blocks from `DEVICEMAP` pinned host RAM into a contiguous
@@ -1865,8 +1873,7 @@ extern "C" __global__ void ion_qsa_sparse_attn(
 
     for (uint32_t bi = 0; bi < num_sel; ++bi) {
         uint32_t blk = sel[bi];
-        uint32_t orig_blk = (stage_orig_blocks != nullptr) ? stage_orig_blocks[blk] : blk;
-        uint32_t s0 = orig_blk * block_size;
+        uint32_t s0 = qsa_block_start(blk, stage_orig_blocks, block_size, seq_len);
         uint32_t s1 = s0 + block_size;
         if (s1 > seq_len) s1 = seq_len;
         uint32_t valid = (s1 > s0) ? (s1 - s0) : 0u;
@@ -1968,8 +1975,7 @@ extern "C" __global__ __launch_bounds__(256) void ion_qsa_sparse_attn_nvfp4_pref
 
     for (uint32_t bi = warp; bi < num_sel; bi += WARPS) {
         uint32_t blk = sel[bi];
-        uint32_t orig_blk = stage_orig_blocks ? stage_orig_blocks[blk] : blk;
-        uint32_t first = orig_blk * 4u;
+        uint32_t first = qsa_block_start(blk, stage_orig_blocks, 4u, seq_len);
         uint32_t valid = first < seq_len ? min(4u, seq_len - first) : 0u;
         for (uint32_t j = 0; j < valid; ++j) {
             uint32_t phys = stage_orig_blocks ? blk * 4u + j : map_kv_slot(block_table, first + j);
@@ -2097,8 +2103,7 @@ extern "C" __global__ __launch_bounds__(256) void ion_qsa_sparse_attn_nvfp4_pref
 
     for (uint32_t bi = 0u; bi < num_sel; ++bi) {
         const uint32_t blk = sel[bi];
-        const uint32_t orig_blk = stage_orig_blocks ? stage_orig_blocks[blk] : blk;
-        const uint32_t first = orig_blk * 4u;
+        const uint32_t first = qsa_block_start(blk, stage_orig_blocks, 4u, seq_len);
         const uint32_t valid = first < seq_len ? min(4u, seq_len - first) : 0u;
 
         const uint32_t j_load = warp & 3u;
@@ -2503,8 +2508,7 @@ extern "C" __global__ void ion_qsa_flash_decode_split(
 
     for (uint32_t bi = bi_start; bi < bi_end; ++bi) {
         uint32_t blk = selected_blocks[static_cast<size_t>(row) * selected_stride + bi];
-        uint32_t orig_blk = (stage_orig_blocks != nullptr) ? stage_orig_blocks[blk] : blk;
-        uint32_t s0 = orig_blk * block_size;
+        uint32_t s0 = qsa_block_start(blk, stage_orig_blocks, block_size, seq_len);
         uint32_t s1 = s0 + block_size;
         if (s1 > seq_len) s1 = seq_len;
         uint32_t valid = (s1 > s0) ? (s1 - s0) : 0u;
@@ -2581,8 +2585,8 @@ __device__ __forceinline__ void qsa_flash_split_256(
                 uint32_t bi = index / block_size;
                 uint32_t sub_in_blk = index - bi * block_size;
                 uint32_t blk = blocks[first_block + bi];
-                uint32_t orig_blk = (stage_orig_blocks != nullptr) ? stage_orig_blocks[blk] : blk;
-                uint32_t pos = orig_blk * block_size + sub_in_blk;
+                uint32_t pos = qsa_block_start(blk, stage_orig_blocks, block_size, seq_len)
+                    + sub_in_blk;
                 if (pos < seq_len) {
                     phys = (stage_orig_blocks != nullptr)
                         ? (blk * block_size + sub_in_blk)
@@ -2728,8 +2732,8 @@ __device__ __forceinline__ void qsa_flash_split_256_tree(
                 uint32_t bi = index / block_size;
                 uint32_t sub_in_blk = index - bi * block_size;
                 uint32_t blk = blocks[first_block + bi];
-                uint32_t orig_blk = (stage_orig_blocks != nullptr) ? stage_orig_blocks[blk] : blk;
-                uint32_t pos = orig_blk * block_size + sub_in_blk;
+                uint32_t pos = qsa_block_start(blk, stage_orig_blocks, block_size, prefix_len)
+                    + sub_in_blk;
                 if (pos < prefix_len) {
                     phys = (stage_orig_blocks != nullptr)
                         ? (blk * block_size + sub_in_blk)
@@ -2978,9 +2982,7 @@ __device__ __forceinline__ void qsa_flash_split_256_nvfp4_gqa8_impl(
         const uint32_t b_load = warp & 3u;
         if (b_load < bc) {
             const uint32_t blk = __ldg(sel + bi + b_load);
-            const uint32_t orig_blk =
-                (stage_orig_blocks != nullptr) ? __ldg(stage_orig_blocks + blk) : blk;
-            const uint32_t pos0 = orig_blk * 4u;
+            const uint32_t pos0 = qsa_block_start(blk, stage_orig_blocks, 4u, seq_limit);
             const uint32_t valid = pos0 < seq_limit ? min(4u, seq_limit - pos0) : 0u;
             if (warp < 4u && lane == 0u) s_valid[b_load] = valid;
             const uint32_t page_base = (stage_orig_blocks != nullptr)

@@ -231,7 +231,7 @@ impl DecodeStrategy for SpeculativeMtpDecode {
                 seq.generated += 1;
                 tokens.push((chunk.id, vec![next]));
             } else {
-                self.runtime.forward_tokens_seq(chunk.id, slice)?;
+                self.runtime.forward_prefill_state_seq(chunk.id, slice)?;
                 self.draft_source.on_prefill(chunk.id, slice)?;
                 seq.prefilled = end;
             }

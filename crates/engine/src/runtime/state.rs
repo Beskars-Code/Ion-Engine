@@ -2,8 +2,8 @@
 //! shared GPU paged QSA KV/indexer pool, M0-M5 + F21).
 
 use ion_hal::{
-    DevicePtr, DiscreteVramArena, MemoryBackend, Region, Residency, Stream, TieredHostOffload,
-    UnifiedCoherentArena,
+    DevicePtr, DiscreteVramArena, Event, MemoryBackend, Region, Residency, Stream,
+    TieredHostOffload, UnifiedCoherentArena,
 };
 use ion_model::{ModelConfig, state::HybridLayerState};
 
@@ -952,6 +952,7 @@ pub struct SequenceState {
     pub qsa_idx_tails: Vec<Option<Region>>,
     /// Device-resident `u32[max_pages]` mapping logical KV page -> physical page ID.
     pub kv_block_table: Region,
+    kv_block_upload: PinnedU32Upload,
     pub max_pages: usize,
     pub kv_blocks: Vec<u32>,
     /// Index of the first logical page backed by a cold pinned-host physical block
@@ -963,6 +964,67 @@ pub struct SequenceState {
     /// Final residual stream `[B * H]` before `hyper_connection_mixer` for official MTP (F20).
     pub last_hidden_stream: Region,
     pub token_history: Vec<u32>,
+}
+
+pub(super) struct PinnedU32Upload {
+    staging: Region,
+    copied: Event,
+    destination: Option<Region>,
+}
+
+impl PinnedU32Upload {
+    pub(super) fn new(capacity: usize) -> Result<Self> {
+        let bytes = capacity * size_of::<u32>();
+        let mut arena = TieredHostOffload::new(bytes)?;
+        Ok(Self {
+            staging: arena.reserve(bytes, ALIGN)?,
+            copied: Event::new_sync_only()?,
+            destination: None,
+        })
+    }
+
+    pub(super) fn bytes(&self) -> usize {
+        self.staging.bytes()
+    }
+
+    pub(super) fn copy_to(
+        &mut self,
+        values: &[u32],
+        destination: &Region,
+        stream: &Stream,
+    ) -> Result<()> {
+        if self.destination.is_some() {
+            self.copied.synchronize()?;
+            self.destination = None;
+        }
+        #[cfg(target_endian = "little")]
+        let bytes = unsafe {
+            std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), size_of_val(values))
+        };
+        #[cfg(target_endian = "big")]
+        let bytes: &[u8] = &values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect::<Vec<_>>();
+        unsafe {
+            self.staging.write_host_mapped(bytes)?;
+            destination.copy_from_region_async(&self.staging, bytes.len(), stream)?;
+        }
+        if let Err(error) = self.copied.record(stream) {
+            let _ = stream.synchronize();
+            return Err(error.into());
+        }
+        self.destination = Some(destination.clone());
+        Ok(())
+    }
+}
+
+impl Drop for PinnedU32Upload {
+    fn drop(&mut self) {
+        if self.destination.is_some() {
+            let _ = self.copied.synchronize();
+        }
+    }
 }
 
 /// Prefix snapshot slot holding ONLY Gated DeltaNet recurrent state + QSA indexer tails +
@@ -1168,6 +1230,7 @@ impl SequenceState {
             layers,
             qsa_idx_tails,
             kv_block_table,
+            kv_block_upload: PinnedU32Upload::new(max_pages)?,
             max_pages,
             kv_blocks: Vec::with_capacity(max_pages),
             first_cold_logical_page: 0,
@@ -1186,6 +1249,10 @@ impl SequenceState {
         self.arena.used_bytes()
     }
 
+    pub(super) fn pinned_upload_bytes(&self) -> usize {
+        self.kv_block_upload.bytes()
+    }
+
     pub fn kv_capacity_tokens(&self) -> usize {
         self.kv_blocks.len() * KV_PAGE_TOKENS
     }
@@ -1201,6 +1268,7 @@ impl SequenceState {
         blocks: &[u32],
         total_pool_blocks: usize,
         hot_vram_blocks: usize,
+        stream: &Stream,
     ) -> Result<()> {
         if blocks.len() > self.max_pages {
             return Err(EngineError::DoesNotFit {
@@ -1218,23 +1286,16 @@ impl SequenceState {
                 });
             }
         }
+        if !blocks.is_empty() {
+            self.kv_block_upload
+                .copy_to(blocks, &self.kv_block_table, stream)?;
+        }
         self.kv_blocks.clear();
         self.kv_blocks.extend_from_slice(blocks);
         self.first_cold_logical_page = blocks
             .iter()
             .position(|&b| (b as usize) >= hot_vram_blocks)
             .unwrap_or(blocks.len());
-        if !blocks.is_empty() {
-            let mut raw = Vec::with_capacity(blocks.len() * 4);
-            for &b in blocks {
-                raw.extend_from_slice(&b.to_le_bytes());
-            }
-            // SAFETY: `kv_block_table` holds `max_pages * 4` bytes and `copy_from_host`
-            // synchronizes across the context so non-blocking streams observe the table.
-            unsafe {
-                self.kv_block_table.device_ptr().copy_from_host(&raw)?;
-            }
-        }
         Ok(())
     }
 

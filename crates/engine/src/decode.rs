@@ -232,7 +232,7 @@ impl DecodeStrategy for StandardGraphDecode {
                 seq.last_token = Some(next);
                 tokens.push((chunk.id, vec![next]));
             } else {
-                self.runtime.forward_tokens_seq(chunk.id, slice)?;
+                self.runtime.forward_prefill_state_seq(chunk.id, slice)?;
                 seq.prefilled = end;
             }
         }

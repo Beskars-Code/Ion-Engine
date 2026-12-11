@@ -213,7 +213,13 @@ extern "C" __global__ void ion_moe_grouped_gate_up_swiglu_quant(
     const unsigned row = output_row();
     if (row >= inter || blockIdx.z >= tokens) return;
     const unsigned routes[1] = {blockIdx.z * topk + blockIdx.y};
-    gate_up(experts[ids[routes[0]]], x, routes, 1, activations, row, topk, hidden, inter, format);
+    const unsigned expert = ids[routes[0]];
+    if (expert == 0xFFFFFFFFu) {
+        if (threadIdx.x % 32 == 0) activations[size_t(routes[0]) * inter + row] =
+            __float2bfloat16(0.0f);
+        return;
+    }
+    gate_up(experts[expert], x, routes, 1, activations, row, topk, hidden, inter, format);
 }
 
 extern "C" __global__ void ion_moe_grouped_down_accum_quant(
@@ -227,9 +233,11 @@ extern "C" __global__ void ion_moe_grouped_down_accum_quant(
     float sum = 0;
     for (unsigned rank = 0; rank < topk; ++rank) {
         const unsigned route = token * topk + rank;
+        const unsigned expert = ids[route];
+        if (expert == 0xFFFFFFFFu) continue;
         const bf16* input[1] = {activations + size_t(route) * inter};
         float dot[1];
-        project_row(experts[ids[route]], row, format, inter, input, 1, dot);
+        project_row(experts[expert], row, format, inter, input, 1, dot);
         if (threadIdx.x % 32 == 0)
             sum = fmaf(weights[route], __bfloat162float(__float2bfloat16(dot[0])), sum);
     }
@@ -332,7 +340,9 @@ extern "C" __global__ void ion_iq3s_q8_down_four_rows(
     const unsigned lane = threadIdx.x % 32;
     const unsigned row = output_row() * Rows;
     const unsigned route = blockIdx.y;
-    const uint8_t* expert = experts[ids[route]];
+    const unsigned expert_id = ids[route];
+    if (expert_id == 0xFFFFFFFFu) return;
+    const uint8_t* expert = experts[expert_id];
     float sums[Rows] = {};
     #pragma unroll
     for (unsigned b = 0; b < K / 256; ++b) {
@@ -382,6 +392,12 @@ __device__ __forceinline__ void short_projection(
     constexpr unsigned Out = GateUp ? 512 : 2048;
     const unsigned lane = threadIdx.x % 32, row = output_row();
     const unsigned first = blockIdx.y, expert = ids[first];
+    if (expert == 0xFFFFFFFFu) {
+        if constexpr (GateUp) {
+            if (lane == 0) out[first * Out + row] = __float2bfloat16(0.0f);
+        }
+        return;
+    }
     const unsigned low = __ballot_sync(0xffffffffu, lane < routes && ids[lane] == expert);
     const unsigned high = __ballot_sync(0xffffffffu, lane + 32 < routes && ids[lane + 32] == expert);
     if (first != (low ? __ffs(low) - 1 : 32 + __ffs(high) - 1)) return;

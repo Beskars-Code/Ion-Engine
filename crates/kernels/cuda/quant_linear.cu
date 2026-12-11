@@ -520,14 +520,6 @@ extern "C" __global__ void ion_fp8_hc_down16(const uint8_t* w, const float* scal
                                              const __nv_bfloat16* x, float* partial) {
     hc_fp8_mma_m16<8192, 256, 4>(w, scales, x, nullptr, partial);
 }
-extern "C" __global__ void ion_fp8_hc_down16_reduce(const float* partial, __nv_bfloat16* y) {
-    const unsigned pos = blockIdx.x * blockDim.x + threadIdx.x;
-    float sum = 0.f;
-    #pragma unroll
-    for (unsigned block = 0; block < 64; ++block) sum += partial[block * 16 * 256 + pos];
-    y[pos] = __float2bfloat16(sum);
-}
-
 // Co-launched M=16 FP8 HyperConn `in_down` [256, 8192] + BF16 `block_inject` [4, 8192]:
 // uses 16 split-K parts of 512 K-elements (`Groups = 4`), cutting FP32 partial traffic 4x
 // (256 KiB vs 1 MiB) while sharing `hc_normed` in L2. Grid: [68, 1, 1], Block: [128, 1, 1].

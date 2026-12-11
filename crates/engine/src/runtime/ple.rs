@@ -412,7 +412,6 @@ impl OfficialPleLookup {
         count: usize,
         out_bf16_bytes: &mut Vec<u8>,
     ) {
-        #[cfg(windows)]
         if count >= 32
             && let Some(values) = &self.fp8_to_bf16
             && let Some(shards) = self
@@ -421,8 +420,6 @@ impl OfficialPleLookup {
                 .map(|name| model.weights.tensor(name).map(|(_, bytes)| bytes))
                 .collect::<Option<Vec<_>>>()
         {
-            // Batch one advisory prefetch per prefill chunk (<= 512 tokens) and expand in parallel
-            // across host cores so PLE gather never stalls the GPU between prefill chunks.
             const READ_TOKENS: usize = 512;
             let heads = self.heads_per_ngram * (self.ngram_size - 1);
             let mut rows = Vec::with_capacity(count.min(READ_TOKENS) * heads);
@@ -437,7 +434,10 @@ impl OfficialPleLookup {
                         rows.push(&shards[shard][offset..offset + self.head_dim]);
                     });
                 }
-                ion_hal::prefetch_readonly_rows(&rows);
+                #[cfg(windows)]
+                if !self.preloaded {
+                    ion_hal::prefetch_readonly_rows(&rows);
+                }
                 let first_byte = out_bf16_bytes.len();
                 let row_bytes = self.head_dim * 2;
                 out_bf16_bytes.resize(first_byte + rows.len() * row_bytes, 0);
