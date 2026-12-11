@@ -95,20 +95,28 @@ def write_projection(name, source, target, tensor_specs, factor, heldout, teache
 def repack(args):
     source, destination = args.source.resolve(), args.destination.resolve()
     evidence = args.evidence.resolve()
+    storage = args.shard_storage.resolve() if args.shard_storage else None
     if destination.exists() or destination.is_relative_to(source):
         raise ValueError("Choose a new destination outside the source checkpoint")
     if evidence.is_relative_to(source) or evidence.is_relative_to(destination):
         raise ValueError("Choose an evidence directory outside both checkpoints")
+    if storage and (storage.exists() or storage.is_relative_to(source) or storage.is_relative_to(destination)
+                    or evidence.is_relative_to(storage)):
+        raise ValueError("Choose a new shard storage directory outside both checkpoints")
     index = json.loads((source / "model.safetensors.index.json").read_bytes())["weight_map"]
     projections = [name.removesuffix(".weight_packed") for name in index if name.endswith(".weight_packed")]
     projections.sort(key=activation_name)
     changed = {index[f"{name}.{suffix}"] for name in projections for suffix in ("weight_packed", "weight_scale")}
     evidence.mkdir(parents=True, exist_ok=True)
+    if storage:
+        storage.parent.mkdir(parents=True, exist_ok=True)
     teacher = Teacher(args.teacher, evidence)
     with (TemporaryDirectory(dir=destination.parent, prefix=".ion-gptq-dense-") as temporary,
+          TemporaryDirectory(dir=storage.parent if storage else temporary) as weights_temp,
           closing(Encoder(build_encoder(Path(temporary)))) as encoder,
           ThreadPoolExecutor(max_workers=args.threads) as pool):
         stage = Path(temporary) / "checkpoint"
+        shard_root = Path(weights_temp) / "shards" if storage else stage
         for path in source.rglob("*"):
             relative = path.relative_to(source)
             if any(part in (".git", ".cache") for part in relative.parts):
@@ -117,8 +125,13 @@ def repack(args):
             if path.is_dir():
                 target.mkdir(parents=True, exist_ok=True)
             elif relative.as_posix() in changed:
+                shard = shard_root / relative
+                shard.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(path, shard)
+                if not storage:
+                    continue
                 target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(path, target)
+                target.symlink_to(storage / relative)
             else:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.hardlink_to(path)
@@ -148,13 +161,15 @@ def repack(args):
                         teacher.fetch_tensor(f"{name}.weight", (rows, width), weights)
                     if weights.stat().st_size != rows * width * 2:
                         raise ValueError(f"Invalid BF16 teacher size for {name}")
-                    result = write_projection(name, source / shard, stage / shard, tensors, factor, heldout, weights, encoder, pool)
+                    result = write_projection(name, source / shard, shard_root / shard, tensors, factor, heldout, weights, encoder, pool)
                 print(json.dumps(result), flush=True)
                 report.append(result)
         for shard in changed:
-            if (stage / shard).stat().st_size != (source / shard).stat().st_size:
+            if (shard_root / shard).stat().st_size != (source / shard).stat().st_size:
                 raise ValueError(f"Repacked NVFP4 shard has changed size: {shard}")
         (evidence / "pack.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        if storage:
+            shard_root.rename(storage)
         stage.rename(destination)
 
 
@@ -168,6 +183,7 @@ def main():
     parser.add_argument("evidence", type=Path)
     parser.add_argument("--threads", type=int, default=12)
     parser.add_argument("--damping", type=float, default=0.15)
+    parser.add_argument("--shard-storage", type=Path)
     args = parser.parse_args()
     if not 1 <= args.threads <= 12 or not 0 < args.damping < float("inf"):
         parser.error("threads must be 1 to 12 and damping must be positive and finite")
