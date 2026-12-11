@@ -182,6 +182,7 @@ pub(super) struct VerifyTreeTailKey {
 
 #[derive(Default)]
 struct DecodeGraphCache {
+    prefill: Option<prefill::PrefillGraphs>,
     greedy: [Option<CapturedDecodeGraph>; 2],
     logits: [Option<CapturedDecodeGraph>; 2],
     verify: [Option<CudaGraph>; 2],
@@ -193,6 +194,7 @@ struct DecodeGraphCache {
 
 impl DecodeGraphCache {
     fn clear(&mut self) {
+        self.prefill = None;
         self.greedy = [None, None];
         self.logits = [None, None];
         self.verify = [None, None];

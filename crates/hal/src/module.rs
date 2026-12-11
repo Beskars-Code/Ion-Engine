@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::{CStr, c_void};
 use std::marker::PhantomData;
 
@@ -103,6 +105,7 @@ fn validate_ptx_source(ptx: &CStr) -> Result<()> {
 
 pub struct Module {
     raw: CUmodule,
+    functions: RefCell<HashMap<Box<CStr>, CUfunction>>,
 }
 
 impl Module {
@@ -112,7 +115,10 @@ impl Module {
         check("cuModuleLoadData", unsafe {
             driver::cuModuleLoadData(&mut raw, ptx.as_ptr().cast())
         })?;
-        Ok(Self { raw })
+        Ok(Self {
+            raw,
+            functions: RefCell::default(),
+        })
     }
 
     pub unsafe fn load_binary(image: &[u8]) -> Result<Self> {
@@ -121,14 +127,24 @@ impl Module {
         check("cuModuleLoadData", unsafe {
             driver::cuModuleLoadData(&mut raw, image.as_ptr().cast())
         })?;
-        Ok(Self { raw })
+        Ok(Self {
+            raw,
+            functions: RefCell::default(),
+        })
     }
 
     pub fn function(&self, name: &CStr) -> Result<Function<'_>> {
-        let mut raw = std::ptr::null_mut();
-        check("cuModuleGetFunction", unsafe {
-            driver::cuModuleGetFunction(&mut raw, self.raw, name.as_ptr())
-        })?;
+        let mut functions = self.functions.borrow_mut();
+        let raw = if let Some(&raw) = functions.get(name) {
+            raw
+        } else {
+            let mut raw = std::ptr::null_mut();
+            check("cuModuleGetFunction", unsafe {
+                driver::cuModuleGetFunction(&mut raw, self.raw, name.as_ptr())
+            })?;
+            functions.insert(name.into(), raw);
+            raw
+        };
         Ok(Function {
             raw,
             _module: PhantomData,
