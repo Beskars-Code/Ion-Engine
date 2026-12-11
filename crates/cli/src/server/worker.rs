@@ -113,7 +113,18 @@ pub struct GenerationJob {
     pub event_tx: mpsc::Sender<StreamEvent>,
 }
 
+impl GenerationJob {
+    fn max_new_tokens(&self, max_context: usize) -> u32 {
+        self.max_tokens
+            .min(max_context.saturating_sub(self.prompt_tokens.len()) as u32)
+    }
+}
+
 pub enum EnqueueError {
+    ContextCapacity {
+        required_blocks: usize,
+        total_blocks: usize,
+    },
     Overloaded,
     Closed,
 }
@@ -131,6 +142,7 @@ pub struct WorkerHandle {
     pub tokenizer: Arc<Tokenizer>,
     pub model_id: String,
     pub max_context: usize,
+    total_kv_blocks: usize,
     pub metrics: Arc<ServerMetrics>,
     pub status: Arc<RwLock<ServerStatusSnapshot>>,
     join: Arc<Mutex<Option<thread::JoinHandle<()>>>>,
@@ -170,6 +182,7 @@ impl WorkerHandle {
             tokenizer: startup.tokenizer,
             model_id,
             max_context: startup.max_context,
+            total_kv_blocks: startup.total_kv_blocks,
             metrics,
             status: startup.status,
             join: Arc::new(Mutex::new(Some(handle))),
@@ -188,7 +201,22 @@ impl WorkerHandle {
         }
     }
 
+    pub(super) fn uses_qwen4_chat(&self) -> bool {
+        self.status.read().expect("status lock").architecture == "Qwen4Moe"
+    }
+
     pub fn enqueue(&self, job: GenerationJob) -> Result<(), EnqueueError> {
+        let reserved_tokens = job
+            .prompt_tokens
+            .len()
+            .saturating_add(job.max_new_tokens(self.max_context) as usize);
+        let required_blocks = reserved_tokens.div_ceil(KV_PAGE_TOKENS);
+        if required_blocks > self.total_kv_blocks {
+            return Err(EnqueueError::ContextCapacity {
+                required_blocks,
+                total_blocks: self.total_kv_blocks,
+            });
+        }
         let Ok(permit) = Arc::clone(&self.permits).try_acquire_owned() else {
             return Err(EnqueueError::Overloaded);
         };
@@ -216,6 +244,7 @@ impl WorkerHandle {
 struct WorkerStartup {
     tokenizer: Arc<Tokenizer>,
     max_context: usize,
+    total_kv_blocks: usize,
     status: Arc<RwLock<ServerStatusSnapshot>>,
 }
 
@@ -472,6 +501,7 @@ fn run_worker_thread(
             let _ = ready_tx.send(Ok(WorkerStartup {
                 tokenizer: Arc::clone(&state.tokenizer),
                 max_context: state.max_context,
+                total_kv_blocks: state.total_kv_blocks,
                 status: Arc::clone(&state.status),
             }));
             state
@@ -521,7 +551,7 @@ fn run_worker_thread(
 
         let Some(batch) = state.scheduler.schedule_active() else {
             sync_telemetry(&state, &metrics);
-            if !draining.is_empty() {
+            if !live_jobs.is_empty() || !draining.is_empty() {
                 thread::sleep(Duration::from_millis(1));
             }
             continue;
@@ -946,9 +976,7 @@ fn submit_job(
             .record(&state.model_id, unstarted(Outcome::Cancelled, None));
         return;
     }
-    let max_new_tokens = job
-        .max_tokens
-        .min(state.max_context.saturating_sub(prompt_len) as u32);
+    let max_new_tokens = job.max_new_tokens(state.max_context);
     if max_new_tokens == 0 {
         let ev = StreamEvent::Finished {
             prompt_tokens: prompt_len as u32,

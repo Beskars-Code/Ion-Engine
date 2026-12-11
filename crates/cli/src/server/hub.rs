@@ -490,7 +490,7 @@ impl ServerHub {
         // Activate the initial model before binding HTTP unless `--lazy` was requested.
         if !lazy {
             let _guard = hub.inner.residency_gate.write().await;
-            hub.switch_residency_locked(&first_manifest, false)
+            hub.switch_residency_locked(&first_manifest, false, None)
                 .await
                 .map_err(|e| anyhow::anyhow!("initial model activation failed: {}", e.message()))?;
             drop(_guard);
@@ -553,7 +553,8 @@ impl ServerHub {
         let handle = tokio::spawn(async move {
             let _guard = hub.inner.residency_gate.write().await;
             let force_reload = hub.apply_text_overrides(&overrides);
-            hub.switch_residency_locked(&target, force_reload).await?;
+            hub.switch_residency_locked(&target, force_reload, None)
+                .await?;
             Ok(hub.status_snapshot())
         });
         handle
@@ -592,7 +593,7 @@ impl ServerHub {
         let hub = self.clone();
         let handle = tokio::spawn(async move {
             let _guard = hub.inner.residency_gate.write().await;
-            hub.unload_residency_locked().await?;
+            hub.unload_residency_locked(None).await?;
             Ok(hub.status_snapshot())
         });
         handle
@@ -600,12 +601,17 @@ impl ServerHub {
             .map_err(|e| HubError::Internal(format!("residency unload task panicked: {e}")))?
     }
 
-    async fn unload_residency_locked(&self) -> Result<(), HubError> {
+    async fn unload_residency_locked(
+        &self,
+        switching_job_id: Option<&str>,
+    ) -> Result<(), HubError> {
         let old_text = {
             let mut st = self.inner.active_state.write().unwrap();
             st.model_id = None;
             st.media_vram_bytes = 0;
-            st.active_job = None;
+            if st.active_job.as_ref().map(|job| job.job_id.as_str()) != switching_job_id {
+                st.active_job = None;
+            }
             st.text_worker.take()
         };
         if let Some(old_text) = old_text {
@@ -627,6 +633,7 @@ impl ServerHub {
         &self,
         manifest: &ModelManifest,
         force_reload: bool,
+        job_id: Option<&str>,
     ) -> Result<ModelManifest, HubError> {
         let already_active = !force_reload && {
             let st = self.inner.active_state.read().unwrap();
@@ -655,8 +662,10 @@ impl ServerHub {
             return Ok(manifest.clone());
         }
 
-        // Release any resident text worker or media pipeline before loading the target.
-        self.unload_residency_locked().await?;
+        if let Some(job_id) = job_id {
+            self.emit_switching_progress(job_id, &manifest.id);
+        }
+        self.unload_residency_locked(job_id).await?;
 
         let load_started = self.inner.telemetry.load_started(&manifest.id);
         let loaded = self.load_target(manifest).await;
@@ -877,7 +886,7 @@ impl ServerHub {
                 cancelled.status = "cancelled".to_owned();
                 cancelled.error = Some("generation cancelled".to_owned());
                 let evicted =
-                    self.finish_job_entry(&mut store, job_id, cancelled.clone(), Vec::new());
+                    self.finish_job_entry(&mut store, job_id, cancelled.clone(), Vec::new(), None);
                 (cancelled, evicted)
             } else {
                 (entry.status.clone(), Vec::new())
@@ -972,10 +981,11 @@ impl ServerHub {
         job_id: &str,
         final_status: JobStatusResponse,
         artifact_ids: Vec<String>,
+        steps: Option<u32>,
     ) -> Vec<String> {
         let record = store.map.get(job_id).and_then(|entry| {
             let kind = self.inner.registry.get(&final_status.model_id).ok()?.kind;
-            RequestRecord::media(kind, &entry.status, &final_status)
+            RequestRecord::media(kind, &entry.status, &final_status, steps)
         });
         if let Some(record) = record {
             self.inner
@@ -997,20 +1007,17 @@ impl ServerHub {
             message: format!("Loading {model_id} on GPU..."),
             preview_b64: None,
         };
-        if let Some(entry) = self.inner.jobs.lock().unwrap().map.get_mut(job_id)
-            && !is_terminal_status(&entry.status.status)
-        {
-            entry.status.status = "running".to_owned();
-            entry.status.progress = Some(ev);
-            let _ = entry.events.send(entry.status.clone());
-        }
+        self.update_job_progress(job_id, model_id, ev);
     }
 
     fn update_job_progress(&self, job_id: &str, model_id: &str, ev: ProgressEvent) {
         {
             let mut st = self.inner.active_state.write().unwrap();
-            if st.model_id.as_deref() == Some(model_id) && st.text_worker.is_none() {
-                st.media_vram_bytes = ev.vram_used_mib * 1024 * 1024;
+            let switching = ev.stage == ProgressStage::Switching;
+            if switching || (st.model_id.as_deref() == Some(model_id) && st.text_worker.is_none()) {
+                if !switching {
+                    st.media_vram_bytes = ev.vram_used_mib * 1024 * 1024;
+                }
                 st.active_job = Some(ActiveJobStatus {
                     job_id: job_id.to_owned(),
                     model_id: model_id.to_owned(),
@@ -1058,6 +1065,7 @@ impl ServerHub {
         post_vram_bytes: Option<u64>,
         final_status: JobStatusResponse,
         artifact_ids: Vec<String>,
+        steps: u32,
     ) -> bool {
         self.clear_active_job_if_owner(job_id, model_id, post_vram_bytes);
         let (committed, to_remove) = {
@@ -1070,14 +1078,20 @@ impl ServerHub {
                     let mut next = existing.status.clone();
                     next.status = "cancelled".to_owned();
                     next.error = Some("generation cancelled".to_owned());
-                    self.finish_job_entry(&mut store, job_id, next, Vec::new())
+                    self.finish_job_entry(&mut store, job_id, next, Vec::new(), None)
                 } else {
                     Vec::new()
                 };
                 evicted.extend(artifact_ids);
                 (false, evicted)
             } else {
-                let evicted = self.finish_job_entry(&mut store, job_id, final_status, artifact_ids);
+                let evicted = self.finish_job_entry(
+                    &mut store,
+                    job_id,
+                    final_status,
+                    artifact_ids,
+                    Some(steps),
+                );
                 (true, evicted)
             }
         };
@@ -1106,7 +1120,7 @@ impl ServerHub {
                     "failed".to_owned()
                 };
                 next.error = Some(err);
-                self.finish_job_entry(&mut store, job_id, next, Vec::new())
+                self.finish_job_entry(&mut store, job_id, next, Vec::new(), None)
             } else {
                 Vec::new()
             }
@@ -1148,10 +1162,10 @@ impl ServerHub {
             );
             return Err(HubError::Cancelled("generation cancelled".to_owned()));
         }
-        if self.active_model_id().as_deref() != Some(manifest.id.as_str()) {
-            self.emit_switching_progress(job_id, &manifest.id);
-        }
-        if let Err(err) = self.switch_residency_locked(manifest, false).await {
+        if let Err(err) = self
+            .switch_residency_locked(manifest, false, Some(job_id))
+            .await
+        {
             drop(req);
             let cancelled = cancel.load(Ordering::SeqCst);
             let msg = if cancelled {
@@ -1242,6 +1256,7 @@ impl ServerHub {
                 elapsed_ms: Some(out.elapsed_ms),
             },
             vec![art_id.clone()],
+            out.steps,
         ) {
             return Err(HubError::Cancelled("generation cancelled".to_owned()));
         }
@@ -1294,10 +1309,10 @@ impl ServerHub {
             );
             return Err(HubError::Cancelled("generation cancelled".to_owned()));
         }
-        if self.active_model_id().as_deref() != Some(manifest.id.as_str()) {
-            self.emit_switching_progress(job_id, &manifest.id);
-        }
-        if let Err(err) = self.switch_residency_locked(manifest, false).await {
+        if let Err(err) = self
+            .switch_residency_locked(manifest, false, Some(job_id))
+            .await
+        {
             drop(req);
             let cancelled = cancel.load(Ordering::SeqCst);
             let msg = if cancelled {
@@ -1410,6 +1425,7 @@ impl ServerHub {
                 elapsed_ms: Some(out.elapsed_ms),
             },
             owned_artifacts,
+            out.steps,
         ) {
             return Err(HubError::Cancelled("generation cancelled".to_owned()));
         }

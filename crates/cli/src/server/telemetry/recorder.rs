@@ -90,6 +90,7 @@ impl RequestRecord {
         kind: ModelKind,
         previous: &JobStatusResponse,
         terminal: &JobStatusResponse,
+        steps: Option<u32>,
     ) -> Option<Self> {
         if is_terminal_status(&previous.status) {
             return None;
@@ -115,7 +116,7 @@ impl RequestRecord {
             output_tokens: None,
             ttft_ms: None,
             tok_s: None,
-            steps: progress.map(|event| event.total_steps),
+            steps,
             width: terminal.width,
             height: terminal.height,
             frames: terminal.frames,

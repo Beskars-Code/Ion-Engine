@@ -36,13 +36,24 @@ pub(super) fn format_qwen4(
         let content = message.content.into_text();
         let _ = writeln!(out, "<|im_start|>{role}");
         match role {
+            "assistant" if content.trim_start().starts_with("<think>") => out.push_str(&content),
             "assistant" => {
                 let reasoning = message
                     .reasoning_content
                     .or(message.reasoning)
                     .unwrap_or_default()
                     .into_text();
-                let _ = write!(out, "<think>{}</think>{}", reasoning.trim(), content.trim());
+                out.push_str("<think>");
+                if reasoning.is_empty() && content.contains("</think>") {
+                    out.push_str(&content);
+                } else {
+                    let content = content
+                        .strip_prefix(&reasoning)
+                        .unwrap_or(&content)
+                        .strip_prefix("</think>")
+                        .unwrap_or(&content);
+                    let _ = write!(out, "{reasoning}</think>{content}");
+                }
             }
             "tool" => {
                 let _ = writeln!(out, "{content}");

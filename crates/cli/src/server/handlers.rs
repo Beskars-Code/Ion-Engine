@@ -38,7 +38,9 @@ pub async fn chat_completions(
     if req.messages.is_empty() {
         return api_error(StatusCode::BAD_REQUEST, "messages must not be empty", None);
     }
-    let prompt_text = if let Some(effort) = req.reasoning_effort {
+    let prompt_text = if let Some(effort) = req.reasoning_effort
+        && worker.uses_qwen4_chat()
+    {
         match super::reasoning::format_qwen4(req.messages, effort) {
             Ok(prompt) => prompt,
             Err(role) => {
@@ -160,6 +162,16 @@ fn validate_model(worker: &WorkerHandle, requested: Option<&str>) -> Result<Stri
 fn enqueue_or_error(worker: &WorkerHandle, job: GenerationJob) -> Result<(), Response> {
     match worker.enqueue(job) {
         Ok(()) => Ok(()),
+        Err(EnqueueError::ContextCapacity {
+            required_blocks,
+            total_blocks,
+        }) => Err(api_error(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "request requires {required_blocks} KV cache blocks, but context capacity is {total_blocks} blocks"
+            ),
+            Some("context_length_exceeded"),
+        )),
         Err(EnqueueError::Overloaded) => Err(api_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "inference queue is full; retry later",

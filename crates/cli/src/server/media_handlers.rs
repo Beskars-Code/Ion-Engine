@@ -2,6 +2,8 @@
 //! video generation, job progress/cancellation, and generated media artifacts.
 
 use std::convert::Infallible;
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Json;
@@ -33,6 +35,12 @@ use super::worker::ServerStatusSnapshot;
 
 /// Maximum encoded bytes accepted for a single base64 image attachment (24 MiB).
 const MAX_ENCODED_IMAGE_BYTES: usize = 24 * 1024 * 1024;
+static NEXT_MEDIA_SEED: LazyLock<AtomicU64> = LazyLock::new(|| {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos() as u64);
+    AtomicU64::new(timestamp ^ u64::from(std::process::id()))
+});
 
 pub async fn list_models(State(hub): State<ServerHub>) -> Json<ModelListResponse> {
     let created = unix_now();
@@ -101,8 +109,12 @@ pub async fn metrics(State(hub): State<ServerHub>) -> Response {
 
 pub async fn chat_completions(
     State(hub): State<ServerHub>,
-    Json(mut req): Json<ChatCompletionRequest>,
+    payload: Result<Json<ChatCompletionRequest>, JsonRejection>,
 ) -> Response {
+    let Json(mut req) = match payload {
+        Ok(j) => j,
+        Err(err) => return json_rejection_error(err),
+    };
     let (worker, model_id, residency_guard) =
         match hub.acquire_text_worker(req.model.as_deref()).await {
             Ok(triple) => triple,
@@ -114,8 +126,12 @@ pub async fn chat_completions(
 
 pub async fn completions(
     State(hub): State<ServerHub>,
-    Json(mut req): Json<CompletionRequest>,
+    payload: Result<Json<CompletionRequest>, JsonRejection>,
 ) -> Response {
+    let Json(mut req) = match payload {
+        Ok(j) => j,
+        Err(err) => return json_rejection_error(err),
+    };
     let (worker, model_id, residency_guard) =
         match hub.acquire_text_worker(req.model.as_deref()).await {
             Ok(triple) => triple,
@@ -199,7 +215,7 @@ async fn handle_image_request(
         height: req.height.or(d.height).unwrap_or(1024),
         steps: req.steps.or(d.steps).unwrap_or(4),
         guidance_scale: req.guidance_scale.or(d.guidance_scale).unwrap_or(1.0),
-        seed: req.seed.unwrap_or_else(unix_now),
+        seed: req.seed.unwrap_or_else(next_media_seed),
         lora: req.lora.or_else(|| d.lora.clone()),
         lora_strength: req.lora_strength.unwrap_or(1.0),
     };
@@ -317,7 +333,7 @@ pub async fn video_generations(
         fps: req.fps.or(d.fps).unwrap_or(24),
         steps: req.steps.or(d.steps).unwrap_or(4),
         guidance_scale: req.guidance_scale.or(d.guidance_scale).unwrap_or(1.0),
-        seed: req.seed.unwrap_or_else(unix_now),
+        seed: req.seed.unwrap_or_else(next_media_seed),
         generate_audio: req.audio.or(d.audio).unwrap_or(true),
         lora: req.lora.or_else(|| d.lora.clone()),
         lora_strength: req.lora_strength.unwrap_or(1.0),
@@ -599,11 +615,7 @@ fn decode_b64_and_check_header(
 }
 
 fn json_rejection_error(err: JsonRejection) -> Response {
-    api_error(
-        StatusCode::BAD_REQUEST,
-        "invalid_request_error",
-        err.body_text(),
-    )
+    api_error(err.status(), "invalid_request_error", err.body_text())
 }
 
 fn hub_error_response(err: HubError) -> Response {
@@ -668,4 +680,11 @@ fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+fn next_media_seed() -> u64 {
+    let mut seed = NEXT_MEDIA_SEED.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
+    seed = (seed ^ (seed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    seed = (seed ^ (seed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    seed ^ (seed >> 31)
 }

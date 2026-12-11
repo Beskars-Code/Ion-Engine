@@ -6,16 +6,18 @@
 mod recorder;
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use ion_engine::ModelRegistry;
-use ion_hal::{GpuSample, HardwareMonitor, HostSample};
+use ion_engine::{ModelRegistry, ProgressStage};
+use ion_hal::{GpuSample, HardwareMonitor, HardwareSample, HostSample};
 use ion_model::{ModelKind, ModelManifest};
 use serde::Serialize;
 
 use super::worker::ServerStatusSnapshot;
 use recorder::{LiveCounters, ModelStats, RequestEntry};
 pub use recorder::{Outcome, Recorder, RequestRecord};
+
+const HARDWARE_SAMPLE_TTL: Duration = Duration::from_secs(1);
 
 /// Response body of `GET /v1/telemetry`.
 #[derive(Serialize)]
@@ -90,8 +92,26 @@ struct ModelTelemetry {
 /// Owns the hardware sampler and the recorder behind `GET /v1/telemetry`.
 pub struct Telemetry {
     started: Instant,
-    hardware: Mutex<HardwareMonitor>,
+    hardware: Mutex<HardwareSampler>,
     recorder: Recorder,
+}
+
+struct HardwareSampler {
+    monitor: HardwareMonitor,
+    last_sample: Option<(Instant, HardwareSample)>,
+}
+
+impl HardwareSampler {
+    fn sample(&mut self) -> HardwareSample {
+        if let Some((sampled_at, sample)) = &self.last_sample
+            && sampled_at.elapsed() < HARDWARE_SAMPLE_TTL
+        {
+            return sample.clone();
+        }
+        let sample = self.monitor.sample();
+        self.last_sample = Some((Instant::now(), sample.clone()));
+        sample
+    }
 }
 
 impl Telemetry {
@@ -99,7 +119,10 @@ impl Telemetry {
     pub fn new(ordinal: usize) -> Self {
         Self {
             started: Instant::now(),
-            hardware: Mutex::new(HardwareMonitor::new(ordinal)),
+            hardware: Mutex::new(HardwareSampler {
+                monitor: HardwareMonitor::new(ordinal),
+                last_sample: None,
+            }),
             recorder: Recorder::default(),
         }
     }
@@ -111,7 +134,7 @@ impl Telemetry {
 
     /// Marks `model_id` as loading and returns when the load began.
     pub fn load_started(&self, model_id: &str) -> Instant {
-        let vram_before_load_bytes = self.hardware().vram_used_bytes();
+        let vram_before_load_bytes = self.hardware().monitor.vram_used_bytes();
         self.recorder.load_started(model_id, vram_before_load_bytes);
         Instant::now()
     }
@@ -153,7 +176,7 @@ impl Telemetry {
         }
     }
 
-    fn hardware(&self) -> MutexGuard<'_, HardwareMonitor> {
+    fn hardware(&self) -> MutexGuard<'_, HardwareSampler> {
         self.hardware.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -162,7 +185,12 @@ fn model_state(model_id: &str, engine: &ServerStatusSnapshot, loading: Option<&s
     if engine.model_id == model_id {
         return ModelState::Resident;
     }
-    if loading == Some(model_id) {
+    if loading == Some(model_id)
+        || engine
+            .active_job
+            .as_ref()
+            .is_some_and(|job| job.stage == ProgressStage::Switching && job.model_id == model_id)
+    {
         return ModelState::Loading;
     }
     ModelState::Idle
