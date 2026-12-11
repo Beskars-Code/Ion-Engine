@@ -48,14 +48,19 @@ use self::dit::{FirstBlockCache, QwenImage21DiT};
 use self::vae::QwenImage21Vae;
 use crate::error::{EngineError, Result};
 use crate::media::codec::{encode_latent_preview_png, resize_image};
-use crate::media::qwen3_vl::{PromptCache, Qwen3VlEncoder, Qwen3VlOutput, Qwen3VlPromptStyle};
+use crate::media::latent_layout::{chw_to_hwc, hwc_to_chw};
+use crate::media::progress::VramProgress;
+use crate::media::qwen3_vl::{
+    PromptCache, PromptPair, Qwen3VlEncoder, Qwen3VlOutput, Qwen3VlPromptStyle,
+};
+use crate::media::scheduler::sample_noise_gpu;
 use crate::media::scheduler::{
     FlowMatchConfig, FlowMatchEulerScheduler, GpuFlowSampler, NoiseScheduler, SigmaSchedule,
 };
 use crate::media::streaming::GpuBuffer;
 use crate::media::{
-    ImageOutput, ImageRequest, MediaPipeline, ProgressCallback, ProgressEvent, ProgressStage,
-    check_cancelled, resolve_registered_lora,
+    ImageOutput, ImageRequest, MediaPipeline, ProgressCallback, ProgressStage, check_cancelled,
+    resolve_registered_lora,
 };
 
 type DitCacheKey = (Option<PathBuf>, u32);
@@ -68,8 +73,7 @@ pub struct QwenImage21Pipeline {
     linear: MediaLinearRunner,
     prompt_cache: PromptCache,
     cached_dit: Option<(DitCacheKey, QwenImage21DiT)>,
-    active_vram: u64,
-    total_vram: u64,
+    progress: VramProgress,
 }
 
 impl QwenImage21Pipeline {
@@ -85,10 +89,9 @@ impl QwenImage21Pipeline {
             linear,
             prompt_cache: PromptCache::new(8),
             cached_dit: None,
-            active_vram: 0,
-            total_vram: 0,
+            progress: VramProgress::default(),
         };
-        pipe.sample_vram_bytes();
+        pipe.progress.sample(&pipe.ctx);
         Ok(pipe)
     }
 
@@ -104,14 +107,6 @@ impl QwenImage21Pipeline {
         Ok(())
     }
 
-    fn sample_vram_bytes(&mut self) -> u64 {
-        if let Ok((free, total)) = self.ctx.memory_info() {
-            self.active_vram = total.saturating_sub(free) as u64;
-            self.total_vram = total as u64;
-        }
-        self.active_vram
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn emit(
         &mut self,
@@ -123,19 +118,8 @@ impl QwenImage21Pipeline {
         msg: impl Into<String>,
         preview_b64: Option<String>,
     ) {
-        let vram = self.sample_vram_bytes();
-        if let Some(cb) = cb {
-            cb(ProgressEvent {
-                stage,
-                step,
-                total_steps: total,
-                vram_used_mib: vram / (1024 * 1024),
-                vram_total_mib: self.total_vram / (1024 * 1024),
-                elapsed_ms: started.elapsed().as_millis() as u64,
-                message: msg.into(),
-                preview_b64,
-            });
-        }
+        self.progress
+            .emit(&self.ctx, cb, started, stage, step, total, msg, preview_b64);
     }
 }
 
@@ -145,7 +129,7 @@ impl MediaPipeline for QwenImage21Pipeline {
     }
 
     fn active_vram_bytes(&self) -> u64 {
-        self.active_vram
+        self.progress.used
     }
 
     fn generate_image(
@@ -160,7 +144,7 @@ impl MediaPipeline for QwenImage21Pipeline {
         }
         let _ = self.ops.release_scratch(&self.stream);
         let _ = self.ctx.synchronize();
-        self.sample_vram_bytes();
+        self.progress.sample(&self.ctx);
         res
     }
 }
@@ -199,12 +183,7 @@ impl QwenImage21Pipeline {
             });
         }
 
-        let tok_comp = self.manifest.component("tokenizer")?;
-        let tok_rel = tok_comp
-            .path
-            .as_deref()
-            .ok_or_else(|| EngineError::InvalidMediaRequest("missing tokenizer path".into()))?;
-        let tok_path = self.manifest.resolve_path(tok_rel);
+        let tok_path = super::tokenizer_path(&self.manifest)?;
 
         // Pre-align input images once to multiples of 32 within `[384^2, 768^2]` so that
         // Qwen3-VL ViT merged tokens (stride 32) and VAE latents (stride 16) satisfy the
@@ -218,16 +197,16 @@ impl QwenImage21Pipeline {
         // Stage 1: Encode prompt (+ optional reference images) via layer-streamed Qwen3-VL-8B
         // with bounded host-RAM LRU caching for instant seed re-rolls.
         let style = Qwen3VlPromptStyle::QwenImage21;
-        let cached_pos = self.prompt_cache.get(&req.prompt, &aligned_inputs, style);
         let need_neg = req.guidance_scale > 1.0;
         let neg_str = req.negative_prompt.as_deref().unwrap_or("");
-        let cached_neg = if need_neg {
-            self.prompt_cache.get(neg_str, &aligned_inputs, style)
-        } else {
-            None
-        };
-        let (pos_cond, neg_cond) = match (cached_pos, need_neg, cached_neg) {
-            (Some(pos), false, _) => {
+        let prompts = self.prompt_cache.lookup_pair(
+            &req.prompt,
+            need_neg.then_some(neg_str),
+            &aligned_inputs,
+            style,
+        );
+        let (pos_cond, neg_cond) = match prompts {
+            PromptPair::Ready(pos, neg) => {
                 self.emit(
                     on_progress,
                     started,
@@ -237,22 +216,9 @@ impl QwenImage21Pipeline {
                     "Prompt cache hit",
                     None,
                 );
-                (pos, None)
+                (pos, neg)
             }
-            (Some(pos), true, Some(neg)) => {
-                self.emit(
-                    on_progress,
-                    started,
-                    ProgressStage::EncodingPrompt,
-                    0,
-                    req.steps,
-                    "Prompt cache hit",
-                    None,
-                );
-                (pos, Some(neg))
-            }
-            (cached_pos, _, cached_neg) => {
-                // Keep warm resident DiT across prompt encoding when at least 2.4 GiB stays free.
+            PromptPair::Pending(pending) => {
                 self.evict_cached_dit_if_tight(2_400_000_000)?;
                 self.emit(
                     on_progress,
@@ -275,53 +241,19 @@ impl QwenImage21Pipeline {
                     "Encoding prompt",
                     None,
                 );
-                let pos = match cached_pos {
-                    Some(p) => p,
-                    None => {
-                        let encoded = encoder.encode(
-                            &self.ops,
-                            &self.linear,
-                            &self.stream,
-                            &req.prompt,
-                            &aligned_inputs,
-                            style,
-                        )?;
-                        self.prompt_cache.insert(
-                            &req.prompt,
-                            &aligned_inputs,
-                            style,
-                            encoded.clone(),
-                        );
-                        encoded
-                    }
-                };
-                let neg = if need_neg {
-                    match cached_neg {
-                        Some(n) => Some(n),
-                        None => {
-                            let encoded = encoder.encode(
-                                &self.ops,
-                                &self.linear,
-                                &self.stream,
-                                neg_str,
-                                &aligned_inputs,
-                                style,
-                            )?;
-                            self.prompt_cache.insert(
-                                neg_str,
-                                &aligned_inputs,
-                                style,
-                                encoded.clone(),
-                            );
-                            Some(encoded)
-                        }
-                    }
-                } else {
-                    None
-                };
+                let encoded = self.prompt_cache.encode_pair(pending, |prompt| {
+                    encoder.encode(
+                        &self.ops,
+                        &self.linear,
+                        &self.stream,
+                        prompt,
+                        &aligned_inputs,
+                        style,
+                    )
+                })?;
                 drop(encoder);
                 self.ctx.synchronize()?;
-                (pos, neg)
+                encoded
             }
         };
 
@@ -455,7 +387,7 @@ impl QwenImage21Pipeline {
             let loaded = QwenImage21DiT::load(dit_cfg, &dit_weights, lora_ref, stream_blocks)?;
             (loaded, stream_blocks)
         };
-        self.sample_vram_bytes();
+        self.progress.sample(&self.ctx);
 
         let mut sched_cfg = FlowMatchConfig::qwen_image_21();
         if lora_path.is_some() {
@@ -490,6 +422,7 @@ impl QwenImage21Pipeline {
                 coarse_tokens * vae_cfg.z_dim,
                 req.seed,
             )?;
+            self.stream.synchronize()?;
             let tc_needed = (coarse_tokens as u64)
                 .saturating_mul(hidden)
                 .saturating_mul(if neg_cond.is_some() { 8 } else { 4 })
@@ -564,6 +497,7 @@ impl QwenImage21Pipeline {
                 target_tokens * vae_cfg.z_dim,
                 req.seed.wrapping_add(1),
             )?;
+            self.stream.synchronize()?;
             let eps_hwc = eps_gpu.read_f32(target_tokens * vae_cfg.z_dim)?;
             drop(eps_gpu);
             let sigma0 = refine_sched.sigmas[0];
@@ -616,6 +550,7 @@ impl QwenImage21Pipeline {
                 target_tokens * vae_cfg.z_dim,
                 req.seed,
             )?;
+            self.stream.synchronize()?;
 
             let tc_needed = (target_tokens as u64)
                 .saturating_mul(hidden)
@@ -658,7 +593,7 @@ impl QwenImage21Pipeline {
             self.cached_dit = Some((dit_key, dit));
         } else {
             drop(dit);
-            self.active_vram = 0;
+            self.progress.used = 0;
             self.ctx.synchronize()?;
         }
 
@@ -688,15 +623,10 @@ impl QwenImage21Pipeline {
         )?;
         drop(vae);
         self.ctx.synchronize()?;
-        self.sample_vram_bytes();
+        self.progress.sample(&self.ctx);
         check_cancelled(cancel)?;
 
-        Ok(ImageOutput {
-            image,
-            seed: req.seed,
-            steps: req.steps,
-            elapsed_ms: started.elapsed().as_millis() as u64,
-        })
+        Ok(ImageOutput::from_request(image, req, started))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -863,37 +793,6 @@ pub(crate) fn align_condition_image_dims(w: u32, h: u32) -> (u32, u32) {
         th = ((th * s / unit).ceil().max(1.0)) * unit;
     }
     (tw as u32, th as u32)
-}
-
-fn chw_to_hwc(chw: &[f32], c: usize, h: usize, w: usize) -> Vec<f32> {
-    let hw = h * w;
-    let mut out = vec![0f32; c * hw];
-    for p in 0..hw {
-        for ch in 0..c {
-            out[p * c + ch] = chw[ch * hw + p];
-        }
-    }
-    out
-}
-
-fn hwc_to_chw(hwc: &[f32], c: usize, h: usize, w: usize) -> Vec<f32> {
-    let hw = h * w;
-    let mut out = vec![0f32; c * hw];
-    for p in 0..hw {
-        for ch in 0..c {
-            out[ch * hw + p] = hwc[p * c + ch];
-        }
-    }
-    out
-}
-
-fn sample_noise_gpu(ops: &KernelOps, stream: &Stream, n: usize, seed: u64) -> Result<GpuBuffer> {
-    let noise_gpu = GpuBuffer::alloc(n * 4)?;
-    unsafe {
-        ops.philox_randn_f32(stream, noise_gpu.ptr(), n as u64, seed)?;
-    }
-    stream.synchronize()?;
-    Ok(noise_gpu)
 }
 
 fn require_hires_vram(free: u64, needed: u64, stage: &str) -> Result<()> {

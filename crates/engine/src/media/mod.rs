@@ -5,11 +5,17 @@ pub mod codec;
 pub mod factory;
 pub mod flux2;
 pub mod ideogram46;
+mod latent_layout;
 pub mod minimax_h3;
+mod progress;
+mod qwen3;
 pub mod qwen3_vl;
 pub mod qwen_image21;
 pub mod scheduler;
 pub mod streaming;
+mod tiling;
+mod vae_blocks;
+mod vae_weights;
 pub mod workflow;
 
 use std::path::PathBuf;
@@ -131,18 +137,7 @@ impl ImageRequest {
                 self.steps
             )));
         }
-        if !self.guidance_scale.is_finite() || !(0.0..=30.0).contains(&self.guidance_scale) {
-            return Err(EngineError::InvalidMediaRequest(format!(
-                "guidance_scale {} must be finite within 0.0..=30.0",
-                self.guidance_scale
-            )));
-        }
-        if !self.lora_strength.is_finite() || !(0.0..=4.0).contains(&self.lora_strength) {
-            return Err(EngineError::InvalidMediaRequest(format!(
-                "lora_strength {} must be finite within 0.0..=4.0",
-                self.lora_strength
-            )));
-        }
+        validate_guidance_and_lora(self.guidance_scale, self.lora_strength)?;
         let _ = resolve_registered_lora(manifest, self.lora.as_deref())?;
         if !self.input_images.is_empty() && !manifest.has_capability(ModelCapability::ImageEdit) {
             return Err(EngineError::UnsupportedCapability {
@@ -162,6 +157,17 @@ pub struct ImageOutput {
     pub seed: u64,
     pub steps: u32,
     pub elapsed_ms: u64,
+}
+
+impl ImageOutput {
+    fn from_request(image: ImageBuffer, req: &ImageRequest, started: std::time::Instant) -> Self {
+        Self {
+            image,
+            seed: req.seed,
+            steps: req.steps,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        }
+    }
 }
 
 /// Validated video (+ optional stereo audio) generation request.
@@ -215,18 +221,7 @@ impl VideoRequest {
                 self.fps
             )));
         }
-        if !self.guidance_scale.is_finite() || !(0.0..=30.0).contains(&self.guidance_scale) {
-            return Err(EngineError::InvalidMediaRequest(format!(
-                "guidance_scale {} must be finite within 0.0..=30.0",
-                self.guidance_scale
-            )));
-        }
-        if !self.lora_strength.is_finite() || !(0.0..=4.0).contains(&self.lora_strength) {
-            return Err(EngineError::InvalidMediaRequest(format!(
-                "lora_strength {} must be finite within 0.0..=4.0",
-                self.lora_strength
-            )));
-        }
+        validate_guidance_and_lora(self.guidance_scale, self.lora_strength)?;
         let _ = resolve_registered_lora(manifest, self.lora.as_deref())?;
         let has_frame_cond = self.first_frame.is_some()
             || self.last_frame.is_some()
@@ -260,6 +255,31 @@ impl VideoRequest {
         factory::validate_family_video_request(manifest, self)?;
         Ok(())
     }
+}
+
+fn validate_guidance_and_lora(guidance: f32, strength: f32) -> Result<()> {
+    if !guidance.is_finite() || !(0.0..=30.0).contains(&guidance) {
+        return Err(EngineError::InvalidMediaRequest(format!(
+            "guidance_scale {} must be finite within 0.0..=30.0",
+            guidance
+        )));
+    }
+    if !strength.is_finite() || !(0.0..=4.0).contains(&strength) {
+        return Err(EngineError::InvalidMediaRequest(format!(
+            "lora_strength {} must be finite within 0.0..=4.0",
+            strength
+        )));
+    }
+    Ok(())
+}
+
+fn tokenizer_path(manifest: &ModelManifest) -> Result<PathBuf> {
+    let path = manifest
+        .component("tokenizer")?
+        .path
+        .as_deref()
+        .ok_or_else(|| EngineError::InvalidMediaRequest("missing tokenizer path".into()))?;
+    Ok(manifest.resolve_path(path))
 }
 
 /// Resolves an optional LoRA selector exclusively against manifest-registered

@@ -4,18 +4,19 @@
 //! denoised latents -> RGBA8 pixels) in pure Rust + CUDA using `vision.cu`.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
-use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 
 use ion_hal::{DevicePtr, Stream};
 use ion_kernels::KernelOps;
-use ion_kernels::linear::{MediaLinearRunner, MediaLinearWeight, MediaWeightEncoding};
+use ion_kernels::linear::MediaLinearRunner;
 use ion_kernels::ops::Conv3dArgs;
-use ion_model::{QwenImage21VaeConfig, WeightIndex};
+use ion_model::QwenImage21VaeConfig;
 
 use crate::error::{EngineError, Result};
-use crate::media::streaming::{GpuBuffer, bf16_bytes_to_f32, f32_to_bf16_bytes};
+use crate::media::streaming::GpuBuffer;
+use crate::media::tiling::TileSize;
+use crate::media::vae_blocks::{Conv2d, spatial_attention_bf16};
+use crate::media::vae_weights::VaeWeights;
 use crate::media::{ImageBuffer, check_cancelled};
 
 const VAE_RMS_EPS: f32 = 1e-12;
@@ -99,55 +100,23 @@ impl VaeScratch {
 /// GPU-accelerated RGBA encoder/decoder for `Qwen-Image-2.1`.
 pub struct QwenImage21Vae {
     cfg: QwenImage21VaeConfig,
-    weights: WeightIndex,
-    f32_cache: RefCell<HashMap<String, Rc<GpuBuffer>>>,
-    bf16_cache: RefCell<HashMap<String, Rc<GpuBuffer>>>,
+    weights: VaeWeights,
     scratch: RefCell<VaeScratch>,
 }
 
 impl QwenImage21Vae {
     pub fn open(cfg: QwenImage21VaeConfig, weight_paths: &[std::path::PathBuf]) -> Result<Self> {
-        let weights = WeightIndex::open_files(weight_paths)?;
+        if cfg.dim_mult.is_empty() || !(1..=4).contains(&cfg.in_channels) {
+            return Err(EngineError::InvalidMediaRequest(
+                "Qwen-Image VAE needs block dimensions and 1 to 4 input channels".into(),
+            ));
+        }
+        let weights = VaeWeights::open(weight_paths)?;
         Ok(Self {
             cfg,
             weights,
-            f32_cache: RefCell::new(HashMap::new()),
-            bf16_cache: RefCell::new(HashMap::new()),
             scratch: RefCell::new(VaeScratch::default()),
         })
-    }
-
-    fn get_f32_tensor(&self, key: &str, expected_elems: usize) -> Result<Rc<GpuBuffer>> {
-        if let Some(buf) = self.f32_cache.borrow().get(key) {
-            return Ok(Rc::clone(buf));
-        }
-        let buf = Rc::new(load_f32_tensor(&self.weights, key, expected_elems)?);
-        self.f32_cache
-            .borrow_mut()
-            .insert(key.to_owned(), Rc::clone(&buf));
-        Ok(buf)
-    }
-
-    fn get_optional_f32_tensor(
-        &self,
-        key: &str,
-        expected_elems: usize,
-    ) -> Result<Option<Rc<GpuBuffer>>> {
-        if !self.weights.contains(key) {
-            return Ok(None);
-        }
-        Ok(Some(self.get_f32_tensor(key, expected_elems)?))
-    }
-
-    fn get_bf16_tensor(&self, key: &str, expected_elems: usize) -> Result<Rc<GpuBuffer>> {
-        if let Some(buf) = self.bf16_cache.borrow().get(key) {
-            return Ok(Rc::clone(buf));
-        }
-        let buf = Rc::new(load_bf16_tensor(&self.weights, key, expected_elems)?);
-        self.bf16_cache
-            .borrow_mut()
-            .insert(key.to_owned(), Rc::clone(&buf));
-        Ok(buf)
     }
 
     pub fn config(&self) -> &QwenImage21VaeConfig {
@@ -167,78 +136,16 @@ impl QwenImage21Vae {
         img: &ImageBuffer,
     ) -> Result<Vec<f32>> {
         let scale = self.cfg.scale_factor_spatial;
-        let lh = (img.height as usize) / scale;
-        let lw = (img.width as usize) / scale;
-        if lh <= VAE_TILE_LATENT && lw <= VAE_TILE_LATENT {
+        let tile = TileSize {
+            side: VAE_TILE_LATENT,
+            overlap: VAE_TILE_OVERLAP,
+        };
+        if tile.fits(img.height as usize / scale, img.width as usize / scale) {
             return self.encode_tile(ops, linear, stream, img);
         }
-        self.encode_tiled(ops, linear, stream, img)
-    }
-
-    fn encode_tiled(
-        &self,
-        ops: &KernelOps,
-        linear: &MediaLinearRunner,
-        stream: &Stream,
-        img: &ImageBuffer,
-    ) -> Result<Vec<f32>> {
-        let scale = self.cfg.scale_factor_spatial;
-        let full_w = img.width as usize;
-        let lh = (img.height as usize) / scale;
-        let lw = full_w / scale;
-        let z_dim = self.cfg.z_dim;
-        let stride = VAE_TILE_LATENT - VAE_TILE_OVERLAP;
-        let ys = tile_spans(lh, VAE_TILE_LATENT, stride);
-        let xs = tile_spans(lw, VAE_TILE_LATENT, stride);
-
-        let mut accum_lat = vec![0.0f32; z_dim * lh * lw];
-        let mut accum_w = vec![0.0f32; lh * lw];
-
-        for &(y0, y1) in &ys {
-            let th = y1 - y0;
-            let wy = feather_weights_1d(th, VAE_TILE_OVERLAP, y0 > 0, y1 < lh);
-            let py0 = y0 * scale;
-            let tile_h_px = th * scale;
-            for &(x0, x1) in &xs {
-                let tw = x1 - x0;
-                let wx = feather_weights_1d(tw, VAE_TILE_OVERLAP, x0 > 0, x1 < lw);
-                let px0 = x0 * scale;
-                let tile_w_px = tw * scale;
-
-                let mut tile_rgba = vec![0u8; tile_h_px * tile_w_px * 4];
-                for dy in 0..tile_h_px {
-                    let src_off = ((py0 + dy) * full_w + px0) * 4;
-                    let dst_off = dy * tile_w_px * 4;
-                    tile_rgba[dst_off..dst_off + tile_w_px * 4]
-                        .copy_from_slice(&img.rgba[src_off..src_off + tile_w_px * 4]);
-                }
-                let tile_img = ImageBuffer::new(tile_w_px as u32, tile_h_px as u32, tile_rgba)?;
-                let tile_lat = self.encode_tile(ops, linear, stream, &tile_img)?;
-
-                for (dy, &fy) in wy.iter().enumerate() {
-                    let gy = y0 + dy;
-                    for (dx, &fx) in wx.iter().enumerate() {
-                        let gx = x0 + dx;
-                        let w = fy * fx;
-                        let g_idx = gy * lw + gx;
-                        let t_idx = dy * tw + dx;
-                        accum_w[g_idx] += w;
-                        for c in 0..z_dim {
-                            accum_lat[c * lh * lw + g_idx] += tile_lat[c * th * tw + t_idx] * w;
-                        }
-                    }
-                }
-            }
-        }
-
-        let spatial = lh * lw;
-        for (p, &w_sum) in accum_w.iter().enumerate() {
-            let inv = if w_sum > 1e-6 { 1.0 / w_sum } else { 0.0 };
-            for c in 0..z_dim {
-                accum_lat[c * spatial + p] *= inv;
-            }
-        }
-        Ok(accum_lat)
+        tile.encode(img, scale, self.cfg.z_dim, |image| {
+            self.encode_tile(ops, linear, stream, image)
+        })
     }
 
     fn encode_tile(
@@ -249,7 +156,7 @@ impl QwenImage21Vae {
         img: &ImageBuffer,
     ) -> Result<Vec<f32>> {
         let (h, w) = (img.height as usize, img.width as usize);
-        let input_f32 = rgba_to_chw_f32(img);
+        let input_f32 = rgba_to_chw_f32(img, self.cfg.in_channels);
         self.scratch
             .borrow_mut()
             .write_slot_f32(0, &input_f32, stream)?;
@@ -263,7 +170,7 @@ impl QwenImage21Vae {
             0,
             1,
             "encoder.conv1",
-            4,
+            self.cfg.in_channels,
             ch,
             h,
             w,
@@ -273,11 +180,15 @@ impl QwenImage21Vae {
         )?;
         let mut cur = 1;
 
-        let stage_dims = [96usize, 192, 384, 768, 768];
-        let temporal_down = [false, true, true, true, false];
-        for (stage, &out_ch) in stage_dims.iter().enumerate() {
-            let downsample = stage < 4;
-            let factor_t = if temporal_down[stage] { 2 } else { 1 };
+        let down_stages = self.cfg.dim_mult.len() - 1;
+        for (stage, &mult) in self.cfg.dim_mult.iter().enumerate() {
+            let out_ch = self.cfg.base_dim * mult;
+            let downsample = stage < down_stages;
+            let factor_t = if downsample {
+                self.temporal_factor(stage)
+            } else {
+                1
+            };
             let factor_s = if downsample { 2 } else { 1 };
             let nh = cur_h / factor_s;
             let nw = cur_w / factor_s;
@@ -310,7 +221,10 @@ impl QwenImage21Vae {
             }
             if downsample {
                 let next = (cur + 1) % 3;
-                let rs = format!("encoder.downsamples.{stage}.downsamples.2.resample.1");
+                let rs = format!(
+                    "encoder.downsamples.{stage}.downsamples.{}.resample.1",
+                    self.cfg.num_res_blocks
+                );
                 self.conv2d_down_slot(ops, stream, cur, next, &rs, ch, cur_h, cur_w)?;
                 cur = next;
             }
@@ -322,46 +236,16 @@ impl QwenImage21Vae {
             }
         }
 
-        let (tmp_a, tmp_b) = [(1, 2), (0, 2), (0, 1)][cur];
-        cur = self.resblock_slot(
+        cur = self.middle(
             ops,
             linear,
             stream,
             cur,
-            tmp_a,
-            tmp_b,
-            "encoder.middle.0",
-            ch,
-            ch,
-            cur_h,
-            cur_w,
-        )?;
-        let (tmp_a, tmp_b) = [(1, 2), (0, 2), (0, 1)][cur];
-        self.mid_attention_slot(
-            ops,
-            linear,
-            stream,
-            cur,
-            tmp_a,
-            tmp_b,
-            "encoder.middle.1",
+            "encoder.middle",
             ch,
             cur_h,
             cur_w,
             false,
-        )?;
-        cur = self.resblock_slot(
-            ops,
-            linear,
-            stream,
-            cur,
-            tmp_a,
-            tmp_b,
-            "encoder.middle.2",
-            ch,
-            ch,
-            cur_h,
-            cur_w,
         )?;
 
         let (norm_slot, out_slot) = [(1, 2), (0, 2), (0, 1)][cur];
@@ -451,60 +335,22 @@ impl QwenImage21Vae {
         cancel: Option<&AtomicBool>,
     ) -> Result<ImageBuffer> {
         let scale = self.cfg.scale_factor_spatial;
-        let out_h = lh * scale;
-        let out_w = lw * scale;
-        let stride = tile_latent - VAE_TILE_OVERLAP;
-        let overlap_px = VAE_TILE_OVERLAP * scale;
-        let ys = tile_spans(lh, tile_latent, stride);
-        let xs = tile_spans(lw, tile_latent, stride);
-
         let channels = self.cfg.out_channels.min(4);
-        let out_area = out_h * out_w;
-        let mut accum_chw = vec![0.0f32; channels * out_area];
-        let mut accum_w = vec![0.0f32; out_area];
-
-        for &(y0, y1) in &ys {
-            let th = y1 - y0;
-            let tile_h_px = th * scale;
-            let wy = feather_weights_1d(tile_h_px, overlap_px, y0 > 0, y1 < lh);
-            for &(x0, x1) in &xs {
-                check_cancelled(cancel)?;
-                let tw = x1 - x0;
-                let tile_w_px = tw * scale;
-                let wx = feather_weights_1d(tile_w_px, overlap_px, x0 > 0, x1 < lw);
-
-                let tile_lat = slice_latent_tile(latents, self.cfg.z_dim, lh, lw, y0, y1, x0, x1);
-                let (tile_chw, _, _) = self.decode_tile(ops, linear, stream, &tile_lat, th, tw)?;
-                let tile_area = tile_h_px * tile_w_px;
-                let py0 = y0 * scale;
-                let px0 = x0 * scale;
-
-                for (dy, &fy) in wy.iter().enumerate() {
-                    let gy = py0 + dy;
-                    for (dx, &fx) in wx.iter().enumerate() {
-                        let gx = px0 + dx;
-                        let w = fy * fx;
-                        let src = dy * tile_w_px + dx;
-                        let dst_px = gy * out_w + gx;
-                        accum_w[dst_px] += w;
-                        for c in 0..channels {
-                            accum_chw[c * out_area + dst_px] += tile_chw[c * tile_area + src] * w;
-                        }
-                    }
-                }
-            }
-        }
-
-        for channel in accum_chw.chunks_mut(out_area) {
-            for (sample, &weight) in channel.iter_mut().zip(&accum_w) {
-                *sample = if weight > 1e-6 {
-                    *sample / weight
-                } else {
-                    -1.0
-                };
-            }
-        }
-        chw_f32_to_rgba(&accum_chw, channels, out_w as u32, out_h as u32)
+        let tile = TileSize {
+            side: tile_latent,
+            overlap: VAE_TILE_OVERLAP,
+        };
+        let pixels = tile.decode(
+            latents,
+            lh,
+            lw,
+            scale,
+            self.cfg.z_dim,
+            channels,
+            cancel,
+            |z, h, w| self.decode_tile(ops, linear, stream, z, h, w),
+        )?;
+        chw_f32_to_rgba(&pixels, channels, (lw * scale) as u32, (lh * scale) as u32)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -548,7 +394,7 @@ impl QwenImage21Vae {
             1,
             0,
         )?;
-        let mut ch = self.cfg.decoder_base_dim * 8;
+        let mut ch = self.cfg.decoder_base_dim * self.cfg.dim_mult.last().unwrap();
         self.conv2d_slot(
             ops,
             linear,
@@ -565,53 +411,24 @@ impl QwenImage21Vae {
             1,
         )?;
 
-        // decoder.middle.{0,1,2}
-        let mut cur = self.resblock_slot(
+        let mut cur = self.middle(
             ops,
             linear,
             stream,
             0,
-            1,
-            2,
-            "decoder.middle.0",
-            ch,
-            ch,
-            cur_h,
-            cur_w,
-        )?;
-        self.mid_attention_slot(
-            ops,
-            linear,
-            stream,
-            cur,
-            0,
-            1,
-            "decoder.middle.1",
+            "decoder.middle",
             ch,
             cur_h,
             cur_w,
             true,
         )?;
-        cur = self.resblock_slot(
-            ops,
-            linear,
-            stream,
-            cur,
-            0,
-            1,
-            "decoder.middle.2",
-            ch,
-            ch,
-            cur_h,
-            cur_w,
-        )?;
 
         // decoder.upsamples.{0..4} (`is_residual = true`: 4 ResBlocks each + 2x nearest
         // upsample + GPU `QwenImage21DupUp3D` outer skip on stages 0..3 with `first_chunk = true`).
-        let stage_dims = [1152usize, 1152, 576, 288, 144];
-        let temporal_up = [true, true, true, false, false];
-        for (stage, &out_ch) in stage_dims.iter().enumerate() {
-            let up_flag = stage < 4;
+        let up_stages = self.cfg.dim_mult.len() - 1;
+        for (stage, &mult) in self.cfg.dim_mult.iter().rev().enumerate() {
+            let out_ch = self.cfg.decoder_base_dim * mult;
+            let up_flag = stage < up_stages;
             let in_ch = ch;
             let in_h = cur_h;
             let in_w = cur_w;
@@ -671,7 +488,10 @@ impl QwenImage21Vae {
                         2,
                     )?;
                 }
-                let rs = format!("decoder.upsamples.{stage}.upsamples.3.resample.1");
+                let rs = format!(
+                    "decoder.upsamples.{stage}.upsamples.{}.resample.1",
+                    self.cfg.num_res_blocks + 1
+                );
                 self.conv2d_slot(
                     ops, linear, stream, up_slot, out_slot, &rs, ch, ch, nh, nw, 3, 1, 1,
                 )?;
@@ -679,7 +499,7 @@ impl QwenImage21Vae {
                 cur_w = nw;
 
                 // Reuse `up_slot` for GPU `dup_up_3d_first_chunk` skip and add in-place into `out_slot`.
-                let factor_t = if temporal_up[stage] { 2 } else { 1 };
+                let factor_t = self.temporal_factor(up_stages - stage - 1);
                 let (stage_in_ptr, skip_ptr, out_ptr) = {
                     let sc = self.scratch.borrow();
                     (sc.slot_ptr(3), sc.slot_ptr(up_slot), sc.slot_ptr(out_slot))
@@ -747,6 +567,72 @@ impl QwenImage21Vae {
             .borrow()
             .read_slot_f32(out_slot, self.cfg.out_channels * cur_h * cur_w)?;
         Ok((pixels, cur_w, cur_h))
+    }
+
+    fn temporal_factor(&self, stage: usize) -> u32 {
+        1 + u32::from(
+            self.cfg
+                .temperal_downsample
+                .get(stage)
+                .copied()
+                .unwrap_or((1..4).contains(&stage)),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn middle(
+        &self,
+        ops: &KernelOps,
+        linear: &MediaLinearRunner,
+        stream: &Stream,
+        slot: usize,
+        prefix: &str,
+        ch: usize,
+        h: usize,
+        w: usize,
+        tensor_cores: bool,
+    ) -> Result<usize> {
+        let (tmp_a, tmp_b) = [(1, 2), (0, 2), (0, 1)][slot];
+        let cur = self.resblock_slot(
+            ops,
+            linear,
+            stream,
+            slot,
+            tmp_a,
+            tmp_b,
+            &format!("{prefix}.0"),
+            ch,
+            ch,
+            h,
+            w,
+        )?;
+        let (tmp_a, tmp_b) = [(1, 2), (0, 2), (0, 1)][cur];
+        self.mid_attention_slot(
+            ops,
+            linear,
+            stream,
+            cur,
+            tmp_a,
+            tmp_b,
+            &format!("{prefix}.1"),
+            ch,
+            h,
+            w,
+            tensor_cores,
+        )?;
+        self.resblock_slot(
+            ops,
+            linear,
+            stream,
+            cur,
+            tmp_a,
+            tmp_b,
+            &format!("{prefix}.2"),
+            ch,
+            ch,
+            h,
+            w,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -819,7 +705,7 @@ impl QwenImage21Vae {
 
         let skip_key = format!("{prefix}.shortcut.weight");
         let elems = (cout * h * w) as u64;
-        if self.weights.contains(&skip_key) {
+        let skip_slot = if self.weights.index.contains(&skip_key) {
             self.conv2d_slot(
                 ops,
                 linear,
@@ -835,21 +721,19 @@ impl QwenImage21Vae {
                 1,
                 0,
             )?;
-            let (skip_ptr, out_ptr) = {
-                let sc = self.scratch.borrow();
-                (sc.slot_ptr(tmp_a), sc.slot_ptr(tmp_b))
-            };
-            unsafe {
-                ops.scale_add_f32(stream, skip_ptr, out_ptr, 1.0, elems)?;
-            }
+            tmp_a
         } else {
-            let (in_ptr, out_ptr) = {
-                let sc = self.scratch.borrow();
-                (sc.slot_ptr(in_slot), sc.slot_ptr(tmp_b))
-            };
-            unsafe {
-                ops.scale_add_f32(stream, in_ptr, out_ptr, 1.0, elems)?;
-            }
+            in_slot
+        };
+        let sc = self.scratch.borrow();
+        unsafe {
+            ops.scale_add_f32(
+                stream,
+                sc.slot_ptr(skip_slot),
+                sc.slot_ptr(tmp_b),
+                1.0,
+                elems,
+            )?;
         }
         Ok(tmp_b)
     }
@@ -904,32 +788,21 @@ impl QwenImage21Vae {
                 let attn = sc.ensure_slot(tmp_a, ch * hw * 4, stream)?;
                 (sc.slot_ptr(tmp_b), attn)
             };
-            let q_bf16_bytes = (hw * ch * 2).next_multiple_of(256);
-            let scores_bytes = (hw * hw * 2).next_multiple_of(256);
-            let (col_ptr, y_ptr) = self.scratch.borrow_mut().ensure_col_and_y(
-                3 * q_bf16_bytes,
-                scores_bytes + q_bf16_bytes,
+            spatial_attention_bf16(
+                ops,
+                linear,
                 stream,
+                qkv_ptr,
+                attn_ptr,
+                ch,
+                hw,
+                hw,
+                |packed, scores| {
+                    self.scratch
+                        .borrow_mut()
+                        .ensure_col_and_y(packed, scores, stream)
+                },
             )?;
-            let q_bf16 = col_ptr;
-            let k_bf16 = col_ptr.offset(q_bf16_bytes);
-            let vt_bf16 = col_ptr.offset(2 * q_bf16_bytes);
-            let scores_bf16 = y_ptr;
-            let out_bf16 = y_ptr.offset(scores_bytes);
-            let scale = 1.0 / (ch as f32).sqrt();
-            unsafe {
-                ops.pack_spatial_qkv_bf16(stream, qkv_ptr, col_ptr, ch as u32, hw as u32)?;
-                linear
-                    .cublas()
-                    .gemm_bf16_tn(stream, hw, hw, ch, k_bf16, q_bf16, scores_bf16)?;
-                ops.softmax_rows_bf16(stream, scores_bf16, hw as u32, hw as u32, scale)?;
-                linear
-                    .cublas()
-                    .gemm_bf16_tn(stream, ch, hw, hw, vt_bf16, scores_bf16, out_bf16)?;
-                ops.bf16_hwc_to_chw_f32(
-                    stream, out_bf16, attn_ptr, ch as u32, hw as u32, 0, hw as u32,
-                )?;
-            }
         } else if ch <= 1280 {
             let (qkv_ptr, attn_ptr) = {
                 let mut sc = self.scratch.borrow_mut();
@@ -985,7 +858,7 @@ impl QwenImage21Vae {
         w: usize,
         silu: bool,
     ) -> Result<()> {
-        let gamma = self.get_f32_tensor(gamma_key, ch)?;
+        let gamma = self.weights.f32(gamma_key, ch)?;
         let (x_ptr, out_ptr) = {
             let mut sc = self.scratch.borrow_mut();
             let out = sc.ensure_slot(out_slot, ch * h * w * 4, stream)?;
@@ -1050,106 +923,25 @@ impl QwenImage21Vae {
         stride: usize,
         pad: usize,
     ) -> Result<()> {
-        let k_dim = cin
-            .checked_mul(k)
-            .and_then(|n| n.checked_mul(k))
-            .ok_or_else(|| EngineError::InvalidWeight {
-                name: format!("{prefix}.weight"),
-                detail: "VAE conv2d input dim overflow".into(),
-            })?;
-        let expected_w = cout
-            .checked_mul(k_dim)
-            .ok_or_else(|| EngineError::InvalidWeight {
-                name: format!("{prefix}.weight"),
-                detail: "VAE conv2d weight size overflow".into(),
-            })?;
-        let bias = self.get_optional_f32_tensor(&format!("{prefix}.bias"), cout)?;
-        let hw = h * w;
-
-        // Fast Tensor-Core im2col + cuBLASLt BF16 GEMM path for aligned 2D convolutions.
-        if stride == 1 && cout >= 8 && cout % 8 == 0 && k_dim % 8 == 0 {
-            let wt_bf16 = self.get_bf16_tensor(&format!("{prefix}.weight"), expected_w)?;
-            let lin_w = MediaLinearWeight {
-                out_features: cout,
-                in_features: k_dim,
-                data: wt_bf16.ptr(),
-                bias_bf16: None,
-                bias_f32: bias.as_ref().map(|b| b.ptr()),
-                encoding: MediaWeightEncoding::Bf16,
-            };
-            let max_chunk_bytes = 64usize << 20;
-            let pix_chunk = (max_chunk_bytes / (k_dim.max(cout) * 2)).clamp(1, hw);
-            let (col_ptr, y_ptr) = self.scratch.borrow_mut().ensure_col_and_y(
-                pix_chunk * k_dim * 2,
-                pix_chunk * cout * 2,
-                stream,
-            )?;
-
-            let mut pix_off = 0usize;
-            while pix_off < hw {
-                let count = (hw - pix_off).min(pix_chunk);
-                unsafe {
-                    ops.im2col_2d_f32_to_bf16(
-                        stream,
-                        x_ptr,
-                        col_ptr,
-                        cin as u32,
-                        h as u32,
-                        w as u32,
-                        k as u32,
-                        stride as u32,
-                        pad as u32,
-                        w as u32,
-                        pix_off as u32,
-                        count as u32,
-                    )?;
-                    linear.forward(ops, stream, &lin_w, col_ptr, y_ptr, count, &[])?;
-                    ops.bf16_hwc_to_chw_f32(
-                        stream,
-                        y_ptr,
-                        out_ptr,
-                        cout as u32,
-                        hw as u32,
-                        pix_off as u32,
-                        count as u32,
-                    )?;
-                }
-                pix_off += count;
-            }
-            return Ok(());
+        Conv2d {
+            channels: [cin, cout],
+            input: [h, w],
+            output: [h, w],
+            kernel: k,
+            stride,
+            padding: pad,
         }
-
-        let wt = self.get_f32_tensor(&format!("{prefix}.weight"), expected_w)?;
-        unsafe {
-            ops.conv3d_f32(
-                stream,
-                &Conv3dArgs {
-                    x: x_ptr,
-                    weight: wt.ptr(),
-                    bias: bias.as_ref().map(|b| b.ptr()),
-                    out: out_ptr,
-                    cin: cin as u32,
-                    cout: cout as u32,
-                    tin: 1,
-                    hin: h as u32,
-                    win: w as u32,
-                    tout: 1,
-                    hout: h as u32,
-                    wout: w as u32,
-                    kt: 1,
-                    kh: k as u32,
-                    kw: k as u32,
-                    st: 1,
-                    sh: stride as u32,
-                    sw: stride as u32,
-                    pt_left: 0,
-                    ph: pad as u32,
-                    pw: pad as u32,
-                    reflect_spatial: false,
-                },
-            )?;
-        }
-        Ok(())
+        .run(
+            ops,
+            linear,
+            stream,
+            &self.weights,
+            prefix,
+            x_ptr,
+            out_ptr,
+            (stride == 1)
+                .then_some(|col, y| self.scratch.borrow_mut().ensure_col_and_y(col, y, stream)),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1171,8 +963,8 @@ impl QwenImage21Vae {
                 name: format!("{prefix}.weight"),
                 detail: "VAE conv2d_down weight size overflow".into(),
             })?;
-        let wt = self.get_f32_tensor(&format!("{prefix}.weight"), expected_w)?;
-        let bias = self.get_optional_f32_tensor(&format!("{prefix}.bias"), ch)?;
+        let wt = self.weights.f32(&format!("{prefix}.weight"), expected_w)?;
+        let bias = self.weights.optional_f32(&format!("{prefix}.bias"), ch)?;
         let (hout, wout) = (h / 2, w / 2);
         let (x, out) = {
             let mut scratch = self.scratch.borrow_mut();
@@ -1209,107 +1001,6 @@ impl QwenImage21Vae {
             )?;
         }
         Ok(())
-    }
-}
-
-fn load_f32_tensor(weights: &WeightIndex, key: &str, expected_elems: usize) -> Result<GpuBuffer> {
-    let (info, bytes) = weights
-        .tensor(key)
-        .ok_or_else(|| EngineError::MissingWeight(key.to_owned()))?;
-    let elem_bytes = match info.dtype {
-        ion_model::Dtype::F32 => 4usize,
-        ion_model::Dtype::Bf16 | ion_model::Dtype::F16 => 2usize,
-        ref other => {
-            return Err(EngineError::InvalidWeight {
-                name: key.to_owned(),
-                detail: format!("unexpected VAE dtype {other:?}"),
-            });
-        }
-    };
-    let expected_bytes =
-        expected_elems
-            .checked_mul(elem_bytes)
-            .ok_or_else(|| EngineError::InvalidWeight {
-                name: key.to_owned(),
-                detail: "VAE tensor byte size overflow".into(),
-            })?;
-    let shape_elems: usize = info
-        .shape
-        .iter()
-        .try_fold(1usize, |acc, &d| acc.checked_mul(d as usize))
-        .unwrap_or(0);
-    if shape_elems != expected_elems || bytes.len() != expected_bytes {
-        return Err(EngineError::InvalidWeight {
-            name: key.to_owned(),
-            detail: format!(
-                "expected {expected_elems} elements ({expected_bytes} bytes), got shape {:?} ({} bytes)",
-                info.shape,
-                bytes.len()
-            ),
-        });
-    }
-    let vals = match info.dtype {
-        ion_model::Dtype::F32 => bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect(),
-        ion_model::Dtype::Bf16 => bf16_bytes_to_f32(bytes),
-        ion_model::Dtype::F16 => crate::media::streaming::fp16_bytes_to_f32(bytes),
-        _ => unreachable!(),
-    };
-    GpuBuffer::from_f32(&vals)
-}
-
-fn load_bf16_tensor(weights: &WeightIndex, key: &str, expected_elems: usize) -> Result<GpuBuffer> {
-    let (info, bytes) = weights
-        .tensor(key)
-        .ok_or_else(|| EngineError::MissingWeight(key.to_owned()))?;
-    let elem_bytes = match info.dtype {
-        ion_model::Dtype::F32 => 4usize,
-        ion_model::Dtype::Bf16 | ion_model::Dtype::F16 => 2usize,
-        ref other => {
-            return Err(EngineError::InvalidWeight {
-                name: key.to_owned(),
-                detail: format!("unexpected VAE dtype {other:?}"),
-            });
-        }
-    };
-    let expected_bytes =
-        expected_elems
-            .checked_mul(elem_bytes)
-            .ok_or_else(|| EngineError::InvalidWeight {
-                name: key.to_owned(),
-                detail: "VAE tensor byte size overflow".into(),
-            })?;
-    let shape_elems: usize = info
-        .shape
-        .iter()
-        .try_fold(1usize, |acc, &d| acc.checked_mul(d as usize))
-        .unwrap_or(0);
-    if shape_elems != expected_elems || bytes.len() != expected_bytes {
-        return Err(EngineError::InvalidWeight {
-            name: key.to_owned(),
-            detail: format!(
-                "expected {expected_elems} elements ({expected_bytes} bytes), got shape {:?} ({} bytes)",
-                info.shape,
-                bytes.len()
-            ),
-        });
-    }
-    match info.dtype {
-        ion_model::Dtype::Bf16 => GpuBuffer::from_bytes(bytes),
-        ion_model::Dtype::F32 => {
-            let vals: Vec<f32> = bytes
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-                .collect();
-            GpuBuffer::from_bytes(&f32_to_bf16_bytes(&vals))
-        }
-        ion_model::Dtype::F16 => {
-            let vals = crate::media::streaming::fp16_bytes_to_f32(bytes);
-            GpuBuffer::from_bytes(&f32_to_bf16_bytes(&vals))
-        }
-        _ => unreachable!(),
     }
 }
 
@@ -1352,11 +1043,11 @@ fn spatial_self_attention_f32(qkv: &[f32], ch: usize, hw: usize) -> Vec<f32> {
     out
 }
 
-fn rgba_to_chw_f32(img: &ImageBuffer) -> Vec<f32> {
+fn rgba_to_chw_f32(img: &ImageBuffer, channels: usize) -> Vec<f32> {
     let hw = (img.width as usize) * (img.height as usize);
-    let mut out = vec![0f32; 4 * hw];
+    let mut out = vec![0f32; channels * hw];
     for p in 0..hw {
-        for c in 0..4 {
+        for c in 0..channels {
             out[c * hw + p] = (img.rgba[p * 4 + c] as f32 / 255.0) * 2.0 - 1.0;
         }
     }
@@ -1373,68 +1064,4 @@ fn chw_f32_to_rgba(pixels: &[f32], channels: usize, w: u32, h: u32) -> Result<Im
         }
     }
     ImageBuffer::new(w, h, rgba)
-}
-
-fn tile_spans(total: usize, tile: usize, stride: usize) -> Vec<(usize, usize)> {
-    if total <= tile {
-        return vec![(0, total)];
-    }
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    loop {
-        if pos + tile >= total {
-            out.push((total - tile, total));
-            break;
-        }
-        out.push((pos, pos + tile));
-        pos += stride;
-    }
-    out
-}
-
-fn feather_weights_1d(len: usize, overlap: usize, blend_lo: bool, blend_hi: bool) -> Vec<f32> {
-    let mut w = vec![1.0f32; len];
-    let f = overlap.min(len / 2);
-    if f == 0 {
-        return w;
-    }
-    if blend_lo {
-        for (i, slot) in w.iter_mut().take(f).enumerate() {
-            *slot = (i as f32 + 0.5) / (f as f32);
-        }
-    }
-    if blend_hi {
-        for i in 0..f {
-            let ramp = (i as f32 + 0.5) / (f as f32);
-            let idx = len - 1 - i;
-            w[idx] = w[idx].min(ramp);
-        }
-    }
-    w
-}
-
-#[allow(clippy::too_many_arguments)]
-fn slice_latent_tile(
-    latents: &[f32],
-    c: usize,
-    lh: usize,
-    lw: usize,
-    y0: usize,
-    y1: usize,
-    x0: usize,
-    x1: usize,
-) -> Vec<f32> {
-    let th = y1 - y0;
-    let tw = x1 - x0;
-    let mut out = vec![0.0f32; c * th * tw];
-    for ch in 0..c {
-        let src_c = ch * lh * lw;
-        let dst_c = ch * th * tw;
-        for dy in 0..th {
-            let src_row = src_c + (y0 + dy) * lw + x0;
-            let dst_row = dst_c + dy * tw;
-            out[dst_row..dst_row + tw].copy_from_slice(&latents[src_row..src_row + tw]);
-        }
-    }
-    out
 }

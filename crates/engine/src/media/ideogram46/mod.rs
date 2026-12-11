@@ -21,19 +21,21 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use ion_hal::{Context, Stream};
 use ion_kernels::KernelOps;
 use ion_kernels::linear::MediaLinearRunner;
-use ion_model::{Flux2VaeConfig, Ideogram46Config, ModelManifest, Qwen3VlConfig};
+use ion_model::{Ideogram46Config, ModelManifest, Qwen3VlConfig};
 
 use self::dit::{Ideogram46DiT, build_ideogram46_mrope_tables};
 use self::latent_norm::{denormalize_and_unpatch_2x2, normalize_and_patch_ref_4x4};
 use crate::error::{EngineError, Result};
 use crate::media::codec::{encode_latent_preview_png, resize_image};
 use crate::media::flux2::vae::Flux2Vae;
+use crate::media::progress::VramProgress;
 use crate::media::qwen3_vl::{PromptCache, Qwen3VlEncoder, Qwen3VlPromptStyle};
 use crate::media::scheduler::build_ideogram46_schedule;
+use crate::media::scheduler::sample_noise_gpu;
 use crate::media::streaming::{GpuBuffer, f32_to_bf16_bytes};
 use crate::media::{
-    ImageBuffer, ImageOutput, ImageRequest, MediaPipeline, ProgressCallback, ProgressEvent,
-    ProgressStage, check_cancelled, resolve_registered_lora,
+    ImageBuffer, ImageOutput, ImageRequest, MediaPipeline, ProgressCallback, ProgressStage,
+    check_cancelled, resolve_registered_lora,
 };
 
 /// Official 13 Qwen3-VL layers concatenated for `Ideogram-4.6-dev`.
@@ -55,8 +57,7 @@ pub struct Ideogram46Pipeline {
     linear: MediaLinearRunner,
     prompt_cache: PromptCache,
     cached_dit: Option<(DitCacheKey, Ideogram46DiT)>,
-    active_vram: u64,
-    total_vram: u64,
+    progress: VramProgress,
 }
 
 impl Ideogram46Pipeline {
@@ -72,10 +73,9 @@ impl Ideogram46Pipeline {
             linear,
             prompt_cache: PromptCache::new(8),
             cached_dit: None,
-            active_vram: 0,
-            total_vram: 0,
+            progress: VramProgress::default(),
         };
-        pipe.sample_vram_bytes();
+        pipe.progress.sample(&pipe.ctx);
         Ok(pipe)
     }
 
@@ -91,14 +91,6 @@ impl Ideogram46Pipeline {
         Ok(())
     }
 
-    fn sample_vram_bytes(&mut self) -> u64 {
-        if let Ok((free, total)) = self.ctx.memory_info() {
-            self.active_vram = total.saturating_sub(free) as u64;
-            self.total_vram = total as u64;
-        }
-        self.active_vram
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn emit(
         &mut self,
@@ -110,19 +102,8 @@ impl Ideogram46Pipeline {
         msg: impl Into<String>,
         preview_b64: Option<String>,
     ) {
-        let vram = self.sample_vram_bytes();
-        if let Some(cb) = cb {
-            cb(ProgressEvent {
-                stage,
-                step,
-                total_steps: total,
-                vram_used_mib: vram / (1024 * 1024),
-                vram_total_mib: self.total_vram / (1024 * 1024),
-                elapsed_ms: started.elapsed().as_millis() as u64,
-                message: msg.into(),
-                preview_b64,
-            });
-        }
+        self.progress
+            .emit(&self.ctx, cb, started, stage, step, total, msg, preview_b64);
     }
 }
 
@@ -132,7 +113,7 @@ impl MediaPipeline for Ideogram46Pipeline {
     }
 
     fn active_vram_bytes(&self) -> u64 {
-        self.active_vram
+        self.progress.used
     }
 
     fn generate_image(
@@ -147,7 +128,7 @@ impl MediaPipeline for Ideogram46Pipeline {
         }
         let _ = self.ops.release_scratch(&self.stream);
         let _ = self.ctx.synchronize();
-        self.sample_vram_bytes();
+        self.progress.sample(&self.ctx);
         res
     }
 }
@@ -167,7 +148,7 @@ impl Ideogram46Pipeline {
 
         let dit_cfg =
             Ideogram46Config::from_json(&self.manifest.read_component_json("transformer")?)?;
-        let vae_cfg = Flux2VaeConfig::from_json(&self.manifest.read_component_json("vae")?)?;
+        let (vae_cfg, vae_tile_pixels) = Flux2Vae::read_config(&self.manifest)?;
         let te_cfg = Qwen3VlConfig::from_json(&self.manifest.read_component_json("text_encoder")?)?;
 
         let expected_llm_dim = te_cfg.text_config.hidden_size * IDEOGRAM46_QWEN3_TAPS.len();
@@ -191,12 +172,7 @@ impl Ideogram46Pipeline {
             });
         }
 
-        let tok_comp = self.manifest.component("tokenizer")?;
-        let tok_rel = tok_comp
-            .path
-            .as_deref()
-            .ok_or_else(|| EngineError::InvalidMediaRequest("missing tokenizer path".into()))?;
-        let tok_path = self.manifest.resolve_path(tok_rel);
+        let tok_path = super::tokenizer_path(&self.manifest)?;
 
         // Stage 1: Encode prompt via Qwen3-VL-8B (13-layer interleaved hidden states, cached).
         let add_gen_prompt = req.input_images.is_empty();
@@ -263,7 +239,8 @@ impl Ideogram46Pipeline {
                 None,
             );
             let vae_paths = self.manifest.component_weight_paths("vae")?;
-            let vae = Flux2Vae::open(vae_cfg.clone(), &vae_paths)?;
+            let vae =
+                Flux2Vae::open_with_tile_pixels(vae_cfg.clone(), vae_tile_pixels, &vae_paths)?;
             let vae_scale = vae_cfg.vae_scale_factor();
             for img in &req.input_images {
                 check_cancelled(cancel)?;
@@ -335,11 +312,7 @@ impl Ideogram46Pipeline {
 
         // Initial Gaussian noise `z ~ N(0, I)` at `t ~ 0`.
         let lat_elems = num_img_tokens * dit_cfg.in_channels;
-        let noise_gpu = GpuBuffer::alloc(lat_elems * 4)?;
-        unsafe {
-            self.ops
-                .philox_randn_f32(&self.stream, noise_gpu.ptr(), lat_elems as u64, req.seed)?;
-        }
+        let noise_gpu = sample_noise_gpu(&self.ops, &self.stream, lat_elems, req.seed)?;
 
         let image_gpu = GpuBuffer::alloc(lat_elems * 2)?;
         let velocity_gpu = GpuBuffer::alloc(lat_elems * 2)?;
@@ -472,7 +445,7 @@ impl Ideogram46Pipeline {
 
         let z_32ch = denormalize_and_unpatch_2x2(&z, grid_h, grid_w);
         let vae_paths = self.manifest.component_weight_paths("vae")?;
-        let vae = Flux2Vae::open(vae_cfg, &vae_paths)?;
+        let vae = Flux2Vae::open_with_tile_pixels(vae_cfg, vae_tile_pixels, &vae_paths)?;
         let image = vae.decode_raw_32ch(
             &self.ops,
             &self.linear,
@@ -495,12 +468,7 @@ impl Ideogram46Pipeline {
             None,
         );
 
-        Ok(ImageOutput {
-            image,
-            seed: req.seed,
-            steps: req.steps,
-            elapsed_ms: started.elapsed().as_millis() as u64,
-        })
+        Ok(ImageOutput::from_request(image, req, started))
     }
 }
 

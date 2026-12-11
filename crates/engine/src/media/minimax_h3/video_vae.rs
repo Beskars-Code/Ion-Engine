@@ -17,8 +17,11 @@ use crate::error::{EngineError, Result};
 use crate::media::ImageBuffer;
 use crate::media::streaming::{
     DoubleBufferedStaging, GpuBuffer, LoadedLinear, StagingSlot, estimate_staged_bytes,
-    f32_to_bf16_bytes, fp16_bytes_to_f32,
+    f32_to_bf16_bytes,
 };
+use crate::media::tiling::{TileSize, feather_weights_1d};
+use crate::media::vae_blocks::Conv2d;
+use crate::media::vae_weights::{load_f32, read_float_tensor};
 
 const VIT_DIM: usize = 2048;
 const VIT_HEADS: usize = 32;
@@ -26,11 +29,19 @@ const VIT_HEAD_DIM: usize = 64;
 const VIT_FFN_DIM: usize = 8192;
 const VIT_LAYERS: usize = 36;
 const VIT_WORKSPACE_RESERVE_BYTES: u64 = 1_300_000_000;
-const VIT_PATCH_T: usize = 4;
-const VIT_PATCH_S: usize = 16;
-const TILE_LATENT: usize = 16; // 256 px spatial tiles matching `vae_tile_size = 256`
-const OVERLAP_LATENT: usize = 4; // 64 px minimum overlap matching `vae_tile_overlap_min = 64`
-const CLIP_LATENTS: usize = 5; // 5 latent frames = 20 raw frames (17 after 3-frame drop on clip 0)
+pub(super) const VIT_PATCH_T: usize = 4;
+pub(super) const VIT_PATCH_S: usize = 16;
+pub(super) fn video_tile_size(cfg: &MiniMaxH3VideoVaeConfig) -> Result<TileSize> {
+    let side = cfg.vae_tile_size / VIT_PATCH_S;
+    let overlap = cfg.vae_tile_overlap_min.div_ceil(VIT_PATCH_S);
+    if side == 0 || overlap >= side {
+        return Err(EngineError::InvalidMediaRequest(format!(
+            "invalid MiniMax-H3 VAE tile size {} and overlap {}",
+            cfg.vae_tile_size, cfg.vae_tile_overlap_min,
+        )));
+    }
+    Ok(TileSize { side, overlap })
+}
 
 pub struct MiniMaxH3VideoVae {
     cfg: MiniMaxH3VideoVaeConfig,
@@ -235,13 +246,18 @@ impl MiniMaxH3VideoVae {
             }
         }
 
-        let y_tiles = split_latent_tiles(lh, TILE_LATENT, OVERLAP_LATENT);
-        let x_tiles = split_latent_tiles(lw, TILE_LATENT, OVERLAP_LATENT);
+        let tile = video_tile_size(&self.cfg)?;
+        let y_tiles = tile.spans(lh);
+        let x_tiles = tile.spans(lw);
+        let clip_latents = (self.cfg.vae_clip_length + self.cfg.vae_token_drop)
+            .div_ceil(VIT_PATCH_T)
+            .max(1);
+        let overlap = tile.overlap * VIT_PATCH_S;
 
         let mut all_frames = Vec::new();
         let mut t0 = 0usize;
         while t0 < lt {
-            let ct = (lt - t0).min(CLIP_LATENTS);
+            let ct = (lt - t0).min(clip_latents);
             let drop_leading = if t0 == 0 { self.cfg.vae_token_drop } else { 0 };
             let raw_frames = ct * VIT_PATCH_T;
             let keep_start = drop_leading.min(raw_frames.saturating_sub(1));
@@ -250,8 +266,10 @@ impl MiniMaxH3VideoVae {
             let mut accum_rgb = vec![0.0f32; kept * out_h * out_w * 3];
             let mut accum_w = vec![0.0f32; out_h * out_w];
 
-            for &(ty0, th) in &y_tiles {
-                for &(tx0, tw) in &x_tiles {
+            for &(ty0, ty1) in &y_tiles {
+                let th = ty1 - ty0;
+                for &(tx0, tx1) in &x_tiles {
+                    let tw = tx1 - tx0;
                     let mut tile_lat = Vec::with_capacity(ct * th * tw * c);
                     for dt in 0..ct {
                         for dy in 0..th {
@@ -276,10 +294,8 @@ impl MiniMaxH3VideoVae {
                     let px0 = tx0 * VIT_PATCH_S;
                     let ph = th * VIT_PATCH_S;
                     let pw = tw * VIT_PATCH_S;
-                    let feather_y =
-                        build_feather_1d(ph, ty0 > 0, ty0 + th < lh, OVERLAP_LATENT * VIT_PATCH_S);
-                    let feather_x =
-                        build_feather_1d(pw, tx0 > 0, tx0 + tw < lw, OVERLAP_LATENT * VIT_PATCH_S);
+                    let feather_y = feather_weights_1d(ph, overlap, ty0 > 0, ty1 < lh);
+                    let feather_x = feather_weights_1d(pw, overlap, tx0 > 0, tx1 < lw);
 
                     for py in 0..ph {
                         let wy = feather_y[py];
@@ -730,8 +746,8 @@ impl MiniMaxH3VideoVae {
         h: usize,
         w: usize,
     ) -> Result<GpuBuffer> {
-        let wt = load_f16_as_f32_gpu_checked(&self.weights, &format!("{prefix}.weight"), c)?;
-        let bs = load_f16_as_f32_gpu_checked(&self.weights, &format!("{prefix}.bias"), c)?;
+        let wt = load_f32(&self.weights, &format!("{prefix}.weight"), c)?;
+        let bs = load_f32(&self.weights, &format!("{prefix}.bias"), c)?;
         let out = GpuBuffer::alloc(c * h * w * 4)?;
         unsafe {
             ops.groupnorm_3d_f32(
@@ -782,18 +798,15 @@ impl MiniMaxH3VideoVae {
                 name: format!("{prefix}.weight"),
                 detail: "conv3d weight size overflow".into(),
             })?;
-        let bs = load_f16_as_f32_gpu_checked(&self.weights, &format!("{prefix}.bias"), cout)?;
+        let bs = load_f32(&self.weights, &format!("{prefix}.bias"), cout)?;
         let out = GpuBuffer::alloc(cout * tout * hout * wout * 4)?;
 
         // For single-frame (`T = 1`) causal `3x3x3` conv (`pt_left = 2`), only temporal kernel
         // slice `dt == 2` touches `it == 0`. Use Tensor-Core 2D im2col + cuBLASLt BF16 GEMM.
         let k_dim = cin * 9;
         if tin == 1 && tout == 1 && sh == sw && cout >= 8 && cout % 8 == 0 && k_dim % 8 == 0 {
-            let full_w = read_float_tensor_elems(
-                &self.weights,
-                &format!("{prefix}.weight"),
-                Some(expected_w),
-            )?;
+            let full_w =
+                read_float_tensor(&self.weights, &format!("{prefix}.weight"), Some(expected_w))?;
             let mut slice_dt2 = Vec::with_capacity(cout * k_dim);
             for oc in 0..cout {
                 for ic in 0..cin {
@@ -802,57 +815,27 @@ impl MiniMaxH3VideoVae {
                 }
             }
             let wt_bf16 = GpuBuffer::from_bytes(&f32_to_bf16_bytes(&slice_dt2))?;
-            let lin_w = MediaLinearWeight {
-                out_features: cout,
-                in_features: k_dim,
-                data: wt_bf16.ptr(),
-                bias_bf16: None,
-                bias_f32: Some(bs.ptr()),
-                encoding: MediaWeightEncoding::Bf16,
-            };
-            let hw_out = hout * wout;
-            let pad = if sh > 1 { 0 } else { 1 };
-            let max_chunk_bytes = 64usize << 20;
-            let pix_chunk = (max_chunk_bytes / (k_dim.max(cout) * 2)).clamp(1, hw_out);
-            let col_buf = GpuBuffer::alloc(pix_chunk * k_dim * 2)?;
-            let y_buf = GpuBuffer::alloc(pix_chunk * cout * 2)?;
-            let mut pix_off = 0usize;
-            while pix_off < hw_out {
-                let count = (hw_out - pix_off).min(pix_chunk);
-                unsafe {
-                    ops.im2col_2d_f32_to_bf16(
-                        stream,
-                        x.ptr(),
-                        col_buf.ptr(),
-                        cin as u32,
-                        hin as u32,
-                        win as u32,
-                        3,
-                        sh as u32,
-                        pad as u32,
-                        wout as u32,
-                        pix_off as u32,
-                        count as u32,
-                    )?;
-                    linear.forward(ops, stream, &lin_w, col_buf.ptr(), y_buf.ptr(), count, &[])?;
-                    ops.bf16_hwc_to_chw_f32(
-                        stream,
-                        y_buf.ptr(),
-                        out.ptr(),
-                        cout as u32,
-                        hw_out as u32,
-                        pix_off as u32,
-                        count as u32,
-                    )?;
-                }
-                pix_off += count;
+            Conv2d {
+                channels: [cin, cout],
+                input: [hin, win],
+                output: [hout, wout],
+                kernel: 3,
+                stride: sh,
+                padding: usize::from(sh <= 1),
             }
-            stream.synchronize()?;
+            .run_bf16_sync(
+                ops,
+                linear,
+                stream,
+                x.ptr(),
+                out.ptr(),
+                wt_bf16.ptr(),
+                bs.ptr(),
+            )?;
             return Ok(out);
         }
 
-        let wt =
-            load_f16_as_f32_gpu_checked(&self.weights, &format!("{prefix}.weight"), expected_w)?;
+        let wt = load_f32(&self.weights, &format!("{prefix}.weight"), expected_w)?;
         unsafe {
             ops.conv3d_f32(
                 stream,
@@ -906,7 +889,7 @@ impl MiniMaxH3VideoVae {
                 name: format!("{prefix}.weight"),
                 detail: "conv3d 1x1 weight size overflow".into(),
             })?;
-        let bs = load_f16_as_f32_gpu_checked(&self.weights, &format!("{prefix}.bias"), cout)?;
+        let bs = load_f32(&self.weights, &format!("{prefix}.bias"), cout)?;
         let out = GpuBuffer::alloc(cout * t * h * w * 4)?;
 
         if t == 1 && cout >= 8 && cout % 8 == 0 && cin % 8 == 0 {
@@ -915,56 +898,27 @@ impl MiniMaxH3VideoVae {
                 &format!("{prefix}.weight"),
                 expected_w,
             )?)?;
-            let lin_w = MediaLinearWeight {
-                out_features: cout,
-                in_features: cin,
-                data: wt_bf16.ptr(),
-                bias_bf16: None,
-                bias_f32: Some(bs.ptr()),
-                encoding: MediaWeightEncoding::Bf16,
-            };
-            let hw = h * w;
-            let max_chunk_bytes = 64usize << 20;
-            let pix_chunk = (max_chunk_bytes / (cin.max(cout) * 2)).clamp(1, hw);
-            let col_buf = GpuBuffer::alloc(pix_chunk * cin * 2)?;
-            let y_buf = GpuBuffer::alloc(pix_chunk * cout * 2)?;
-            let mut pix_off = 0usize;
-            while pix_off < hw {
-                let count = (hw - pix_off).min(pix_chunk);
-                unsafe {
-                    ops.im2col_2d_f32_to_bf16(
-                        stream,
-                        x.ptr(),
-                        col_buf.ptr(),
-                        cin as u32,
-                        h as u32,
-                        w as u32,
-                        1,
-                        1,
-                        0,
-                        w as u32,
-                        pix_off as u32,
-                        count as u32,
-                    )?;
-                    linear.forward(ops, stream, &lin_w, col_buf.ptr(), y_buf.ptr(), count, &[])?;
-                    ops.bf16_hwc_to_chw_f32(
-                        stream,
-                        y_buf.ptr(),
-                        out.ptr(),
-                        cout as u32,
-                        hw as u32,
-                        pix_off as u32,
-                        count as u32,
-                    )?;
-                }
-                pix_off += count;
+            Conv2d {
+                channels: [cin, cout],
+                input: [h, w],
+                output: [h, w],
+                kernel: 1,
+                stride: 1,
+                padding: 0,
             }
-            stream.synchronize()?;
+            .run_bf16_sync(
+                ops,
+                linear,
+                stream,
+                x.ptr(),
+                out.ptr(),
+                wt_bf16.ptr(),
+                bs.ptr(),
+            )?;
             return Ok(out);
         }
 
-        let wt =
-            load_f16_as_f32_gpu_checked(&self.weights, &format!("{prefix}.weight"), expected_w)?;
+        let wt = load_f32(&self.weights, &format!("{prefix}.weight"), expected_w)?;
         unsafe {
             ops.conv3d_f32(
                 stream,
@@ -1306,44 +1260,6 @@ fn build_vit3d_rope(lt: usize, lh: usize, lw: usize, num_suffix: usize) -> (Vec<
     (cos, sin)
 }
 
-fn split_latent_tiles(total: usize, tile: usize, min_overlap: usize) -> Vec<(usize, usize)> {
-    if total <= tile {
-        return vec![(0, total)];
-    }
-    let step = tile.saturating_sub(min_overlap).max(1);
-    let mut out = Vec::new();
-    let mut start = 0usize;
-    loop {
-        if start + tile >= total {
-            out.push((total - tile, tile));
-            break;
-        }
-        out.push((start, tile));
-        start += step;
-    }
-    out
-}
-
-fn build_feather_1d(len: usize, blend_left: bool, blend_right: bool, overlap: usize) -> Vec<f32> {
-    let mut w = vec![1.0f32; len];
-    let ramp = overlap.min(len / 2);
-    if ramp == 0 {
-        return w;
-    }
-    if blend_left {
-        for (i, slot) in w.iter_mut().take(ramp).enumerate() {
-            *slot = (i as f32 + 0.5) / ramp as f32;
-        }
-    }
-    if blend_right {
-        for i in 0..ramp {
-            let v = (i as f32 + 0.5) / ramp as f32;
-            w[len - 1 - i] = w[len - 1 - i].min(v);
-        }
-    }
-    w
-}
-
 fn load_1x1_as_linear(
     weights: &WeightIndex,
     prefix: &str,
@@ -1375,80 +1291,12 @@ fn load_1x1_as_linear(
     ))
 }
 
-fn read_float_tensor_elems(
-    weights: &WeightIndex,
-    key: &str,
-    expected_elems: Option<usize>,
-) -> Result<Vec<f32>> {
-    let (info, bytes) = weights
-        .tensor(key)
-        .ok_or_else(|| EngineError::MissingWeight(key.to_owned()))?;
-    let elem_bytes = match info.dtype {
-        ion_model::Dtype::F16 | ion_model::Dtype::Bf16 => 2usize,
-        ion_model::Dtype::F32 => 4usize,
-        ref other => {
-            return Err(EngineError::InvalidWeight {
-                name: key.to_owned(),
-                detail: format!("expected F16/BF16/F32 tensor, got {other:?}"),
-            });
-        }
-    };
-    let shape_elems: usize = info
-        .shape
-        .iter()
-        .try_fold(1usize, |acc, &d| acc.checked_mul(d as usize))
-        .ok_or_else(|| EngineError::InvalidWeight {
-            name: key.to_owned(),
-            detail: format!("shape overflow for {:?}", info.shape),
-        })?;
-    let expected_bytes =
-        shape_elems
-            .checked_mul(elem_bytes)
-            .ok_or_else(|| EngineError::InvalidWeight {
-                name: key.to_owned(),
-                detail: "tensor byte size overflow".into(),
-            })?;
-    if bytes.len() != expected_bytes {
-        return Err(EngineError::InvalidWeight {
-            name: key.to_owned(),
-            detail: format!(
-                "tensor byte length {} != expected {} for {:?} {:?}",
-                bytes.len(),
-                expected_bytes,
-                info.dtype,
-                info.shape
-            ),
-        });
-    }
-    if let Some(expected) = expected_elems
-        && shape_elems != expected
-    {
-        return Err(EngineError::InvalidWeight {
-            name: key.to_owned(),
-            detail: format!(
-                "expected {expected} elements, got {shape_elems} (shape {:?})",
-                info.shape
-            ),
-        });
-    }
-    let vals = match info.dtype {
-        ion_model::Dtype::F16 => fp16_bytes_to_f32(bytes),
-        ion_model::Dtype::Bf16 => crate::media::streaming::bf16_bytes_to_f32(bytes),
-        ion_model::Dtype::F32 => bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect(),
-        _ => unreachable!(),
-    };
-    Ok(vals)
-}
-
 fn load_fp16_as_bf16_bytes_checked(
     weights: &WeightIndex,
     key: &str,
     expected_elems: usize,
 ) -> Result<Vec<u8>> {
-    let vals = read_float_tensor_elems(weights, key, Some(expected_elems))?;
+    let vals = read_float_tensor(weights, key, Some(expected_elems))?;
     Ok(f32_to_bf16_bytes(&vals))
 }
 
@@ -1457,7 +1305,7 @@ fn load_fp16_as_bf16_bytes_multiple(
     key: &str,
     stride: usize,
 ) -> Result<Vec<u8>> {
-    let vals = read_float_tensor_elems(weights, key, None)?;
+    let vals = read_float_tensor(weights, key, None)?;
     if vals.is_empty() || stride == 0 || vals.len() % stride != 0 {
         return Err(EngineError::InvalidWeight {
             name: key.to_owned(),
@@ -1468,15 +1316,6 @@ fn load_fp16_as_bf16_bytes_multiple(
         });
     }
     Ok(f32_to_bf16_bytes(&vals))
-}
-
-fn load_f16_as_f32_gpu_checked(
-    weights: &WeightIndex,
-    key: &str,
-    expected_elems: usize,
-) -> Result<GpuBuffer> {
-    let vals = read_float_tensor_elems(weights, key, Some(expected_elems))?;
-    GpuBuffer::from_f32(&vals)
 }
 
 fn rgba_to_rgb_chw_f32(img: &ImageBuffer) -> Vec<f32> {

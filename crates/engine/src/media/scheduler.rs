@@ -5,6 +5,7 @@
 //! schedules: `video = 12.0`, `audio = 3.0`).
 
 use ion_hal::Stream;
+use ion_kernels::KernelOps;
 use ion_kernels::ops::{MediaStep, MediaStepArgs};
 use serde::{Deserialize, Serialize};
 
@@ -491,4 +492,17 @@ impl GpuFlowSampler {
     pub fn read_sample(&self) -> Result<Vec<f32>> {
         self.sample.read_f32(self.tokens * self.channels)
     }
+}
+
+pub(super) fn sample_noise_gpu(
+    ops: &KernelOps,
+    stream: &Stream,
+    elements: usize,
+    seed: u64,
+) -> Result<GpuBuffer> {
+    let noise = GpuBuffer::alloc(elements * 4)?;
+    unsafe {
+        ops.philox_randn_f32(stream, noise.ptr(), elements as u64, seed)?;
+    }
+    Ok(noise)
 }

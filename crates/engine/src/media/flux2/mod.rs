@@ -23,18 +23,21 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use ion_hal::{Context, Stream};
 use ion_kernels::KernelOps;
 use ion_kernels::linear::MediaLinearRunner;
-use ion_model::{Flux2TransformerConfig, Flux2VaeConfig, ModelManifest, Qwen3VlTextConfig};
+use ion_model::{Flux2TransformerConfig, ModelManifest, Qwen3VlTextConfig};
 
 use self::dit::{Flux2DiT, build_flux2_rope_tables};
 use self::text_encoder::{Flux2PromptCache, Flux2TextEncoder};
 use self::vae::Flux2Vae;
 use crate::error::{EngineError, Result};
 use crate::media::codec::{encode_latent_preview_png, resize_image};
+use crate::media::latent_layout::{chw_to_hwc, hwc_to_chw};
+use crate::media::progress::VramProgress;
+use crate::media::scheduler::sample_noise_gpu;
 use crate::media::scheduler::{FlowMatchConfig, FlowMatchEulerScheduler};
 use crate::media::streaming::{GpuBuffer, f32_to_bf16_bytes};
 use crate::media::{
-    ImageBuffer, ImageOutput, ImageRequest, MediaPipeline, ProgressCallback, ProgressEvent,
-    ProgressStage, check_cancelled, resolve_registered_lora,
+    ImageBuffer, ImageOutput, ImageRequest, MediaPipeline, ProgressCallback, ProgressStage,
+    check_cancelled, resolve_registered_lora,
 };
 
 /// Maximum area for conditioning reference images (`1024 x 1024`, matches Diffusers FLUX.2 Klein).
@@ -52,8 +55,7 @@ pub struct Flux2KleinPipeline {
     linear: MediaLinearRunner,
     prompt_cache: Flux2PromptCache,
     cached_dit: Option<(DitCacheKey, Flux2DiT)>,
-    active_vram: u64,
-    total_vram: u64,
+    progress: VramProgress,
 }
 
 impl Flux2KleinPipeline {
@@ -69,10 +71,9 @@ impl Flux2KleinPipeline {
             linear,
             prompt_cache: Flux2PromptCache::new(8),
             cached_dit: None,
-            active_vram: 0,
-            total_vram: 0,
+            progress: VramProgress::default(),
         };
-        pipe.sample_vram_bytes();
+        pipe.progress.sample(&pipe.ctx);
         Ok(pipe)
     }
 
@@ -88,14 +89,6 @@ impl Flux2KleinPipeline {
         Ok(())
     }
 
-    fn sample_vram_bytes(&mut self) -> u64 {
-        if let Ok((free, total)) = self.ctx.memory_info() {
-            self.active_vram = total.saturating_sub(free) as u64;
-            self.total_vram = total as u64;
-        }
-        self.active_vram
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn emit(
         &mut self,
@@ -107,19 +100,8 @@ impl Flux2KleinPipeline {
         msg: impl Into<String>,
         preview_b64: Option<String>,
     ) {
-        let vram = self.sample_vram_bytes();
-        if let Some(cb) = cb {
-            cb(ProgressEvent {
-                stage,
-                step,
-                total_steps: total,
-                vram_used_mib: vram / (1024 * 1024),
-                vram_total_mib: self.total_vram / (1024 * 1024),
-                elapsed_ms: started.elapsed().as_millis() as u64,
-                message: msg.into(),
-                preview_b64,
-            });
-        }
+        self.progress
+            .emit(&self.ctx, cb, started, stage, step, total, msg, preview_b64);
     }
 }
 
@@ -129,7 +111,7 @@ impl MediaPipeline for Flux2KleinPipeline {
     }
 
     fn active_vram_bytes(&self) -> u64 {
-        self.active_vram
+        self.progress.used
     }
 
     fn generate_image(
@@ -144,7 +126,7 @@ impl MediaPipeline for Flux2KleinPipeline {
         }
         let _ = self.ops.release_scratch(&self.stream);
         let _ = self.ctx.synchronize();
-        self.sample_vram_bytes();
+        self.progress.sample(&self.ctx);
         res
     }
 }
@@ -164,7 +146,7 @@ impl Flux2KleinPipeline {
 
         let dit_cfg =
             Flux2TransformerConfig::from_json(&self.manifest.read_component_json("transformer")?)?;
-        let vae_cfg = Flux2VaeConfig::from_json(&self.manifest.read_component_json("vae")?)?;
+        let (vae_cfg, vae_tile_pixels) = Flux2Vae::read_config(&self.manifest)?;
         let te_cfg =
             Qwen3VlTextConfig::from_json(&self.manifest.read_component_json("text_encoder")?)?;
 
@@ -192,12 +174,7 @@ impl Flux2KleinPipeline {
             });
         }
 
-        let tok_comp = self.manifest.component("tokenizer")?;
-        let tok_rel = tok_comp
-            .path
-            .as_deref()
-            .ok_or_else(|| EngineError::InvalidMediaRequest("missing tokenizer path".into()))?;
-        let tok_path = self.manifest.resolve_path(tok_rel);
+        let tok_path = super::tokenizer_path(&self.manifest)?;
 
         // Stage 1: Encode prompt (+ negative prompt for CFG when guidance_scale > 1.0).
         let use_cfg = req.guidance_scale > 1.0 && !dit_cfg.guidance_embeds;
@@ -290,7 +267,8 @@ impl Flux2KleinPipeline {
                 None,
             );
             let vae_paths = self.manifest.component_weight_paths("vae")?;
-            let vae = Flux2Vae::open(vae_cfg.clone(), &vae_paths)?;
+            let vae =
+                Flux2Vae::open_with_tile_pixels(vae_cfg.clone(), vae_tile_pixels, &vae_paths)?;
             let scale = vae_cfg.total_scale_factor();
             let patch_ch = vae_cfg.patch_channels();
             for img in &req.input_images {
@@ -354,11 +332,7 @@ impl Flux2KleinPipeline {
 
         // Initial Gaussian latent noise via GPU Philox RNG (`[target_tokens, 128]` F32).
         let lat_elems = target_tokens * patch_ch;
-        let noise_gpu = GpuBuffer::alloc(lat_elems * 4)?;
-        unsafe {
-            self.ops
-                .philox_randn_f32(&self.stream, noise_gpu.ptr(), lat_elems as u64, req.seed)?;
-        }
+        let noise_gpu = sample_noise_gpu(&self.ops, &self.stream, lat_elems, req.seed)?;
 
         let scheduler = FlowMatchEulerScheduler::new(FlowMatchConfig::flux2_klein());
         let schedule = scheduler.build_flux2_schedule(req.steps as usize, target_tokens);
@@ -539,7 +513,7 @@ impl Flux2KleinPipeline {
 
         let latents_chw = hwc_to_chw(&latents_hwc, patch_ch, lh, lw);
         let vae_paths = self.manifest.component_weight_paths("vae")?;
-        let vae = Flux2Vae::open(vae_cfg, &vae_paths)?;
+        let vae = Flux2Vae::open_with_tile_pixels(vae_cfg, vae_tile_pixels, &vae_paths)?;
         let image = vae.decode(
             &self.ops,
             &self.linear,
@@ -562,12 +536,7 @@ impl Flux2KleinPipeline {
             None,
         );
 
-        Ok(ImageOutput {
-            image,
-            seed: req.seed,
-            steps: req.steps,
-            elapsed_ms: started.elapsed().as_millis() as u64,
-        })
+        Ok(ImageOutput::from_request(image, req, started))
     }
 }
 
@@ -589,28 +558,4 @@ fn align_reference_image(img: &ImageBuffer) -> Result<ImageBuffer> {
     } else {
         resize_image(img, w, h)
     }
-}
-
-fn chw_to_hwc(chw: &[f32], c: usize, h: usize, w: usize) -> Vec<f32> {
-    let hw = h * w;
-    let mut out = vec![0.0f32; hw * c];
-    for ch in 0..c {
-        let src_plane = &chw[ch * hw..(ch + 1) * hw];
-        for p in 0..hw {
-            out[p * c + ch] = src_plane[p];
-        }
-    }
-    out
-}
-
-fn hwc_to_chw(hwc: &[f32], c: usize, h: usize, w: usize) -> Vec<f32> {
-    let hw = h * w;
-    let mut out = vec![0.0f32; c * hw];
-    for p in 0..hw {
-        let src_row = &hwc[p * c..(p + 1) * c];
-        for ch in 0..c {
-            out[ch * hw + p] = src_row[ch];
-        }
-    }
-    out
 }
