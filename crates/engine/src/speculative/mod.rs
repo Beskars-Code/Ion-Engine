@@ -220,15 +220,16 @@ impl DecodeStrategy for SpeculativeMtpDecode {
                 let next = self
                     .runtime
                     .prefill_and_sample_seq(chunk.id, slice, &seq.sampling)?;
-                self.draft_source.on_prefill(chunk.id, slice)?;
                 seq.prefilled = end;
                 seq.last_token = Some(next);
                 seq.generated += 1;
                 tokens.push((chunk.id, vec![next]));
             } else {
                 self.runtime.forward_prefill_state_seq(chunk.id, slice)?;
-                self.draft_source.on_prefill(chunk.id, slice)?;
                 seq.prefilled = end;
+            }
+            if !seq.sampling.requires_native_decode() {
+                self.draft_source.on_prefill(chunk.id, slice)?;
             }
         }
 
@@ -268,10 +269,13 @@ impl DecodeStrategy for SpeculativeMtpDecode {
             let hist_len = self.runtime.token_history(id).map_or(0, <[u32]>::len);
             let max_ctx = self.runtime.max_context();
             let remaining_ctx = max_ctx.saturating_sub(hist_len + 1);
-            let cap = self
-                .depth
-                .min(remaining_gen.saturating_sub(1))
-                .min(remaining_ctx);
+            let cap = if seq.sampling.requires_native_decode() {
+                0
+            } else {
+                self.depth
+                    .min(remaining_gen.saturating_sub(1))
+                    .min(remaining_ctx)
+            };
             (prev, seq.sampling.clone(), cap)
         };
 

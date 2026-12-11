@@ -35,7 +35,9 @@ pub use qsa::{
     QsaCompressIdxArgs, QsaCompressIdxLayer, QsaFlashDecodeArgs, QsaIndexArgs,
     QsaIndexCompressedArgs, QsaIndexOfficialArgs, QsaSparseAttnArgs, QsaStageKvArgs,
 };
-pub use sample::{LmHeadArgmaxArgs, LogitAdjustments, SampleArgs, SparseProposal};
+pub use sample::{
+    HistoryPenalties, LmHeadArgmaxArgs, LogitAdjustments, SampleArgs, SparseProposal,
+};
 pub use speculative::{
     GdnRollbackArgs, MAX_TREE_CHECKPOINTS, MAX_TREE_NODES, MtpCombineArgs, PleGatherGpuArgs,
     TreeAcceptedPath, TreeMaskArgs, TreeVerifyMeta,

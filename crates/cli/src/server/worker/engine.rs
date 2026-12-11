@@ -501,10 +501,12 @@ fn submit_job(
     }
 
     let seq_id = SequenceId(*next_seq_id);
-    if let (Some(disk), Some(storage)) = (
-        &mut state.disk_prefix_cache,
-        state.strategy.prefix_snapshot_storage(),
-    ) && let Err(err) = disk.restore(&mut state.cache, storage, &job.prompt_tokens)
+    if !job.sampling.requires_native_decode()
+        && let (Some(disk), Some(storage)) = (
+            &mut state.disk_prefix_cache,
+            state.strategy.prefix_snapshot_storage(),
+        )
+        && let Err(err) = disk.restore(&mut state.cache, storage, &job.prompt_tokens)
     {
         eprintln!("prefix cache       restore skipped: {err}");
     }

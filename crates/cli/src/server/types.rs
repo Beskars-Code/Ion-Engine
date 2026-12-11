@@ -40,6 +40,9 @@ pub struct ChatCompletionRequest {
 pub struct LogitOptionsRequest {
     pub min_p: Option<f32>,
     pub logit_bias: Option<BTreeMap<String, f32>>,
+    pub repetition_penalty: Option<f32>,
+    pub presence_penalty: Option<f32>,
+    pub frequency_penalty: Option<f32>,
 }
 
 #[derive(Deserialize)]

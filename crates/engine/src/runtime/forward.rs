@@ -277,6 +277,7 @@ pub struct Qwen4Runtime {
     seq_draw_counter: u64,
     slot_draw_counters: Vec<u64>,
     resident_logit_bias: Option<(Arc<LogitOptions>, Region)>,
+    penalty_counts: Option<Region>,
     routing_policy: RoutingPolicy,
     acceptance_policy: crate::speculative::AcceptancePolicy,
 }
@@ -460,6 +461,7 @@ impl Qwen4Runtime {
             seq_draw_counter: 0,
             slot_draw_counters: vec![0; max_batch],
             resident_logit_bias: None,
+            penalty_counts: None,
             routing_policy: RoutingPolicy::ExactTopK,
             acceptance_policy: crate::speculative::AcceptancePolicy::Exact,
         })

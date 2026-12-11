@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use ion_hal::{DevicePtr, DiscreteVramArena, MemoryBackend};
-use ion_kernels::ops::{LogitAdjustments, SampleArgs};
+use ion_kernels::ops::{HistoryPenalties, LogitAdjustments, SampleArgs};
 
 use super::Qwen4Runtime;
 
@@ -234,10 +234,62 @@ impl Qwen4Runtime {
                 .1
                 .device_ptr()
         };
-        (bias.0 != 0 || options.min_p > 0.0).then_some(LogitAdjustments {
+        let penalties = options.has_history_penalties().then(|| HistoryPenalties {
+            counts: self
+                .penalty_counts
+                .as_ref()
+                .expect("prepared penalty counts")
+                .device_ptr(),
+            repetition: options.repetition_penalty,
+            presence: options.presence_penalty,
+            frequency: options.frequency_penalty,
+        });
+        (bias.0 != 0 || options.min_p > 0.0 || penalties.is_some()).then_some(LogitAdjustments {
             bias,
             min_p: options.min_p,
+            penalties,
         })
+    }
+
+    fn prepare_penalty_counts(
+        &mut self,
+        slot: usize,
+        params: &SamplingParams,
+        generated: usize,
+    ) -> Result<()> {
+        let Some(options) = params
+            .logit_options
+            .as_ref()
+            .filter(|o| o.has_history_penalties())
+        else {
+            return Ok(());
+        };
+        let history = &self.slots[slot].token_history;
+        let (prompt, completion) = history.split_at(history.len().saturating_sub(generated));
+        let mut counts = vec![0u32; self.config.vocab_size as usize];
+        if options.repetition_penalty != 1.0 {
+            for &id in prompt {
+                counts[id as usize] = 1 << 31;
+            }
+        }
+        for &id in completion {
+            counts[id as usize] += 1;
+        }
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                counts.as_ptr().cast::<u8>(),
+                std::mem::size_of_val(counts.as_slice()),
+            )
+        };
+        if self.penalty_counts.is_none() {
+            self.penalty_counts =
+                Some(DiscreteVramArena::new(bytes.len())?.reserve(bytes.len(), 4)?);
+        }
+        self.penalty_counts
+            .as_ref()
+            .expect("penalty allocation")
+            .write_from_host_on_stream(bytes, &self.stream)?;
+        Ok(())
     }
 
     pub fn sample_next(&mut self, params: &SamplingParams) -> Result<u32> {
@@ -246,7 +298,7 @@ impl Qwen4Runtime {
         }
         let row_idx = self.last_logits_rows - 1;
         let mut counter = self.seq_draw_counter;
-        let tok = self.sample_logits_row(row_idx, params, &mut counter)?;
+        let tok = self.sample_logits_row(0, row_idx, params, &mut counter)?;
         self.seq_draw_counter = counter;
         self.flush_tiered_expert_log(true)?;
         Ok(tok)
@@ -254,6 +306,7 @@ impl Qwen4Runtime {
 
     pub(super) fn sample_logits_row(
         &mut self,
+        slot: usize,
         row_idx: usize,
         params: &SamplingParams,
         draw_counter: &mut u64,
@@ -261,10 +314,11 @@ impl Qwen4Runtime {
         let vocab = self.config.vocab_size;
         let row_offset = row_idx * vocab as usize * 2;
         let logits_ptr = self.scratch.logits.device_ptr().offset(row_offset);
+        self.prepare_logit_bias(params)?;
+        self.prepare_penalty_counts(slot, params, *draw_counter as usize)?;
         *draw_counter = draw_counter.wrapping_add(1);
         let seed = spec_sample::sampling_seed(params, *draw_counter);
 
-        self.prepare_logit_bias(params)?;
         let args = SampleArgs {
             logits: logits_ptr,
             scratch_probs: self.scratch.sample_probs.device_ptr(),

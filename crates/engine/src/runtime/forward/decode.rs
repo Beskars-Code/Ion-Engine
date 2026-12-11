@@ -23,7 +23,8 @@ impl Qwen4Runtime {
         let greedy = params.temperature <= 0.0 || params.top_k == 1;
         let fused_greedy = greedy
             && self.weights.lm_head.format == WeightFormat::Bf16
-            && !params.has_logit_adjustments();
+            && !params.has_logit_adjustments()
+            && !params.requires_native_decode();
         let kv_staged = !self.slots[0].all_kv_hot(pos + 1);
         let stage_idx = usize::from(kv_staged);
         self.ensure_decode_graph(fused_greedy, kv_staged)?;
@@ -254,7 +255,7 @@ impl Qwen4Runtime {
                 }
             }
             let mut counter = self.slot_draw_counters[slot];
-            let tok = self.sample_logits_row(row_idx, params, &mut counter)?;
+            let tok = self.sample_logits_row(slot, row_idx, params, &mut counter)?;
             self.slot_draw_counters[slot] = counter;
             out.push((*id, tok));
         }

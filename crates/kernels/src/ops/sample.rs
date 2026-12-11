@@ -21,6 +21,15 @@ pub struct SampleArgs {
 pub struct LogitAdjustments {
     pub bias: DevicePtr,
     pub min_p: f32,
+    pub penalties: Option<HistoryPenalties>,
+}
+
+#[derive(Clone, Copy)]
+pub struct HistoryPenalties {
+    pub counts: DevicePtr,
+    pub repetition: f32,
+    pub presence: f32,
+    pub frequency: f32,
 }
 
 #[repr(C)]
@@ -32,6 +41,11 @@ struct AdjustedSampling {
     seed_stride: u64,
     bias: u64,
     log_min_p: f64,
+    history_counts: u64,
+    repetition: f32,
+    presence: f32,
+    frequency: f32,
+    padding: u32,
 }
 
 impl SampleArgs {
@@ -202,6 +216,12 @@ impl KernelOps {
         tree: Option<(DevicePtr, DevicePtr)>,
     ) -> Result<()> {
         let (depths, seed_ptr) = tree.unwrap_or((DevicePtr(0), DevicePtr(0)));
+        let penalties = adjustments.penalties.unwrap_or(HistoryPenalties {
+            counts: DevicePtr(0),
+            repetition: 1.0,
+            presence: 0.0,
+            frequency: 0.0,
+        });
         let options = AdjustedSampling {
             seed: args.seed,
             seed_ptr: seed_ptr.0,
@@ -209,6 +229,11 @@ impl KernelOps {
             seed_stride,
             bias: adjustments.bias.0,
             log_min_p: f64::from(adjustments.min_p).ln(),
+            history_counts: penalties.counts.0,
+            repetition: penalties.repetition,
+            presence: penalties.presence,
+            frequency: penalties.frequency,
+            padding: 0,
         };
         let vocab = args.vocab_size;
         let tiles = vocab.div_ceil(1024);

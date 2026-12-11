@@ -118,13 +118,25 @@ struct AdjustedSampling {
     uint64_t seed_stride;
     const float* bias;
     double log_min_p;
+    const uint32_t* history_counts;
+    float repetition;
+    float presence;
+    float frequency;
+    uint32_t padding;
 
     __device__ uint64_t row_seed(size_t row) const {
         return (seed_ptr ? *seed_ptr : seed) + (depths ? depths[row] : row) * seed_stride;
     }
 
     __device__ float logit(const __nv_bfloat16* logits, uint32_t id) const {
-        return __bfloat162float(logits[id]) + (bias ? bias[id] : 0.0f);
+        float x = __bfloat162float(logits[id]);
+        if (history_counts) {
+            const uint32_t seen = history_counts[id];
+            if (seen) x = x < 0.0f ? x * repetition : x / repetition;
+            const uint32_t count = seen & 0x7fffffffu;
+            if (count) x -= presence + float(count) * frequency;
+        }
+        return x + (bias ? bias[id] : 0.0f);
     }
 };
 

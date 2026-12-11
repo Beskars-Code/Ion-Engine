@@ -314,6 +314,20 @@ fn build_sampling(
     if !(0.0..=1.0).contains(&min_p) {
         return Err("min_p must be between 0 and 1".into());
     }
+    let repetition_penalty = request.repetition_penalty.unwrap_or(1.0);
+    if !repetition_penalty.is_finite() || repetition_penalty <= 0.0 {
+        return Err("repetition_penalty must be finite and greater than 0".into());
+    }
+    let presence_penalty = request.presence_penalty.unwrap_or(0.0);
+    let frequency_penalty = request.frequency_penalty.unwrap_or(0.0);
+    for (name, value) in [
+        ("presence_penalty", presence_penalty),
+        ("frequency_penalty", frequency_penalty),
+    ] {
+        if !(-2.0..=2.0).contains(&value) {
+            return Err(format!("{name} must be between -2 and 2"));
+        }
+    }
     let mut logit_bias = std::collections::BTreeMap::new();
     for (key, bias) in request.logit_bias.unwrap_or_default() {
         let id = key
@@ -336,13 +350,20 @@ fn build_sampling(
             logit_bias.insert(id, bias);
         }
     }
+    let options = LogitOptions {
+        logit_bias,
+        min_p,
+        repetition_penalty,
+        presence_penalty,
+        frequency_penalty,
+    };
+    let active = min_p > 0.0 || !options.logit_bias.is_empty() || options.has_history_penalties();
     Ok(SamplingParams {
         temperature: temperature.unwrap_or(0.0).max(0.0),
         top_p: top_p.unwrap_or(1.0).clamp(0.0, 1.0),
         top_k: top_k.unwrap_or(0),
         seed,
-        logit_options: (min_p > 0.0 || !logit_bias.is_empty())
-            .then(|| Arc::new(LogitOptions { logit_bias, min_p })),
+        logit_options: active.then(|| Arc::new(options)),
     })
 }
 

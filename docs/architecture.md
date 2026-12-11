@@ -37,9 +37,13 @@ The catalog, status, and telemetry endpoints report capabilities, residency, act
 
 ### Sampling options
 
-Both text endpoints accept `logit_bias` (a map of vocabulary token IDs to offsets from -100 to 100) and `min_p` (0 to 1). Sampling adds the bias to the logits, scales by temperature, applies `top_k` followed by `top_p`, and then removes tokens below `min_p` times the most likely token's probability. Greedy decoding picks the highest adjusted logit.
+Both text endpoints accept `repetition_penalty` (a positive multiplier, default 1), `presence_penalty` and `frequency_penalty` (-2 to 2, default 0), `logit_bias` (a map of vocabulary token IDs to offsets from -100 to 100), and `min_p` (0 to 1).
+
+Sampling applies the repetition penalty once per token seen in the prompt or completion. It divides nonnegative logits by the multiplier and multiplies negative logits by it. It then subtracts the presence penalty once per token seen in the completion and the frequency penalty once per occurrence in the completion. It adds the logit bias, scales by temperature, applies `top_k` followed by `top_p`, and removes tokens below `min_p` times the most likely token's probability. Greedy decoding picks the highest adjusted logit.
 
 The target sampler applies `logit_bias` and `min_p` to every speculative verification row. Drafts stay unmodified, and verification accepts a draft token only if it matches the processed target draw.
+
+Active history penalties use native single-token decoding and full prompt prefill. Each penalty uses the committed token history.
 
 ## Qwen4 text runtime
 

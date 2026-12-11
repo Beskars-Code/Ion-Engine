@@ -19,10 +19,21 @@ pub struct SamplingParams {
     pub logit_options: Option<Arc<LogitOptions>>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct LogitOptions {
     pub logit_bias: BTreeMap<u32, f32>,
     pub min_p: f32,
+    pub repetition_penalty: f32,
+    pub presence_penalty: f32,
+    pub frequency_penalty: f32,
+}
+
+impl LogitOptions {
+    pub fn has_history_penalties(&self) -> bool {
+        self.repetition_penalty != 1.0
+            || self.presence_penalty != 0.0
+            || self.frequency_penalty != 0.0
+    }
 }
 
 impl SamplingParams {
@@ -40,6 +51,12 @@ impl SamplingParams {
         self.logit_options
             .as_ref()
             .is_some_and(|options| !options.logit_bias.is_empty() || options.min_p > 0.0)
+    }
+
+    pub fn requires_native_decode(&self) -> bool {
+        self.logit_options
+            .as_ref()
+            .is_some_and(|options| options.has_history_penalties())
     }
 }
 
@@ -169,7 +186,11 @@ impl ContinuousScheduler {
             let Some(front) = self.waiting.front() else {
                 break;
             };
-            let prefix_hit = cache.lookup_prefix(&front.prompt);
+            let prefix_hit = if front.sampling.requires_native_decode() {
+                None
+            } else {
+                cache.lookup_prefix(&front.prompt)
+            };
             let total_needed = front.prompt.len() + front.max_new_tokens as usize;
             if cache
                 .reserve(front.id, total_needed, prefix_hit.as_ref())

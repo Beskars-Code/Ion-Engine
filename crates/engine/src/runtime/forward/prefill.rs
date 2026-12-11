@@ -128,7 +128,7 @@ impl Qwen4Runtime {
         }
         let row_idx = self.last_logits_rows - 1;
         let mut counter = self.slot_draw_counters[slot];
-        let tok = self.sample_logits_row(row_idx, params, &mut counter)?;
+        let tok = self.sample_logits_row(slot, row_idx, params, &mut counter)?;
         self.slot_draw_counters[slot] = counter;
         self.flush_tiered_expert_log(true)?;
         Ok(tok)
