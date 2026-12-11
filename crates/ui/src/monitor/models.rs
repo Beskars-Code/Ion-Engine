@@ -1,8 +1,5 @@
-//! Every model the server can serve: its state, what it costs, and a Load or Unload action.
-
 use gpui::{
     AnyElement, Context, Div, IntoElement, ParentElement, StatefulInteractiveElement, Styled, div,
-    px,
 };
 use ion_model::ModelKind;
 
@@ -32,24 +29,13 @@ pub fn panel(snapshot: &TelemetrySnapshot, cx: &mut Context<MonitorView>) -> Div
         .enumerate()
         .map(|(index, model)| row(index, model, busy, cx))
         .collect();
-    let mut table = ui::panel()
+    ui::panel()
         .flex()
         .flex_col()
         .child(div().px_3().py_2().child(ui::panel_title("Models")))
-        .child(ui::table("models-table", &COLUMNS, rows));
-    if snapshot.models.is_empty() {
-        table = table.child(
-            div()
-                .p_3()
-                .text_size(px(12.0))
-                .text_color(theme::text_secondary())
-                .child("The server found no models in its models directory."),
-        );
-    }
-    table
+        .child(ui::table("models-table", &COLUMNS, rows))
 }
 
-/// A load or unload would queue behind this work, so the actions rest until it ends.
 fn is_busy(snapshot: &TelemetrySnapshot) -> bool {
     let engine = &snapshot.engine;
     let loading = snapshot
@@ -114,17 +100,14 @@ fn requests(model: &ModelTelemetry) -> AnyElement {
         .flex()
         .items_center()
         .gap_2()
-        .child(
-            div()
-                .text_size(px(11.0))
-                .text_color(theme::err_text())
-                .child(format!("{} failed", model.failures_total)),
-        )
+        .child(ui::pill(
+            format!("{} failed", model.failures_total),
+            Tone::Err,
+        ))
         .child(count)
         .into_any_element()
 }
 
-/// Text models are judged by decode speed, media models by how long a job took.
 fn last_run(model: &ModelTelemetry) -> Option<String> {
     if model.kind == ModelKind::Text {
         return model.last_tok_s.map(|speed| format!("{speed:.1} tok/s"));

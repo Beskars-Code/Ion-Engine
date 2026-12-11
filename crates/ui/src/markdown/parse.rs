@@ -1,5 +1,4 @@
-//! Turns markdown source into blocks. An unfinished source, such as a reply still streaming,
-//! parses to whatever it holds so far.
+use crate::ui::CachedText;
 
 use std::mem;
 
@@ -32,15 +31,11 @@ struct CodeDraft {
 
 #[derive(Default)]
 struct Builder {
-    /// Block lists still being filled, innermost last: the document, then quotes and list items.
     open: Vec<Vec<Block>>,
     lists: Vec<ListDraft>,
-    /// Inline text collected since the last block ended.
     inline: Inline,
-    /// The styles in force, one entry per open inline tag.
     marks: Vec<Marks>,
     code: Option<CodeDraft>,
-    /// Rows of the table being read. The first row is its head.
     table: Vec<Vec<Inline>>,
 }
 
@@ -152,8 +147,8 @@ impl Builder {
             return;
         };
         self.block(Block::Code {
-            language: code.language,
-            text: code.text.trim_end_matches('\n').to_owned(),
+            language: code.language.map(CachedText::plain),
+            text: CachedText::plain(code.text.trim_end_matches('\n').replace('\t', "    ")),
         });
     }
 
@@ -196,7 +191,6 @@ impl Builder {
         }
     }
 
-    /// Closes the text collected so far as a paragraph. Blank text makes none.
     fn end_paragraph(&mut self) {
         let text = mem::take(&mut self.inline);
         if text.text.trim().is_empty() {

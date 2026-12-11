@@ -1,12 +1,8 @@
-//! Per-mode draft state, quality/resolution presets, and attachment validation.
-
+use ion_engine::media::{MAX_IMAGE_INPUTS, MAX_VIDEO_REFERENCES};
 use ion_model::{ModelCapability, ModelKind};
 
 use crate::client::ServedModel;
 use crate::workflow::AttachedImage;
-
-pub const DEFAULT_NEGATIVE_PROMPT: &str = "deformed feet, extra toes, fused toes, mutated hands, \
-    extra fingers, bad anatomy, distorted limbs, blurry, lowres, watermark, artifacts";
 
 #[derive(Clone, Copy, Debug)]
 pub struct ResolutionPreset {
@@ -61,56 +57,6 @@ pub const VIDEO_RESOLUTIONS: &[ResolutionPreset] = &[
     },
 ];
 
-#[derive(Clone, Copy, Debug)]
-pub struct QualityPreset {
-    pub id: &'static str,
-    pub label: &'static str,
-    pub steps: u32,
-    pub guidance: f32,
-    pub use_turbo_lora: bool,
-}
-
-pub const IMAGE_QUALITY_PRESETS: &[QualityPreset] = &[
-    QualityPreset {
-        id: "img-q-turbo",
-        label: "Turbo 4s",
-        steps: 4,
-        guidance: 1.0,
-        use_turbo_lora: true,
-    },
-    QualityPreset {
-        id: "img-q-hq",
-        label: "HQ 20s",
-        steps: 20,
-        guidance: 3.5,
-        use_turbo_lora: false,
-    },
-    QualityPreset {
-        id: "img-q-max",
-        label: "Max 32s",
-        steps: 32,
-        guidance: 4.0,
-        use_turbo_lora: false,
-    },
-];
-
-pub const VIDEO_QUALITY_PRESETS: &[QualityPreset] = &[
-    QualityPreset {
-        id: "vid-q-turbo",
-        label: "Turbo 8s",
-        steps: 8,
-        guidance: 1.0,
-        use_turbo_lora: true,
-    },
-    QualityPreset {
-        id: "vid-q-hq",
-        label: "HQ CFG 12s",
-        steps: 12,
-        guidance: 3.5,
-        use_turbo_lora: false,
-    },
-];
-
 pub const VIDEO_FRAME_PRESETS: &[u32] = &[9, 17, 25, 49, 97];
 pub const CHAT_MAX_TOKEN_PRESETS: &[u32] = &[256, 512, 1024, 2048, 4096];
 pub const CHAT_TEMP_PRESETS: &[f32] = &[0.0, 0.3, 0.7, 1.0];
@@ -140,7 +86,7 @@ pub struct ModeDraft {
     pub frames: u32,
     pub fps: u32,
     pub audio: bool,
-    pub use_turbo_lora: bool,
+    pub lora: Option<String>,
     pub max_tokens: u32,
     pub temperature: f32,
     pub reasoning_effort: &'static str,
@@ -153,113 +99,62 @@ pub struct ModeDraft {
 
 impl ModeDraft {
     pub fn for_kind(kind: ModelKind) -> Self {
-        match kind {
-            ModelKind::Image => Self {
-                prompt: String::new(),
-                negative_prompt: String::new(),
-                seed_text: String::new(),
-                attached: Vec::new(),
-                width: 1344,
-                height: 768,
-                steps: 20,
-                guidance: 3.5,
-                frames: 1,
-                fps: 24,
-                audio: false,
-                use_turbo_lora: false,
-                max_tokens: 512,
-                temperature: 0.7,
-                reasoning_effort: "low",
-                context_tokens: 32_768,
-                speculate: true,
-                preload_ple: true,
-                text_engine_synced: false,
-                synced_model_id: String::new(),
-            },
-            ModelKind::Video => Self {
-                prompt: String::new(),
-                negative_prompt: String::new(),
-                seed_text: String::new(),
-                attached: Vec::new(),
-                width: 512,
-                height: 320,
-                steps: 8,
-                guidance: 1.0,
-                frames: 17,
-                fps: 24,
-                audio: true,
-                use_turbo_lora: true,
-                max_tokens: 512,
-                temperature: 0.7,
-                reasoning_effort: "low",
-                context_tokens: 32_768,
-                speculate: true,
-                preload_ple: true,
-                text_engine_synced: false,
-                synced_model_id: String::new(),
-            },
-            ModelKind::Text => Self {
-                prompt: String::new(),
-                negative_prompt: String::new(),
-                seed_text: String::new(),
-                attached: Vec::new(),
-                width: 1024,
-                height: 1024,
-                steps: 1,
-                guidance: 1.0,
-                frames: 1,
-                fps: 24,
-                audio: false,
-                use_turbo_lora: false,
-                max_tokens: 2048,
-                temperature: 0.7,
-                reasoning_effort: "low",
-                context_tokens: 32_768,
-                speculate: true,
-                preload_ple: true,
-                text_engine_synced: false,
-                synced_model_id: String::new(),
-            },
+        let video = kind == ModelKind::Video;
+        Self {
+            prompt: String::new(),
+            negative_prompt: String::new(),
+            seed_text: String::new(),
+            attached: Vec::new(),
+            width: if video { 768 } else { 1024 },
+            height: if video { 448 } else { 1024 },
+            steps: 4,
+            guidance: 1.0,
+            frames: if video { 49 } else { 1 },
+            fps: 24,
+            audio: video,
+            lora: None,
+            max_tokens: 2048,
+            temperature: 0.7,
+            reasoning_effort: "low",
+            context_tokens: 32_768,
+            speculate: true,
+            preload_ple: true,
+            text_engine_synced: false,
+            synced_model_id: String::new(),
         }
     }
 
-    /// Applies defaults from a newly selected model without wiping the user's
-    /// prompt, negative prompt, seed, or compatible attachments.
     pub fn sync_from_model(&mut self, model: &ServedModel) {
         if self.synced_model_id == model.id {
             return;
         }
-        self.synced_model_id = model.id.clone();
-        if let Some(d) = &model.defaults {
-            if let Some(w) = d.width {
-                self.width = w;
-            }
-            if let Some(h) = d.height {
-                self.height = h;
-            }
-            if let Some(s) = d.steps {
-                self.steps = s;
-            }
-            if let Some(g) = d.guidance_scale {
-                self.guidance = g;
-            }
-            if let Some(f) = d.frames {
-                self.frames = f;
-            }
-            if let Some(fps) = d.fps {
-                self.fps = fps;
-            }
-            if let Some(a) = d.audio {
-                self.audio = a;
-            }
-            self.use_turbo_lora = d.lora.is_some();
-        } else {
-            self.use_turbo_lora = !model.loras.is_empty();
-        }
-        let max_att = model.max_attachments();
-        if self.attached.len() > max_att {
-            self.attached.truncate(max_att);
-        }
+        self.synced_model_id.clone_from(&model.id);
+        self.apply_media_defaults(model);
+    }
+
+    pub fn apply_media_defaults(&mut self, model: &ServedModel) {
+        let fallback = Self::for_kind(model.kind.unwrap_or(ModelKind::Text));
+        let defaults = model.defaults.as_ref();
+        self.width = defaults.and_then(|d| d.width).unwrap_or(fallback.width);
+        self.height = defaults.and_then(|d| d.height).unwrap_or(fallback.height);
+        self.steps = defaults.and_then(|d| d.steps).unwrap_or(fallback.steps);
+        self.guidance = defaults
+            .and_then(|d| d.guidance_scale)
+            .unwrap_or(fallback.guidance);
+        self.frames = defaults.and_then(|d| d.frames).unwrap_or(fallback.frames);
+        self.fps = defaults.and_then(|d| d.fps).unwrap_or(fallback.fps);
+        self.audio = defaults.and_then(|d| d.audio).unwrap_or(fallback.audio);
+        self.lora = defaults
+            .filter(|d| {
+                d.lora
+                    .as_deref()
+                    .is_some_and(|name| !name.eq_ignore_ascii_case("none"))
+            })
+            .and_then(|_| model.default_lora());
+    }
+
+    pub fn lora_param(&self) -> String {
+        self.lora.clone().unwrap_or_else(|| "none".to_owned())
     }
 
     pub fn parsed_seed(&self) -> Option<u64> {
@@ -271,58 +166,12 @@ impl ModeDraft {
         }
     }
 
-    pub fn apply_quality(&mut self, preset: QualityPreset) {
-        self.steps = preset.steps;
-        self.guidance = preset.guidance;
-        self.use_turbo_lora = preset.use_turbo_lora;
-    }
-
-    pub fn toggle_turbo_lora(&mut self, kind: ModelKind) {
-        self.use_turbo_lora = !self.use_turbo_lora;
-        match (kind, self.use_turbo_lora) {
-            (ModelKind::Image, true) => {
-                if self.steps > 8 {
-                    self.steps = 4;
-                }
-                if self.guidance > 1.5 {
-                    self.guidance = 1.0;
-                }
-            }
-            (ModelKind::Image, false) => {
-                if self.steps <= 8 {
-                    self.steps = 20;
-                }
-                if self.guidance <= 1.5 {
-                    self.guidance = 3.5;
-                }
-            }
-            (ModelKind::Video, true) => {
-                if self.steps > 8 {
-                    self.steps = 8;
-                }
-                if self.guidance > 1.5 {
-                    self.guidance = 1.0;
-                }
-            }
-            (ModelKind::Video, false) => {
-                if self.steps <= 8 {
-                    self.steps = 12;
-                }
-                if self.guidance <= 1.5 {
-                    self.guidance = 3.5;
-                }
-            }
-            _ => {}
-        }
-    }
-
     pub fn compact_summary(&self, kind: ModelKind, has_audio_cap: bool) -> String {
         match kind {
             ModelKind::Image => {
-                let mode = if self.use_turbo_lora { "Turbo" } else { "CFG" };
                 format!(
-                    "{}x{}  {}s  {} {:.1}",
-                    self.width, self.height, self.steps, mode, self.guidance
+                    "{}x{}  {} steps  CFG {:.1}",
+                    self.width, self.height, self.steps, self.guidance
                 )
             }
             ModelKind::Video => {
@@ -352,7 +201,10 @@ impl ModeDraft {
         if self.attached.is_empty() {
             return None;
         }
-        let max = model.max_attachments();
+        let max = attachment_limit(model);
+        if max == 0 {
+            return Some(format!("{} does not accept attached images", model.id));
+        }
         if self.attached.len() > max {
             return Some(format!(
                 "At most {max} attached images are supported for {}",
@@ -372,11 +224,20 @@ impl ModeDraft {
                 return Some(e.to_string());
             }
         }
-        if model.kind == Some(ModelKind::Video)
-            && !model.has_capability(ModelCapability::ImageToVideo)
-        {
-            return Some(format!("{} does not support image-to-video", model.id));
-        }
         None
+    }
+}
+
+pub fn attachment_limit(model: &ServedModel) -> usize {
+    if model.max_attachments() == 0 {
+        return 0;
+    }
+    match model.kind {
+        Some(ModelKind::Image) => MAX_IMAGE_INPUTS,
+        Some(ModelKind::Video) => {
+            1 + usize::from(model.has_capability(ModelCapability::FirstLastFrame))
+                + MAX_VIDEO_REFERENCES
+        }
+        _ => 0,
     }
 }

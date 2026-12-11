@@ -1,5 +1,3 @@
-//! Shared interface pieces. Every screen builds from these so the app reads as one system.
-
 mod button;
 mod caret;
 mod ellipsis;
@@ -9,6 +7,7 @@ mod pill;
 mod segmented;
 mod stat_tile;
 mod table;
+mod text;
 
 pub use button::{ButtonKind, button, inert_button};
 pub use caret::{caret, caret_up};
@@ -19,3 +18,4 @@ pub use pill::{Tone, pill, status_dot};
 pub use segmented::{segment, segmented};
 pub use stat_tile::{StatTile, stat_tile};
 pub use table::{Column, table};
+pub use text::CachedText;

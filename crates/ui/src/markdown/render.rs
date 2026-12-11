@@ -1,12 +1,11 @@
-//! Draws blocks. Each paragraph is one text element, so its styled stretches wrap as one flow.
-
 use gpui::{
-    Div, FontStyle, FontWeight, Hsla, ParentElement, Rgba, SharedString, StrikethroughStyle,
-    Styled, StyledText, TextRun, TextStyle, UnderlineStyle, div, px,
+    Div, FontStyle, FontWeight, Hsla, ParentElement, Rgba, StrikethroughStyle, Styled, TextRun,
+    TextStyle, UnderlineStyle, div, px,
 };
 
 use super::block::{Block, Group, Inline, Marks};
 use crate::theme;
+use crate::ui::CachedText;
 
 const CODE_TEXT_SIZE: f32 = 12.5;
 const CODE_LINE_HEIGHT: f32 = 19.0;
@@ -15,7 +14,6 @@ const BULLET: &str = "\u{2022}";
 const BULLET_WIDTH: f32 = 14.0;
 const DIGIT_WIDTH: f32 = 9.0;
 
-/// Blocks stacked top to bottom, written in `ink`.
 pub(super) fn column(blocks: &[Block], ink: Rgba) -> Div {
     div()
         .flex()
@@ -28,7 +26,7 @@ fn render(block: &Block, ink: Rgba) -> Div {
     match block {
         Block::Paragraph(text) => div().child(styled(text, ink, FontWeight::NORMAL)),
         Block::Heading { level, text } => heading(*level, text),
-        Block::Code { language, text } => code_block(language.as_deref(), text),
+        Block::Code { language, text } => code_block(language.as_ref(), text),
         Block::Rule => div().h(px(1.0)).bg(theme::hairline()),
         Block::Group(group) => render_group(group, ink),
     }
@@ -62,15 +60,14 @@ fn heading(level: u8, text: &Inline) -> Div {
         .child(styled(text, theme::text_primary(), FontWeight::SEMIBOLD))
 }
 
-/// The header row holds the language. A per-block action, such as copy, belongs there too.
-fn code_block(language: Option<&str>, text: &str) -> Div {
+fn code_block(language: Option<&CachedText>, text: &CachedText) -> Div {
     let header = language.map(|language| {
         div()
             .px_3()
             .pt_2()
             .text_size(px(11.0))
             .text_color(theme::text_muted())
-            .child(SharedString::from(language.to_owned()))
+            .child(language.clone())
     });
     div()
         .flex()
@@ -87,7 +84,7 @@ fn code_block(language: Option<&str>, text: &str) -> Div {
                 .font_family(theme::mono_font())
                 .text_size(px(CODE_TEXT_SIZE))
                 .line_height(px(CODE_LINE_HEIGHT))
-                .child(SharedString::from(text.replace('\t', "    "))),
+                .child(text.clone()),
         )
 }
 
@@ -147,13 +144,17 @@ fn table_row(cells: &[Inline], ink: Rgba, weight: FontWeight) -> Div {
     }))
 }
 
-fn styled(text: &Inline, ink: Rgba, weight: FontWeight) -> StyledText {
-    let runs = text
-        .spans
-        .iter()
-        .map(|&(len, marks)| run(len, marks, ink, weight))
-        .collect();
-    StyledText::new(text.text.clone()).with_runs(runs)
+fn styled(text: &Inline, ink: Rgba, weight: FontWeight) -> CachedText {
+    text.layout
+        .get_or_init(|| {
+            let runs = text
+                .spans
+                .iter()
+                .map(|&(len, marks)| run(len, marks, ink, weight))
+                .collect();
+            CachedText::styled(text.text.clone(), runs)
+        })
+        .clone()
 }
 
 fn run(len: usize, marks: Marks, ink: Rgba, weight: FontWeight) -> TextRun {

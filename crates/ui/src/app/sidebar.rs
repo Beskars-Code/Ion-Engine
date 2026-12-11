@@ -1,5 +1,3 @@
-//! The left column: where to go, what this session made, and the machine's state.
-
 use std::sync::Arc;
 
 use gpui::{
@@ -15,7 +13,7 @@ use crate::theme;
 use crate::ui::{self, ButtonKind, Tone};
 use crate::workflow::SessionItem;
 
-const WIDTH: f32 = 264.0;
+pub(super) const WIDTH: f32 = 264.0;
 const NAV_ROW_HEIGHT: f32 = 32.0;
 const THUMB: f32 = 36.0;
 const UNAVAILABLE_OPACITY: f32 = 0.45;
@@ -23,7 +21,6 @@ const UNAVAILABLE_OPACITY: f32 = 0.45;
 enum NavState {
     Selected,
     Available,
-    /// No model on the server can serve this view.
     Unavailable,
 }
 
@@ -61,7 +58,6 @@ impl IonStudioApp {
         )
     }
 
-    /// Chat, Image and Video open a creation view. Opening one never loads a model.
     fn navigation(&self, cx: &mut Context<Self>) -> Div {
         let mut nav = div().flex().flex_col().gap(px(2.0));
         for (kind, label) in VIEWS {
@@ -95,7 +91,6 @@ impl IonStudioApp {
         } else {
             NavState::Available
         };
-        // The open view's row stays live: a click on it returns the focus to the prompt.
         nav_row(label, state)
             .children(dot)
             .on_click(cx.listener(move |this, _, window, cx| {
@@ -103,7 +98,6 @@ impl IonStudioApp {
             }))
     }
 
-    /// The images and clips this session made, newest first. Replies live in the chat thread.
     fn history_section(&self, cx: &mut Context<Self>) -> Div {
         let shown = self.shown_item_id();
         let mut list = div()
@@ -159,7 +153,6 @@ impl IonStudioApp {
             .child(div().flex().child(self.server_pill()))
     }
 
-    /// Which server this window talks to, and whether it answers.
     fn server_pill(&self) -> Div {
         let address = self.client.base_url().trim_start_matches("http://");
         if self.connected {
@@ -231,8 +224,6 @@ fn heading(title: &'static str, aside: Option<Div>) -> Div {
         .children(aside)
 }
 
-/// An image's or clip's size and the results it was made from. Other artifacts are not
-/// history entries.
 fn media_facts(item: &SessionItem) -> Option<String> {
     let size = match &item.artifact {
         WorkflowArtifact::Image { width, height, .. } => format!("{width}x{height}"),

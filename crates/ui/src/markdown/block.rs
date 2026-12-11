@@ -1,6 +1,7 @@
-//! What a parsed document is made of. A new kind of block starts with a variant here.
+use std::cell::OnceCell;
 
-/// The styles a stretch of inline text can carry at once.
+use crate::ui::CachedText;
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Marks {
     pub bold: bool,
@@ -10,11 +11,11 @@ pub(super) struct Marks {
     pub strike: bool,
 }
 
-/// One paragraph's text. `spans` covers `text` end to end: each is a byte length and its styles.
 #[derive(Default)]
 pub(super) struct Inline {
     pub text: String,
     pub spans: Vec<(usize, Marks)>,
+    pub layout: OnceCell<CachedText>,
 }
 
 impl Inline {
@@ -34,16 +35,14 @@ pub(super) enum Block {
         text: Inline,
     },
     Code {
-        language: Option<String>,
-        text: String,
+        language: Option<CachedText>,
+        text: CachedText,
     },
     Rule,
     Group(Group),
 }
 
-/// A block that lays out other content.
 pub(super) enum Group {
-    /// `first_number` is set on a numbered list.
     List {
         first_number: Option<u64>,
         items: Vec<Vec<Block>>,

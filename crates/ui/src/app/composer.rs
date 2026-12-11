@@ -1,6 +1,3 @@
-//! The composer card: attached images, the prompt, and a footer with the model, the settings
-//! and the run button. It is the same card in every creation view.
-
 use std::sync::Arc;
 
 use gpui::{
@@ -17,18 +14,17 @@ use crate::workflow::AttachedImage;
 const CARD_RADIUS: f32 = 14.0;
 const CHIP_HEIGHT: f32 = 28.0;
 const RUN_HEIGHT: f32 = 30.0;
-const ATTACHMENT_LABEL_CHARS: usize = 32;
+const ATTACHMENT_LABEL_WIDTH: f32 = 128.0;
 
 impl IonStudioApp {
-    /// `attachments_valid` is false while the attachments break the selected model's rules.
     pub(super) fn render_composer(
         &self,
         attachments_valid: bool,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let edge = if self.prompt_input.read(cx).is_focused(window) {
-            theme::border_strong()
+        let edge = if window.is_window_active() && self.prompt_input.read(cx).is_focused(window) {
+            theme::accent()
         } else {
             theme::border()
         };
@@ -84,7 +80,6 @@ impl IonStudioApp {
         Some(row)
     }
 
-    /// What a video model does with the attachment at `index`. Image models have no roles.
     fn attachment_role(&self, index: usize) -> Option<&'static str> {
         if self.selected_kind != ModelKind::Video {
             return None;
@@ -105,10 +100,14 @@ impl IonStudioApp {
     ) -> Div {
         let mut options = div().flex_1().min_w_0().flex().items_center().gap_1();
         if self.selected_supports_inputs() {
-            options = options.child(
-                ui::button("attach-img-btn", "Attach", ButtonKind::Ghost)
-                    .on_click(cx.listener(|this, _, _, cx| this.attach_image_dialog(cx))),
-            );
+            options = if self.file_dialog_open {
+                options.child(ui::inert_button("Attach", ButtonKind::Ghost))
+            } else {
+                options.child(
+                    ui::button("attach-img-btn", "Attach", ButtonKind::Ghost)
+                        .on_click(cx.listener(|this, _, _, cx| this.attach_image_dialog(cx))),
+                )
+            };
         }
         div()
             .p_2()
@@ -161,7 +160,6 @@ impl IonStudioApp {
     }
 }
 
-/// A quiet control in the composer's footer. Open is raised and neutral.
 pub(super) fn footer_chip(id: &'static str, open: bool) -> Stateful<Div> {
     let chip = div()
         .id(id)
@@ -194,7 +192,6 @@ fn idle_run_label(kind: ModelKind, has_inputs: bool) -> &'static str {
     }
 }
 
-/// The run button is the composer's largest control, so the main action stands out.
 fn run_sized<E: Styled>(button: E) -> E {
     button.h(px(RUN_HEIGHT)).px_4().text_size(px(13.0))
 }
@@ -221,19 +218,7 @@ fn attachment_chip(role: Option<&'static str>, attachment: &AttachedImage) -> Di
         .child(
             div()
                 .text_size(px(12.0))
-                .whitespace_nowrap()
-                .child(truncate_chars(&attachment.label, ATTACHMENT_LABEL_CHARS)),
+                .w(px(ATTACHMENT_LABEL_WIDTH))
+                .child(ui::ellipsized(attachment.label.clone())),
         )
-}
-
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    let mut out = String::new();
-    for (idx, ch) in s.chars().enumerate() {
-        if idx >= max_chars {
-            out.push_str("...");
-            break;
-        }
-        out.push(ch);
-    }
-    out
 }
