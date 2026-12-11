@@ -675,33 +675,35 @@ impl KernelOps {
             && args.k_scales.is_some()
             && args.v_scales.is_some()
             && (args.q_heads, args.kv_heads, args.head_dim, args.block_size) == (16, 2, 256, 4);
-        let use_dense_tc = use_nvfp4_prefill
+        let use_nvfp4_tc = use_nvfp4_prefill && args.tokens >= 64;
+        let use_dense_tc = use_nvfp4_tc
             && args.stage_orig_blocks.is_none()
-            && args.tokens >= 64
             && args.start_pos.saturating_add(args.tokens)
                 <= args
                     .topk_blocks
                     .saturating_sub(1)
                     .saturating_mul(args.block_size);
-        let use_gqa8 = use_nvfp4_prefill && args.tokens >= 64;
-        let (name, grid_x, grid_y, block, smem) = if use_dense_tc {
+        let (module, name, grid_x, grid_y, block, smem) = if use_dense_tc {
             (
+                &self.qsa,
                 c"ion_qsa_dense_attn_nvfp4_prefill_tc",
                 args.tokens.div_ceil(8),
                 2u32,
                 128,
                 0,
             )
-        } else if use_gqa8 {
+        } else if use_nvfp4_tc {
             (
-                c"ion_qsa_sparse_attn_nvfp4_prefill_gqa8",
-                args.tokens,
+                &self.qsa_prefill,
+                c"ion_qsa_sparse_attn_nvfp4_prefill_tc",
+                args.tokens.div_ceil(2),
                 2u32,
-                256,
+                128,
                 0,
             )
         } else if use_nvfp4_prefill {
             (
+                &self.qsa,
                 c"ion_qsa_sparse_attn_nvfp4_prefill",
                 args.tokens,
                 args.q_heads,
@@ -711,6 +713,7 @@ impl KernelOps {
         } else {
             let block = reduction_block(args.head_dim);
             (
+                &self.qsa,
                 c"ion_qsa_sparse_attn",
                 args.tokens,
                 args.q_heads,
@@ -718,7 +721,7 @@ impl KernelOps {
                 (args.head_dim + block) * size_of::<f32>() as u32,
             )
         };
-        let func = self.qsa.function(name)?;
+        let func = module.function(name)?;
         let (
             mut q,
             mut k_cache,
@@ -1517,18 +1520,25 @@ impl KernelOps {
             && args.idx_head_dim == 128
             && args.block_size == 4
             && groups >= 1024;
-        let score_fn = self.qsa.function(if prefix_only {
-            c"ion_qsa_block_scores_compressed_tree"
-        } else if use_tensor_cores {
-            c"ion_qsa_block_scores_compressed_prefill"
+        let score_fn = if use_tensor_cores {
+            self.qsa_prefill
+                .function(c"ion_qsa_block_scores_compressed_prefill")?
         } else {
-            c"ion_qsa_block_scores_compressed"
-        })?;
-        let select_fn = self.qsa.function(if prefix_only {
-            c"ion_qsa_select_topk_official_tree"
+            self.qsa.function(if prefix_only {
+                c"ion_qsa_block_scores_compressed_tree"
+            } else {
+                c"ion_qsa_block_scores_compressed"
+            })?
+        };
+        let select_fn = if use_tensor_cores {
+            self.qsa_prefill.function(c"ion_qsa_select_topk_prefill")?
         } else {
-            c"ion_qsa_select_topk_official"
-        })?;
+            self.qsa.function(if prefix_only {
+                c"ion_qsa_select_topk_official_tree"
+            } else {
+                c"ion_qsa_select_topk_official"
+            })?
+        };
 
         let (mut idx_q, mut idx_k_cache, mut block_scores) =
             (args.idx_q.0, args.idx_k_cache.0, args.block_scores.0);
@@ -1559,7 +1569,7 @@ impl KernelOps {
         ];
         let score_cfg = LaunchConfig {
             grid: if use_tensor_cores {
-                [groups.div_ceil(16), tokens / 16, 1]
+                [groups.div_ceil(32), tokens / 16, 1]
             } else {
                 [args.grid_blocks.max(1), 1, 1]
             },

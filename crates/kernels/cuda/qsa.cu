@@ -5,40 +5,18 @@
 // - Parallel block-level top-k block selection with exact IEEE-754 tie-break
 // - Sparse GQA prefill attention + Split-K FlashDecoding for decode
 
+#include "qsa_common.cuh"
+
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp4.h>
 #include <cuda_fp8.h>
 #include <math.h>
-#include <mma.h>
 #include <stdint.h>
-
-__device__ __forceinline__ float qsa_fp8_to_f32(uint8_t bits) {
-    __nv_fp8_e4m3 v;
-    v.__x = bits;
-    return static_cast<float>(v);
-}
 
 __device__ __forceinline__ uint8_t qsa_f32_to_fp8(float val) {
     __nv_fp8_e4m3 v(val);
     return v.__x;
-}
-
-__device__ __forceinline__ float2 qsa_fp8x2_to_f32x2(uint16_t raw2) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
-    __half2_raw h2 = __nv_cvt_fp8x2_to_halfraw2(
-        static_cast<__nv_fp8x2_storage_t>(raw2),
-        __NV_E4M3
-    );
-    return __half22float2(*reinterpret_cast<const __half2*>(&h2));
-#else
-    return make_float2(qsa_fp8_to_f32(raw2 & 0xFFu), qsa_fp8_to_f32(raw2 >> 8));
-#endif
-}
-
-__device__ __forceinline__ uint32_t qsa_fp8x2_to_bf162_bits(uint16_t raw2) {
-    __nv_bfloat162 b2 = __float22bfloat162_rn(qsa_fp8x2_to_f32x2(raw2));
-    return *reinterpret_cast<const uint32_t*>(&b2);
 }
 
 __device__ __forceinline__ float qsa_fp4_to_f32(uint8_t nib) {
@@ -110,18 +88,6 @@ __device__ __forceinline__ float load_kv_elem(
 
 __device__ __forceinline__ uint32_t load_start_pos(const uint32_t* pos_ptr, uint32_t fallback) {
     return pos_ptr ? *pos_ptr : fallback;
-}
-
-// Maps logical token position `pos` into the shared physical paged KV pool
-// using 64-token pages (`KV_PAGE_TOKENS = 64`). NULL `block_table` = identity.
-__device__ __forceinline__ uint32_t map_kv_slot(const uint32_t* block_table, uint32_t pos) {
-    return block_table ? ((block_table[pos >> 6] << 6) | (pos & 63u)) : pos;
-}
-
-// Order-preserving bijection from IEEE-754 float to uint32_t (handles negative numbers cleanly).
-__device__ __forceinline__ uint32_t float_to_ordered_u32(float f) {
-    uint32_t u = __float_as_uint(f);
-    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 
 // Per-head RMSNorm followed by split-half RoPE on the first `rope_dim` elements.
@@ -1232,97 +1198,6 @@ extern "C" __global__ void ion_qsa_block_scores_compressed(
 
 // One CTA covers 16 tokens and a 16-group FP8 KV page. Each warp multiplies
 // four tokens' four query heads by that page, with a separate dot per head.
-extern "C" __global__ void ion_qsa_block_scores_compressed_prefill(
-    const __nv_bfloat16* idx_q,
-    const uint8_t* idx_k_cache,
-    float* block_scores,
-    const uint32_t* pos_ptr,
-    const uint32_t* block_table,
-    uint32_t tokens,
-    uint32_t start_pos_val,
-    uint32_t idx_heads,
-    uint32_t idx_head_dim,
-    uint32_t block_size,
-    uint32_t scores_stride,
-    uint32_t topk_blocks
-) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    using namespace nvcuda::wmma;
-    constexpr uint32_t tile = 16u;
-    constexpr uint32_t head_dim = 128u;
-    constexpr uint32_t key_stride = head_dim + tile;
-    constexpr uint32_t heads = 4u;
-    constexpr uint32_t group_tokens = 4u;
-    constexpr uint32_t vectors_per_group = head_dim / 8u;
-    const uint32_t first_group = blockIdx.x * tile;
-    const uint32_t first_token = blockIdx.y * tile;
-    const uint32_t group_end = min((start_pos_val + first_token + tile) / group_tokens, scores_stride);
-    if (first_group >= group_end) return;
-
-    __shared__ __align__(32) __nv_bfloat16 keys[tile * key_stride];
-    __shared__ __align__(32) float dots[4][tile * tile];
-    const uint32_t physical_group = map_kv_group(block_table, first_group, tile);
-    const auto* source = reinterpret_cast<const uint2*>(
-        idx_k_cache + static_cast<uint64_t>(physical_group) * head_dim
-    );
-    auto* target = reinterpret_cast<uint4*>(keys);
-    for (uint32_t v = threadIdx.x; v < tile * vectors_per_group; v += blockDim.x) {
-        const uint32_t col = v / vectors_per_group;
-        uint4 dst_v = make_uint4(0u, 0u, 0u, 0u);
-        if (first_group + col < group_end) {
-            const uint2 raw = source[v];
-            dst_v.x = qsa_fp8x2_to_bf162_bits(static_cast<uint16_t>(raw.x & 0xFFFFu));
-            dst_v.y = qsa_fp8x2_to_bf162_bits(static_cast<uint16_t>(raw.x >> 16));
-            dst_v.z = qsa_fp8x2_to_bf162_bits(static_cast<uint16_t>(raw.y & 0xFFFFu));
-            dst_v.w = qsa_fp8x2_to_bf162_bits(static_cast<uint16_t>(raw.y >> 16));
-        }
-        target[col * (key_stride / 8u) + v % vectors_per_group] = dst_v;
-    }
-    __syncthreads();
-
-    const uint32_t warp = threadIdx.x >> 5;
-    const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t warp_token = first_token + warp * (tile / heads);
-    const auto* query = idx_q + static_cast<uint64_t>(warp_token) * heads * head_dim;
-    fragment<matrix_a, tile, tile, tile, __nv_bfloat16, row_major> a;
-    fragment<matrix_b, tile, tile, tile, __nv_bfloat16, col_major> b;
-    fragment<accumulator, tile, tile, tile, float> acc;
-    fill_fragment(acc, 0.0f);
-    #pragma unroll
-    for (uint32_t d = 0; d < head_dim; d += tile) {
-        load_matrix_sync(a, query + d, head_dim);
-        load_matrix_sync(b, keys + d, key_stride);
-        mma_sync(acc, a, b, acc);
-    }
-    store_matrix_sync(dots[warp], acc, tile, mem_row_major);
-    __syncwarp();
-
-    const float inv_sqrt_d = rsqrtf(static_cast<float>(head_dim));
-    for (uint32_t cell = lane; cell < (tile / heads) * tile; cell += 32u) {
-        const uint32_t token_in_warp = cell / tile;
-        const uint32_t token = warp_token + token_in_warp;
-        const uint32_t col = cell % tile;
-        const uint32_t group = first_group + col;
-        const uint32_t row_group_end = (start_pos_val + token + 1u) / group_tokens;
-        if (group >= row_group_end || group >= scores_stride) continue;
-        float score = 0.0f;
-        #pragma unroll
-        for (uint32_t h = 0; h < heads; ++h) {
-            const float dot = dots[warp][(token_in_warp * heads + h) * tile + col];
-            if (dot > 0.0f) score += dot * inv_sqrt_d;
-        }
-        block_scores[static_cast<uint64_t>(token) * scores_stride + group] = score;
-    }
-#else
-    if (blockIdx.y == 0u) {
-        qsa_block_scores_compressed_impl<false>(
-            idx_q, idx_k_cache, block_scores, pos_ptr, block_table,
-            tokens, start_pos_val, idx_heads, idx_head_dim, block_size, scores_stride, topk_blocks
-        );
-    }
-#endif
-}
-
 extern "C" __global__ void ion_qsa_block_scores_compressed_tree(
     const __nv_bfloat16* idx_q,
     const uint8_t* idx_k_cache,
@@ -1582,20 +1457,6 @@ extern "C" __global__ void ion_qsa_select_topk_official_tree(
         tokens, start_pos_val, block_size, scores_stride, topk_blocks
     );
 }
-
-struct QsaStagedBlocks {
-    const void* hot_k;
-    const void* hot_v;
-    const void* hot_k_scales;
-    const void* hot_v_scales;
-    const uint32_t* block_table;
-    uint32_t hot_vram_tokens;
-
-    __device__ uint32_t* blocks() { return reinterpret_cast<uint32_t*>(this + 1); }
-    __device__ const uint32_t* blocks() const { return reinterpret_cast<const uint32_t*>(this + 1); }
-};
-
-static_assert(sizeof(QsaStagedBlocks) == 48u);
 
 // Deduplicates selected sparse block IDs across `rows` (`<= 16`) into `unique_blocks[0..U]`
 // and remaps `sel_blocks[r, j]` -> `staged_sel_blocks[r, j] = u` in one 256-thread CTA (<5 us).
@@ -2068,140 +1929,6 @@ extern "C" __global__ __launch_bounds__(256) void ion_qsa_sparse_attn_nvfp4_pref
     }
     out[row + lane * DIMS_PER_LANE + warp] = __float2bfloat16(value / total);
 }
-
-// Qwen4 GQA-8 shared-KV NVFP4 prefill: one CTA owns `(token, kv_head)` and its 8 warps own
-// all 8 Q heads for that KV head. Each selected 4-token KV block is cooperatively loaded once
-// into shared memory (1,152 bytes) and attended by all 8 Q heads in parallel (8x less KV traffic).
-// Grid: (tokens, 2, 1), Block: (256, 1, 1).
-extern "C" __global__ __launch_bounds__(256) void ion_qsa_sparse_attn_nvfp4_prefill_gqa8(
-    const __nv_bfloat16* q,
-    const uint32_t* k_cache,
-    const uint32_t* v_cache,
-    const uint8_t* k_scales,
-    const uint8_t* v_scales,
-    const uint32_t* selected_blocks,
-    const uint32_t* selected_counts,
-    __nv_bfloat16* out,
-    const uint32_t* pos_ptr,
-    const uint32_t* block_table,
-    const QsaStagedBlocks* stage_orig_blocks,
-    uint32_t tokens,
-    uint32_t start_pos_val,
-    uint32_t q_heads,
-    uint32_t kv_heads,
-    uint32_t head_dim,
-    uint32_t block_size,
-    uint32_t topk_blocks,
-    uint32_t kv_mode
-) {
-    constexpr uint32_t DIMS_PER_LANE = 8;
-    constexpr uint32_t HEAD_DIM = 256;
-    const uint32_t tid = threadIdx.x;
-    const uint32_t lane = tid & 31u;
-    const uint32_t warp = tid >> 5;
-    const uint32_t t = blockIdx.x;
-    const uint32_t kv_head = blockIdx.y;
-    const uint32_t head = kv_head * 8u + warp;
-    const uint32_t seq_len = load_start_pos(pos_ptr, start_pos_val) + t + 1u;
-    const uint64_t row = (static_cast<uint64_t>(t) * 16u + head) * HEAD_DIM;
-    const uint32_t* sel = selected_blocks + static_cast<uint64_t>(t) * topk_blocks;
-    const uint32_t num_sel = selected_counts[t];
-
-    float query[DIMS_PER_LANE];
-    float acc[DIMS_PER_LANE] = {};
-    {
-        const uint4 q_pack = reinterpret_cast<const uint4*>(q + row)[lane];
-        const __nv_bfloat162* q_pairs = reinterpret_cast<const __nv_bfloat162*>(&q_pack);
-        #pragma unroll
-        for (uint32_t p = 0u; p < 4u; ++p) {
-            const float2 qf = __bfloat1622float2(q_pairs[p]);
-            query[p * 2u] = qf.x;
-            query[p * 2u + 1u] = qf.y;
-        }
-    }
-    float max_score = -1.0e30f;
-    float sum = 0.0f;
-
-    __shared__ uint32_t s_k[4][32];
-    __shared__ uint32_t s_v[4][32];
-    __shared__ float s_ks[4][16];
-    __shared__ float s_vs[4][16];
-
-    for (uint32_t bi = 0u; bi < num_sel; ++bi) {
-        const uint32_t blk = sel[bi];
-        const uint32_t first = qsa_block_start(blk, stage_orig_blocks, 4u, seq_len);
-        const uint32_t valid = first < seq_len ? min(4u, seq_len - first) : 0u;
-
-        const uint32_t j_load = warp & 3u;
-        if (j_load < valid) {
-            const uint32_t phys =
-                stage_orig_blocks ? (blk * 4u + j_load) : map_kv_slot(block_table, first + j_load);
-            const uint64_t head_slot = static_cast<uint64_t>(phys) * 2u + kv_head;
-            const uint64_t packed_offset = head_slot * 32u + lane;
-            const uint64_t scale_offset = head_slot * 16u + lane;
-            if (warp < 4u) {
-                s_k[j_load][lane] = k_cache[packed_offset];
-                if (lane < 16u) s_ks[j_load][lane] = qsa_fp8_to_f32(k_scales[scale_offset]);
-            } else {
-                s_v[j_load][lane] = v_cache[packed_offset];
-                if (lane < 16u) s_vs[j_load][lane] = qsa_fp8_to_f32(v_scales[scale_offset]);
-            }
-        }
-        __syncthreads();
-
-        for (uint32_t j = 0u; j < valid; ++j) {
-            const uint32_t k = s_k[j][lane];
-            const float k_scale = s_ks[j][lane >> 1];
-            float dot = 0.0f;
-            #pragma unroll
-            for (uint32_t pair = 0u; pair < 4u; ++pair) {
-                float2 values = qsa_fp4_pair_to_f32(static_cast<uint8_t>(k >> (pair * 8u)));
-                dot = fmaf(query[pair * 2u], values.x * k_scale, dot);
-                dot = fmaf(query[pair * 2u + 1u], values.y * k_scale, dot);
-            }
-            #pragma unroll
-            for (uint32_t offset = 16u; offset > 0; offset >>= 1) {
-                dot += __shfl_xor_sync(0xffffffffu, dot, offset);
-            }
-            const float score = dot * (1.0f / 16.0f);
-            const float next_max = score > max_score ? score : max_score;
-            const float old_weight = expf(max_score - next_max);
-            const float weight = expf(score - next_max);
-            sum = sum * old_weight + weight;
-            max_score = next_max;
-
-            const uint32_t v = s_v[j][lane];
-            const float v_scale = s_vs[j][lane >> 1];
-            #pragma unroll
-            for (uint32_t pair = 0u; pair < 4u; ++pair) {
-                float2 values = qsa_fp4_pair_to_f32(static_cast<uint8_t>(v >> (pair * 8u)));
-                acc[pair * 2u] = acc[pair * 2u] * old_weight + weight * (values.x * v_scale);
-                acc[pair * 2u + 1u] = acc[pair * 2u + 1u] * old_weight + weight * (values.y * v_scale);
-            }
-        }
-        __syncthreads();
-    }
-
-    const float inv_sum = 1.0f / sum;
-    uint4 out_pack;
-    __nv_bfloat162* out_pairs = reinterpret_cast<__nv_bfloat162*>(&out_pack);
-    #pragma unroll
-    for (uint32_t p = 0u; p < 4u; ++p) {
-        out_pairs[p] = __floats2bfloat162_rn(acc[p * 2u] * inv_sum, acc[p * 2u + 1u] * inv_sum);
-    }
-    reinterpret_cast<uint4*>(out + row)[lane] = out_pack;
-}
-
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-__device__ __forceinline__ void qsa_mma_bf16_16x8(
-    float sum[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1
-) {
-    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-        : "+f"(sum[0]), "+f"(sum[1]), "+f"(sum[2]), "+f"(sum[3])
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-}
-#endif
 
 // Tensor-Core FlashAttention-2 causal NVFP4 dense prefill for Qwen4 GQA-8 (`head_dim == 256`).
 // Each 128-thread CTA owns 8 Q tokens x 8 Q heads (64 Q rows: 4 warps x 16 rows/warp) and tiles
