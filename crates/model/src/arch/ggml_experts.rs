@@ -129,13 +129,14 @@ impl IqProjections {
 pub enum RoutedLayerFormat {
     Packed(IqProjections),
     SplitFp8,
+    FusedBf16,
 }
 
 impl RoutedLayerFormat {
     pub fn packed(self) -> Option<IqProjections> {
         match self {
             Self::Packed(formats) => Some(formats),
-            Self::SplitFp8 => None,
+            Self::SplitFp8 | Self::FusedBf16 => None,
         }
     }
 
@@ -149,6 +150,10 @@ impl RoutedLayerFormat {
                 let (h, i) = (u64::from(hidden), u64::from(inter));
                 let scales = 4 * fp8_scale_shape(h, i).iter().product::<u64>();
                 Ok([2 * h * i, 2 * scales, h * i, scales])
+            }
+            Self::FusedBf16 => {
+                let elements = u64::from(hidden) * u64::from(inter);
+                Ok([4 * elements, 0, 2 * elements, 0])
             }
         }
     }

@@ -43,6 +43,25 @@ impl WeightIndex {
         Ok(Self { shards, by_name })
     }
 
+    pub fn overlay(&mut self, mut source: Self, remove: impl Fn(&str) -> bool) {
+        self.retain(|name| !remove(name) && !source.contains(name));
+        let offset = self.shards.len();
+        self.by_name.extend(
+            source
+                .by_name
+                .into_iter()
+                .map(|(name, index)| (name, offset + index)),
+        );
+        self.shards.append(&mut source.shards);
+    }
+
+    pub fn retain(&mut self, keep: impl Fn(&str) -> bool) {
+        for shard in &mut self.shards {
+            shard.retain_tensors(&keep);
+        }
+        self.by_name.retain(|name, _| keep(name));
+    }
+
     pub fn metadata(&self) -> BTreeMap<String, String> {
         let mut merged = BTreeMap::new();
         for shard in &self.shards {

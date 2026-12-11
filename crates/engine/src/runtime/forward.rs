@@ -272,6 +272,22 @@ impl Drop for Qwen4Runtime {
 }
 
 impl Qwen4Runtime {
+    pub fn set_dense_verify_bf16_activations(&mut self, bf16: bool) -> Result<()> {
+        self.stream.synchronize()?;
+        self.graphs.clear();
+        self.linear = LinearDispatcher::new(!bf16 && self.config.dense_fp4_residual_m8)?;
+        Ok(())
+    }
+
+    pub fn set_routed_verify_bf16_activations(&mut self, bf16: bool) -> Result<()> {
+        self.stream.synchronize()?;
+        self.graphs.clear();
+        if let Some(residual_verify) = self.config.w3_routed_residual_verify() {
+            self.ops.enable_w3(!bf16 && residual_verify)?;
+        }
+        Ok(())
+    }
+
     pub fn new(model: Model, plan: &ExecutionPlan, context_tokens: u64) -> Result<Self> {
         let config = model.architecture.config().clone();
         let prefix = detect_model_prefix(&model);

@@ -4,23 +4,24 @@ use ion_hal::{GraphCapture, Region};
 use ion_kernels::linear::WeightFormat;
 use ion_kernels::ops::{
     DflashTreeParams, DilatedConvArgs, GdnCommitLayer, GdnConvArgs, GdnRecurrenceArgs,
-    GroupedRmsNormArgs, HeadNormRopeArgs, KvAppendArgs, MAX_TREE_NODES, PleGatedValueArgs,
-    PleGatherGpuArgs, QsaCommitQuantLayer, QsaCompressIdxLayer, QsaFlashDecodeArgs,
-    QsaIndexCompressedArgs, QsaIndexOfficialArgs, QsaStageKvArgs, SampleArgs, TreeAcceptedPath,
-    TreeVerifyMeta,
+    GroupedRmsNormArgs, HeadNormRopeArgs, KvAppendArgs, MAX_TREE_CHECKPOINTS, MAX_TREE_NODES,
+    PleGatedValueArgs, PleGatherGpuArgs, QsaCommitQuantLayer, QsaCompressIdxLayer,
+    QsaFlashDecodeArgs, QsaIndexCompressedArgs, QsaIndexOfficialArgs, QsaStageKvArgs, SampleArgs,
+    TreeAcceptedPath, TreeVerifyMeta,
 };
 use ion_model::{FfnSpec, MixerSpec};
 
 use super::super::ple::append_ple_row_for_token;
 use super::super::scratch::QSA_DECODE_SPLITS;
 use super::super::weights::{LayerPleWeights, MixerWeights};
+use super::capture::capture_bf16;
 use super::hyperconn::{
     run_final_norm, run_hyperconn_in, run_hyperconn_in_from_normed, run_hyperconn_out_and_norm,
 };
 use super::moe::run_moe_ffn;
 use super::ple::PleSource;
 use super::spec_sample::{DRAW_SEED_STRIDE, sampling_seed};
-use super::{Qwen4Runtime, VerifyTreeTailKey};
+use super::{CapturedTensor, Qwen4Runtime, VerifyTreeTailKey};
 
 use crate::error::{EngineError, Result};
 use crate::plan::KvPrecision;
@@ -30,7 +31,11 @@ use crate::speculative::DraftTree;
 
 impl Qwen4Runtime {
     pub(crate) fn tree_verify_enabled(&self) -> bool {
-        if self.dflash.is_none() || self.weights.mtp.is_some() {
+        self.dflash.is_some() && self.tree_verify_target_enabled()
+    }
+
+    fn tree_verify_target_enabled(&self) -> bool {
+        if self.weights.mtp.is_some() {
             return false;
         }
         let Some(ring) = &self.spec_ring else {
@@ -253,6 +258,75 @@ impl Qwen4Runtime {
             .slot_map
             .get(&id)
             .ok_or(EngineError::InvalidSequence(id.0))?;
+        let (base_pos, tail_key) = self.forward_known_tree(slot, tree, sampling)?;
+        let (_, committed, emitted) = self.finish_verify_tree(
+            slot,
+            base_pos,
+            Some(tree),
+            sampling,
+            tail_key.greedy,
+            tail_key.use_typical,
+        )?;
+        Ok((committed, emitted))
+    }
+
+    pub fn forward_tree_with_capture(&mut self, continuation: &[u32]) -> Result<CapturedTensor> {
+        let max_depth = self
+            .max_context
+            .min(self.slots[0].kv_capacity_tokens())
+            .saturating_sub(self.slots[0].pos() + 1)
+            .min(MAX_TREE_CHECKPOINTS - 1);
+        if continuation.is_empty()
+            || continuation.len() > max_depth + 1
+            || max_depth == 0
+            || !self.tree_verify_target_enabled()
+        {
+            return Err(EngineError::InvalidWeight {
+                name: "tree fidelity".into(),
+                detail: "requires DFlash2 tree buffers and a continuation of 1 to 8 tokens that fits the context".into(),
+            });
+        }
+
+        let mut tokens = [0; MAX_TREE_NODES];
+        let mut parents = [-1; MAX_TREE_NODES];
+        let committed = continuation.len();
+        tokens[..committed].copy_from_slice(continuation);
+        for (node, parent) in parents.iter_mut().enumerate().skip(1).take(committed - 1) {
+            *parent = node as i32 - 1;
+        }
+        for node in committed..MAX_TREE_NODES {
+            let side = node - committed;
+            parents[node] = if side % max_depth == 0 {
+                0
+            } else {
+                node as i32 - 1
+            };
+            tokens[node] = continuation[side % committed].wrapping_add(1) % self.config.vocab_size;
+        }
+        let tree = DraftTree::from_dfs_nodes(&tokens, &parents).expect("tree built in DFS order");
+        let (base_pos, _) = self.forward_known_tree(0, &tree, &SamplingParams::greedy())?;
+        self.mark_verify_tree_forward(MAX_TREE_NODES)?;
+        let mut captured = Vec::with_capacity(1);
+        capture_bf16(
+            &self.stream,
+            &self.scratch.logits,
+            "logits",
+            &[committed as u64, u64::from(self.config.vocab_size)],
+            &mut captured,
+        )?;
+        self.flush_tiered_expert_log(true)?;
+        let path: Vec<_> = (0..committed).collect();
+        self.commit_tree_path(0, base_pos, &path, continuation)?;
+        self.last_logits_rows = committed;
+        Ok(captured.pop().expect("captured logits"))
+    }
+
+    fn forward_known_tree(
+        &mut self,
+        slot: usize,
+        tree: &DraftTree,
+        sampling: &SamplingParams,
+    ) -> Result<(usize, VerifyTreeTailKey)> {
         let n = tree.len();
         if n == 0 || n > MAX_TREE_NODES || n > self.scratch.max_tokens {
             return Err(EngineError::DoesNotFit {
@@ -322,15 +396,7 @@ impl Qwen4Runtime {
         if full_tree_graph {
             self.graphs.verify_tree_warmed = true;
         }
-        let (_, committed, emitted) = self.finish_verify_tree(
-            slot,
-            base_pos,
-            Some(tree),
-            sampling,
-            greedy,
-            tail_key.use_typical,
-        )?;
-        Ok((committed, emitted))
+        Ok((base_pos, tail_key))
     }
 
     fn tree_ple_split(&self) -> Option<usize> {
@@ -453,12 +519,7 @@ impl Qwen4Runtime {
         use_typical: bool,
     ) -> Result<(usize, Vec<u32>, Vec<u32>)> {
         let n = tree.map_or(MAX_TREE_NODES, DraftTree::len);
-        if let Some(ring) = &mut self.ple_ring {
-            ring.ple_consumed.record(&self.stream)?;
-            ring.has_consumed = true;
-        }
-        self.last_logits_rows = n;
-        self.mark_tiered_step_logged(n)?;
+        self.mark_verify_tree_forward(n)?;
 
         let token_bytes = n * size_of::<u32>();
         let edge_bytes = if use_typical {
@@ -514,6 +575,15 @@ impl Qwen4Runtime {
         }
         let max_depth = tree.depths.iter().copied().max().unwrap_or(0) as usize;
         Ok((max_depth, committed_tokens, emitted))
+    }
+
+    fn mark_verify_tree_forward(&mut self, rows: usize) -> Result<()> {
+        if let Some(ring) = &mut self.ple_ring {
+            ring.ple_consumed.record(&self.stream)?;
+            ring.has_consumed = true;
+        }
+        self.last_logits_rows = rows;
+        self.mark_tiered_step_logged(rows)
     }
 
     fn enqueue_ple_prefetch_tree(

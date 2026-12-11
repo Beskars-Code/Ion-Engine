@@ -173,6 +173,10 @@ impl SafetensorsFile {
         &self.tensors
     }
 
+    pub(super) fn retain_tensors(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        self.tensors.retain(|name, _| keep(name));
+    }
+
     pub fn data(&self, info: &TensorInfo) -> &[u8] {
         &self.mmap[self.data_start + info.data.start..self.data_start + info.data.end]
     }

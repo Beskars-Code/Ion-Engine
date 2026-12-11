@@ -130,6 +130,15 @@ impl Default for HardwarePlanner {
 
 impl HardwarePlanner {
     pub fn plan(&self, input: &PlannerInput) -> Result<ExecutionPlan> {
+        self.plan_with_precision(input, None, false)
+    }
+
+    pub fn plan_with_precision(
+        &self,
+        input: &PlannerInput,
+        kv_precision: Option<KvPrecision>,
+        bf16_hyperconn: bool,
+    ) -> Result<ExecutionPlan> {
         let device = input.device;
         let format = input.model.checkpoint_format;
         if !backend_for(format).supports(device) {
@@ -139,13 +148,15 @@ impl HardwarePlanner {
             });
         }
 
-        let kv_precision = if format == WeightFormat::Nvfp4 && device.sm.has_fp4_tensor_cores() {
-            KvPrecision::Nvfp4
-        } else if format == WeightFormat::Fp8Block128 && device.sm.has_fp8_tensor_cores() {
-            KvPrecision::Fp8
-        } else {
-            KvPrecision::Bf16
-        };
+        let kv_precision = kv_precision.unwrap_or(
+            if format == WeightFormat::Nvfp4 && device.sm.has_fp4_tensor_cores() {
+                KvPrecision::Nvfp4
+            } else if format == WeightFormat::Fp8Block128 && device.sm.has_fp8_tensor_cores() {
+                KvPrecision::Fp8
+            } else {
+                KvPrecision::Bf16
+            },
+        );
         let weights = input.weights;
         let routed = weights.bytes_of(WeightClass::RoutedExpert);
         let total_experts: u64 = input
@@ -201,7 +212,8 @@ impl HardwarePlanner {
             (0, 0)
         };
 
-        let fp8_hyperconn = device.sm.has_fp8_tensor_cores()
+        let fp8_hyperconn = !bf16_hyperconn
+            && device.sm.has_fp8_tensor_cores()
             && format != WeightFormat::Bf16
             && weights.bf16_hyperconn_bytes > 0;
         let fp8_hc_tensors = weights.bf16_hyperconn_bytes / (256 * 8192 * 2);

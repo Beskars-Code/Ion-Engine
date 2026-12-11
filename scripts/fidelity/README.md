@@ -19,3 +19,16 @@ cargo run --release -p ion-cli --example bf16_fidelity -- MODEL_DIR target/ora-e
 The wider slice covers 9,856 positions in 77 conversations disjoint from smoke. `holdout` covers 158,313 positions in 313 other conversations with up to 5,120 tokens. Keep the holdout unused during tuning, then run it with the same model settings for qualification. `--context` sets the allocation context independently of the reference prefix lengths. `--decode-check` replays the first case with Ion's single-token `decode_one` entry point to measure agreement with the main batched capture and the teacher. `--decode` uses that entry point for every included position and reports top-1 only.
 
 The 99% gate compares the native argmax with the first highest-probability BF16 token published for that position, including reference ties. Smoke has four tied positions. Use the teacher-forced row's choice even when it differs from the token in the original greedy trace. `--fail-fast` stops after a conversation once the observed misses exceed 1% of all planned positions, since perfect agreement on subsequent positions could no longer pass. JSON reports the exact counts and the best possible final agreement. Grouped KL and perplexity ratio are additional distribution measures. Grouped KL collapses the teacher's unpublished vocabulary tail to one bucket and perplexity uses only rows where the observed token is in the teacher's published set.
+
+### Tree verification and precision overrides
+
+The default reads logits from 32-row prefill chunks. With `--tree-verify DRAFT_MODEL`, Ion plans the DFlash2 target and prefills the tokens before and between scored spans. For each scored span it uses the serving tree kernels with a teacher-forced branch of up to eight tokens and fills the other rows with synthetic branches to preserve the 16-row kernel shape. Only the teacher branch is committed and scored. The draft directory supplies the serving plan and target layout. Token proposals come from the replay.
+
+```sh
+cargo run --release -p ion-cli --example bf16_fidelity -- MODEL_DIR target/ora-eval/basalt-smoke.json --tree-verify DRAFT_MODEL
+cargo run --release -p ion-cli --example bf16_fidelity -- MODEL_DIR target/ora-eval/basalt-smoke.json --tree-verify DRAFT_MODEL --precision routed-bf16-activations
+```
+
+Use one `--precision` per run. `dense-bf16-activations` and `routed-bf16-activations` select the BF16-input kernels during tree verification, using the original quantized weights. `bf16-hyperconnections` bypasses load-time FP8 quantization of the stored BF16 HyperConnection weights. `fp8-kv` and `bf16-kv` change attention KV storage and the matching attention kernels.
+
+For exact weights, pass each original shard as `--bf16-weights FILE`. `bf16-head` selects `lm_head.weight`. `bf16-dense-weights` replaces all packed text dense projections covered by the selected checkpoint. `bf16-expert-weights` takes the fused gate/up and down tensors for the zero-based, half-open range `--expert-layers START..END`. The evaluator maps the original files into the model at load time.
