@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::fs;
+use std::ops::Range;
 use std::path::Path;
 
 use fancy_regex::Regex;
@@ -186,25 +187,38 @@ impl BpeModel {
 
     pub(crate) fn encode(&self, text: &str) -> Vec<u32> {
         let mut ids = Vec::new();
-        self.encode_from(text, &mut ids, |_, _| {});
+        self.encode_from(text, 0, &[], &mut ids, |_, _| {});
         ids
     }
 
     pub(super) fn encode_from(
         &self,
         text: &str,
+        start: usize,
+        data: &[Range<usize>],
         ids: &mut Vec<u32>,
         mut boundary: impl FnMut(usize, usize),
     ) {
         let mut scratch = BpeScratch::default();
-        let mut remaining = text;
-        while let Some((offset, len, id)) = self.find_next_special(remaining.as_bytes()) {
-            self.encode_plain(&remaining[..offset], &mut scratch, ids);
-            ids.push(id);
-            remaining = &remaining[offset + len..];
-            boundary(text.len() - remaining.len(), ids.len());
+        let mut scan = start;
+        let mut plain_start = start;
+        let end = text.len()..text.len();
+        let range_index = data.partition_point(|range| range.end <= start);
+        for range in data[range_index..].iter().chain(std::iter::once(&end)) {
+            let limit = range.start.max(scan);
+            while let Some((offset, len, id)) =
+                self.find_next_special(&text.as_bytes()[scan..limit])
+            {
+                let offset = scan + offset;
+                self.encode_plain(&text[plain_start..offset], &mut scratch, ids);
+                ids.push(id);
+                plain_start = offset + len;
+                scan = plain_start;
+                boundary(plain_start, ids.len());
+            }
+            scan = range.end;
         }
-        self.encode_plain(remaining, &mut scratch, ids);
+        self.encode_plain(&text[plain_start..], &mut scratch, ids);
     }
 
     pub(crate) fn decode(&self, tokens: &[u32], skip_special: bool) -> String {
@@ -307,7 +321,17 @@ impl BpeModel {
         scratch.apply_merges(&self.merges);
         let mut index = 0;
         while let Some(symbol) = scratch.symbols.get(index) {
-            ids.extend(self.symbol_tokens[symbol.id]);
+            if let Some(id) = self.symbol_tokens[symbol.id] {
+                if self.special_ids[id as usize] {
+                    let end = symbol.next.min(chunk.len());
+                    ids.extend(chunk.as_bytes()[index..end].iter().filter_map(|&byte| {
+                        self.symbol_tokens[self.byte_symbols[byte as usize]]
+                            .filter(|&id| !self.special_ids[id as usize])
+                    }));
+                } else {
+                    ids.push(id);
+                }
+            }
             index = symbol.next;
         }
     }

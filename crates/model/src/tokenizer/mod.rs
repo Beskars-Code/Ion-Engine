@@ -1,6 +1,7 @@
 mod bpe;
 mod chat;
 
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -16,6 +17,7 @@ pub struct Tokenizer {
 pub struct PromptEncoding {
     tokenizer: Arc<Tokenizer>,
     text: String,
+    data: Vec<Range<usize>>,
     tokens: Vec<u32>,
     boundaries: Vec<(usize, usize)>,
 }
@@ -27,6 +29,10 @@ impl PromptEncoding {
 
     pub fn tokens(&self) -> &[u32] {
         &self.tokens
+    }
+
+    pub fn data_ranges(&self) -> &[Range<usize>] {
+        &self.data
     }
 }
 
@@ -46,15 +52,25 @@ impl Tokenizer {
         text: String,
         previous: Option<&PromptEncoding>,
     ) -> PromptEncoding {
+        self.encode_with_data_ranges(text, Vec::new(), previous)
+    }
+
+    pub fn encode_with_data_ranges(
+        self: &Arc<Self>,
+        text: String,
+        data: Vec<Range<usize>>,
+        previous: Option<&PromptEncoding>,
+    ) -> PromptEncoding {
         let mut start = 0;
         let mut tokens = Vec::new();
         let mut boundaries = Vec::new();
         if let Some(previous) = previous.filter(|old| Arc::ptr_eq(self, &old.tokenizer)) {
-            let common_bytes = text
+            let common_text = text
                 .bytes()
                 .zip(previous.text.bytes())
                 .take_while(|(current, old)| current == old)
                 .count();
+            let common_bytes = common_text.min(common_data_boundary(&data, &previous.data));
             if common_bytes == text.len() && common_bytes == previous.text.len() {
                 start = common_bytes;
                 tokens.clone_from(&previous.tokens);
@@ -72,12 +88,13 @@ impl Tokenizer {
             }
         }
         self.bpe
-            .encode_from(&text[start..], &mut tokens, |bytes, count| {
-                boundaries.push((start + bytes, count));
+            .encode_from(&text, start, &data, &mut tokens, |bytes, count| {
+                boundaries.push((bytes, count));
             });
         PromptEncoding {
             tokenizer: Arc::clone(self),
             text,
+            data,
             tokens,
             boundaries,
         }
@@ -104,4 +121,20 @@ impl Tokenizer {
     pub fn special_token_id(&self, token: &str) -> Option<u32> {
         self.bpe.special_token_id(token)
     }
+}
+
+fn common_data_boundary(current: &[Range<usize>], previous: &[Range<usize>]) -> usize {
+    for (current, previous) in current.iter().zip(previous) {
+        if current.start != previous.start {
+            return current.start.min(previous.start);
+        }
+        if current.end != previous.end {
+            return current.end.min(previous.end);
+        }
+    }
+    let shared = current.len().min(previous.len());
+    current
+        .get(shared)
+        .or_else(|| previous.get(shared))
+        .map_or(usize::MAX, |range| range.start)
 }

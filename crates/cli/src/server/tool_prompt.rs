@@ -1,6 +1,6 @@
 use std::fmt::Write;
 
-use super::reasoning::ReasoningEffort;
+use super::reasoning::{PromptText, ReasoningEffort, ReasoningFormat};
 use super::tool_calls::{Arguments, CALL_CLOSE, CALL_OPEN, Tool, ToolFunction};
 use super::types::ChatMessageInput;
 
@@ -11,30 +11,31 @@ pub(super) fn render(
     messages: &[ChatMessageInput],
     effort: ReasoningEffort,
     tools: &[Tool],
-) -> Result<String, String> {
-    let mut text = String::new();
+    format: ReasoningFormat,
+) -> Result<PromptText, String> {
+    let mut text = PromptText::default();
     let _ = write!(
         text,
         "<|im_start|>system\nReasoning effort is set to {}.",
         effort.name()
     );
     if !tools.is_empty() {
-        text.push_str("\n\n");
-        text.push_str(TOOLS_INTRO);
+        text.control("\n\n");
+        text.control(TOOLS_INTRO);
         for tool in tools {
-            text.push_str(&reference_json(tool.schema()));
-            text.push('\n');
+            text.data(&reference_json(tool.schema()));
+            text.control("\n");
         }
-        text.push_str(TOOLS_FORMAT);
+        text.control(TOOLS_FORMAT);
     }
-    text.push_str("<|im_end|>\n");
+    text.control("<|im_end|>\n");
 
     for message in ordered_messages(messages) {
-        render_message(&mut text, message)?;
+        render_message(&mut text, message, format)?;
     }
-    text.push_str("<|im_start|>assistant\n<think>");
+    text.control("<|im_start|>assistant\n<think>");
     if effort == ReasoningEffort::Off {
-        text.push_str("</think>");
+        text.control("</think>");
     }
     Ok(text)
 }
@@ -78,7 +79,11 @@ fn ordered_messages(messages: &[ChatMessageInput]) -> Vec<&ChatMessageInput> {
     ordered
 }
 
-fn render_message(text: &mut String, message: &ChatMessageInput) -> Result<(), String> {
+fn render_message(
+    text: &mut PromptText,
+    message: &ChatMessageInput,
+    format: ReasoningFormat,
+) -> Result<(), String> {
     let role = match message.role.as_str() {
         "developer" => "system",
         "system" | "user" | "assistant" | "tool" => &message.role,
@@ -86,35 +91,40 @@ fn render_message(text: &mut String, message: &ChatMessageInput) -> Result<(), S
     };
     let _ = writeln!(text, "<|im_start|>{role}");
     match role {
-        "assistant" => render_assistant(text, message)?,
+        "assistant" => render_assistant(text, message, format)?,
         "tool" => {
-            let _ = writeln!(text, "{}", message.content.text());
+            text.data(&message.content.text());
+            text.control("\n");
         }
-        _ => text.push_str(&message.content.text()),
+        _ => text.data(&message.content.text()),
     }
-    text.push_str("<|im_end|>\n");
+    text.control("<|im_end|>\n");
     Ok(())
 }
 
-fn render_assistant(text: &mut String, message: &ChatMessageInput) -> Result<(), String> {
+fn render_assistant(
+    text: &mut PromptText,
+    message: &ChatMessageInput,
+    format: ReasoningFormat,
+) -> Result<(), String> {
     let reasoning = message
         .reasoning_content
         .as_ref()
         .or(message.reasoning.as_ref())
         .map_or_else(Default::default, |part| part.text());
     let content = message.content.text();
-    let (reasoning, content) = if message.reasoning_content.is_some() || message.reasoning.is_some()
+    let (reasoning, content) = if format == ReasoningFormat::Inline
+        && message.reasoning_content.is_none()
+        && message.reasoning.is_none()
     {
-        (reasoning.as_ref(), content.as_ref())
-    } else {
         inline_reasoning(&content)
+    } else {
+        (reasoning.as_ref(), content.as_ref())
     };
-    let _ = write!(
-        text,
-        "<think>{}</think>{}",
-        reasoning.trim(),
-        content.trim()
-    );
+    text.control("<think>");
+    text.data(reasoning.trim());
+    text.control("</think>");
+    text.data(content.trim());
     for call in message.tool_calls.iter().flatten() {
         render_call(text, &call.function)?;
     }
@@ -126,18 +136,21 @@ fn inline_reasoning(content: &str) -> (&str, &str) {
     body.split_once("</think>").unwrap_or(("", content))
 }
 
-fn render_call(text: &mut String, function: &ToolFunction) -> Result<(), String> {
-    let _ = writeln!(text, "{CALL_OPEN}\n<function={}>", function.name);
+fn render_call(text: &mut PromptText, function: &ToolFunction) -> Result<(), String> {
+    text.control(CALL_OPEN);
+    let mut body = format!("\n<function={}>\n", function.name);
     if !function.arguments.trim().is_empty() {
         let args: Arguments = serde_json::from_str(&function.arguments)
             .map_err(|err| format!("Invalid tool arguments for {}: {err}", function.name))?;
         for (name, value) in args.0 {
             let value = serde_json::from_str::<String>(value.get())
                 .unwrap_or_else(|_| reference_json(value.get()));
-            let _ = writeln!(text, "<parameter={name}>\n{value}\n</parameter>");
+            let _ = writeln!(body, "<parameter={name}>\n{value}\n</parameter>");
         }
     }
-    let _ = write!(text, "</function>\n{CALL_CLOSE}");
+    body.push_str("</function>\n");
+    text.data(&body);
+    text.control(CALL_CLOSE);
     Ok(())
 }
 

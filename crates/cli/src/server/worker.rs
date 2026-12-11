@@ -14,7 +14,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
 use self::engine::{WorkerStartup, init_worker, run_worker_thread};
 use super::metrics::ServerMetrics;
-use super::reasoning::{ChatPrompt, ReasoningEffort};
+use super::reasoning::{ChatPrompt, ReasoningEffort, ReasoningFormat};
 use super::telemetry::Recorder;
 use super::tool_calls::{CALL_CLOSE, CALL_OPEN, Tool};
 use super::types::ChatMessageInput;
@@ -251,6 +251,7 @@ impl WorkerHandle {
         messages: Vec<ChatMessageInput>,
         effort: Option<ReasoningEffort>,
         tools: Option<&[Tool]>,
+        format: ReasoningFormat,
     ) -> Result<Vec<u32>, String> {
         let previous = self.chat_prompt.lock().expect("chat prompt lock").clone();
         let prompt = ChatPrompt::encode(
@@ -258,6 +259,7 @@ impl WorkerHandle {
             messages,
             effort,
             tools,
+            format,
             previous.as_deref(),
         )?;
         let tokens = prompt.tokens().to_vec();

@@ -108,7 +108,7 @@ pub async fn chat_completions(
     let encode_worker = worker.clone();
     let prompt_tokens = match tokio::task::spawn_blocking(move || {
         let tools = reference_chat.then_some(if allow_calls { tools.as_ref() } else { &[] });
-        encode_worker.encode_chat_prompt(req.messages, effort, tools)
+        encode_worker.encode_chat_prompt(req.messages, effort, tools, format)
     })
     .await
     {
