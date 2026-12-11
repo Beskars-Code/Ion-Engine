@@ -144,7 +144,15 @@ class Checkpoint:
                     target.mkdir(exist_ok=True)
                 else:
                     target.hardlink_to(source)
-            shard = stage / SHARD
+            self.assemble_shard(stage / SHARD, packs)
+            stage.rename(destination)
+
+    def assemble_shard(self, destination, packs):
+        if destination.exists() or destination.is_relative_to(self.root):
+            raise ValueError("Choose a new shard outside the input checkpoint")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=destination.parent, prefix=".ion-routed-") as temporary:
+            shard = Path(temporary) / SHARD
             shutil.copyfile(self.path, shard)
             with shard.open("r+b") as stream:
                 for layer, pack in packs.items():
@@ -163,4 +171,4 @@ class Checkpoint:
                             raise ValueError(f"Extra bytes in {pack}")
             if shard.stat().st_size != self.path.stat().st_size:
                 raise ValueError("Repacked expert shard has changed size")
-            stage.rename(destination)
+            shard.rename(destination)

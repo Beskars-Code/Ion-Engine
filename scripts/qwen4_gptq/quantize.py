@@ -152,8 +152,7 @@ class Encoder:
             flags[:, first_group:end_group] = subflags
         return output, codes, flags
 
-    def expert(self, i, inputs):
-        banks, gu_words, down_words, fit, heldout, pooled, damp, prior_rows = inputs
+    def expert_weights(self, i, banks, gu_words, down_words):
         splits, original_scales = banks.splits[i], banks.scales[i]
         blobs = banks.expert(i)
         baseline = tuple(unpack_bank(blob, split, scale, side == 2)
@@ -162,7 +161,12 @@ class Encoder:
         order, confidence = match_neurons(teacher_gu, baseline[:2])
         teacher_gu = teacher_gu[:, order, :].reshape(2 * INTERMEDIATE, HIDDEN)
         teacher_down = self.rotate(bf16(down_words[i][:, order]), 64)
+        return blobs, baseline, teacher_gu, teacher_down, confidence
 
+    def expert(self, i, inputs):
+        banks, gu_words, down_words, fit, heldout, pooled, damp, prior_rows = inputs
+        splits = banks.splits[i]
+        blobs, baseline, teacher_gu, teacher_down, confidence = self.expert_weights(i, banks, gu_words, down_words)
         fit_x, fit_routes, _ = fit
         tokens, route = fit_routes[i]
         routed = fit_x[tokens]

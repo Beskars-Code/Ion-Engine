@@ -17,6 +17,7 @@ os.environ["MKL_NUM_THREADS"] = "1"
 import numpy as np
 
 from pack_qwen4_w3_experts import EXPERTS, HIDDEN, LAYERS, build_encoder
+from qwen4_gptq.down_refit import DownRefitEncoder
 from qwen4_gptq.quantize import Capture, Encoder, energy, gram
 from qwen4_gptq.teacher import Teacher, load_layer
 from qwen4_gptq.v3 import Checkpoint
@@ -26,9 +27,11 @@ def encode_layer(layer, files, checkpoint, captures, args, encoder, pool, output
     banks = checkpoint.layer(layer)
     gu_words, down_words = load_layer(files)
     fit, heldout = (capture.layer(layer, encoder) for capture in captures)
-    stride = max(1, (captures[0].tokens + 8191) // 8192)
-    pooled = gram(fit[0][::stride], np.sqrt(fit[2][::stride]))
-    pooled /= pooled.trace() / HIDDEN
+    pooled = None
+    if not args.down_refit:
+        stride = max(1, (captures[0].tokens + 8191) // 8192)
+        pooled = gram(fit[0][::stride], np.sqrt(fit[2][::stride]))
+        pooled /= pooled.trace() / HIDDEN
     inputs = banks, gu_words, down_words, fit, heldout, pooled, args.damping, args.prior_rows
     worker = partial(encoder.expert, inputs=inputs)
     scales = np.empty_like(banks.scales)
@@ -84,14 +87,14 @@ def repack(args):
     layers = {layer: evidence / f"layer-{layer}.bin" for layer in args.layers}
     resume_state = {"inputs": [[str(path.resolve()), path.stat().st_size, path.stat().st_mtime_ns]
                                for path in (source.path, args.fit, args.heldout)],
-                    "damping": args.damping, "prior_rows": args.prior_rows}
+                    "damping": args.damping, "prior_rows": args.prior_rows, "down_refit": args.down_refit}
     state_file = evidence / "pack-inputs.json"
     if args.resume and state_file.is_file() and json.loads(state_file.read_bytes()) != resume_state:
         raise ValueError("Resume inputs differ from the staged pack")
     state_file.write_text(json.dumps(resume_state, indent=2) + "\n", encoding="utf-8")
     report = {"fit_tokens": captures[0].tokens, "heldout_tokens": captures[1].tokens,
               "threads": args.threads, "damping": args.damping, "prior_rows": args.prior_rows,
-              "layers": []}
+              "down_refit": args.down_refit, "layers": []}
     completed = {}
     if args.resume:
         for layer, pack in layers.items():
@@ -105,8 +108,9 @@ def repack(args):
                     completed[layer] = stats
     pending = [layer for layer in args.layers if layer not in completed]
     if pending:
+        encoder_class = DownRefitEncoder if args.down_refit else Encoder
         with (TemporaryDirectory() as temporary,
-              closing(Encoder(build_encoder(Path(temporary)))) as encoder,
+              closing(encoder_class(build_encoder(Path(temporary)))) as encoder,
               closing(teacher.prefetch(pending)) as staged,
               ThreadPoolExecutor(max_workers=args.threads) as pool):
             for layer, files in staged:
@@ -125,7 +129,10 @@ def repack(args):
     if args.pause_file and args.pause_file.is_file():
         print("Paused before checkpoint assembly", flush=True)
         return
-    source.assemble(destination, layers)
+    if args.routed_only:
+        source.assemble_shard(destination, layers)
+    else:
+        source.assemble(destination, layers)
     report["layers"] = [completed[layer] for layer in args.layers]
     report["seconds"] = perf_counter() - start
     (evidence / "pack.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
@@ -148,6 +155,9 @@ def main():
     parser.add_argument("--threads", type=int, default=12)
     parser.add_argument("--damping", type=float, default=0.35)
     parser.add_argument("--prior-rows", type=float, default=192)
+    parser.add_argument("--down-refit", action="store_true")
+    parser.add_argument("--routed-only", action="store_true",
+                        help="Write just the routed shard to the specified output file")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--pause-file", type=Path)
     args = parser.parse_args()
