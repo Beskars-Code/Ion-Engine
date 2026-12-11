@@ -267,15 +267,20 @@ impl DraftSource for HybridDraftSource {
                     .as_ref()
                     .map(|rows| rows.iter().map(|r| r.token).collect())
                     .unwrap_or_default();
+                let tree_temp = if ctx.sampling.top_k == 1 || ctx.sampling.temperature <= 0.0 {
+                    1.0
+                } else {
+                    ctx.sampling.temperature
+                };
                 if ctx.runtime.fused_dflash_tree_enabled(ctx.seq_id) {
                     return Ok(DraftBlock::FusedDflashTree {
                         sam_tokens,
-                        tree_temp: 1.0,
+                        tree_temp,
                     });
                 }
                 if let Some(tree) =
                     ctx.runtime
-                        .draft_dflash_tree(ctx.seq_id, ctx.last_token, 1.0)?
+                        .draft_dflash_tree(ctx.seq_id, ctx.last_token, tree_temp)?
                 {
                     let merged = if !sam_tokens.is_empty() {
                         tree.merge_branch(&sam_tokens)

@@ -99,8 +99,9 @@ struct DflashTreeParams {
     uint32_t conv_k;
     uint32_t ple_k;
     uint32_t ple_dilation;
-    uint32_t pad0;
-    uint32_t pad1;
+    float tree_temp;
+    uint16_t root_width;
+    uint16_t branch_width;
     uint64_t sample_seed;
     uint32_t sam_tokens[8];
 };
@@ -541,7 +542,7 @@ extern "C" __global__ void ion_dflash_select_tree(
     }
     __syncthreads();
 
-    const float inv_temp = 1.0f / fmaxf(tree_temp, 0.25f);
+    const float inv_temp = 1.0f / fmaxf(tree_temp, 0x1p-126f);
 
     for (int step = 0; step < max_nodes - 1; ++step) {
         const int u = expand_idx;
@@ -682,8 +683,7 @@ extern "C" __global__ void ion_dflash_select_tree_verify(
     const bf16* projected, const bf16* predecessor, const bf16* successor,
     uint32_t* out_tokens, int32_t* out_parents,
     uint32_t* target_token_ids, uint32_t* target_decode_pos,
-    DflashTreeVerifyMeta* target_meta, uint64_t* target_sample_seed,
-    float tree_temp
+    DflashTreeVerifyMeta* target_meta, uint64_t* target_sample_seed
 ) {
     constexpr int max_nodes = 16;
     constexpr int max_frontier = 64;
@@ -711,7 +711,7 @@ extern "C" __global__ void ion_dflash_select_tree_verify(
     }
     __syncthreads();
 
-    const float inv_temp = 1.0f / fmaxf(tree_temp, 0.25f);
+    const float inv_temp = 1.0f / fmaxf(tparams->tree_temp, 0x1p-126f);
 
     for (int step = 0; step < max_nodes - 1; ++step) {
         const int u = expand_idx;
@@ -768,7 +768,7 @@ extern "C" __global__ void ion_dflash_select_tree_verify(
                     total += expf((scores[j] - peak) * inv_temp);
                 }
                 const float lse = peak + logf(fmaxf(total, 1e-30f)) / inv_temp;
-                const int branch_cap = (u == 0) ? 6 : 4;
+                const int branch_cap = (u == 0) ? tparams->root_width : tparams->branch_width;
                 const float base_lp = node_logp[u];
                 bool picked[candidates] = {};
                 for (int b = 0; b < branch_cap && f_size < max_frontier; ++b) {

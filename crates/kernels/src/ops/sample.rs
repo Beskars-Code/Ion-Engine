@@ -256,33 +256,110 @@ impl KernelOps {
     /// # Safety
     /// Same contracts as `try_sample_logits_tree`; `seed_ptr` points to a live device `u64`.
     #[allow(clippy::too_many_arguments)]
-    pub unsafe fn try_sample_logits_tree_dynseed(
+    pub unsafe fn sample_logits_tree_dynseed(
         &self,
         stream: &Stream,
         args: SampleArgs,
         rows: u32,
         scratch_bytes: usize,
         seed_stride: u64,
-        node_depths: DevicePtr,
+        depths: DevicePtr,
         seed_ptr: DevicePtr,
-    ) -> Result<bool> {
-        let Some(tiles) = args.shortlist_tiles_for_rows(rows, scratch_bytes, true) else {
-            return Ok(false);
-        };
-        unsafe {
-            self.sample_shortlist(
-                stream,
-                args,
-                tiles,
-                ShortlistDrafts::TreeDepthsDynSeed {
-                    depths: node_depths,
-                    seed_ptr,
-                },
-                rows,
-                seed_stride,
-            )?
-        };
-        Ok(true)
+    ) -> Result<()> {
+        let vocab = args.vocab_size;
+        let tiles = vocab.div_ceil(1024);
+        let tile_bytes = tiles as usize * rows as usize * 16;
+        if (args.top_k == 0 || args.top_k >= vocab)
+            && !(args.top_p > 0.0 && args.top_p < 1.0)
+            && args.temperature.is_finite()
+            && args.temperature > 0.0
+            && tile_bytes <= scratch_bytes
+        {
+            let config = |blocks| LaunchConfig {
+                grid: [blocks, rows, 1],
+                block: [128, 1, 1],
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                self.sample.function(c"ion_sample_gumbel_tiles")?.launch(
+                    stream,
+                    config(tiles),
+                    &mut [
+                        (&raw const args.logits.0).cast_mut().cast(),
+                        (&raw const args.scratch_probs.0).cast_mut().cast(),
+                        (&raw const vocab).cast_mut().cast(),
+                        (&raw const args.temperature).cast_mut().cast(),
+                        (&raw const depths.0).cast_mut().cast(),
+                        (&raw const seed_ptr.0).cast_mut().cast(),
+                        (&raw const seed_stride).cast_mut().cast(),
+                    ],
+                )?;
+                self.sample.function(c"ion_sample_gumbel_finish")?.launch(
+                    stream,
+                    config(1),
+                    &mut [
+                        (&raw const args.scratch_probs.0).cast_mut().cast(),
+                        (&raw const args.out_token.0).cast_mut().cast(),
+                        (&raw const tiles).cast_mut().cast(),
+                        (&raw const args.temperature).cast_mut().cast(),
+                    ],
+                )?;
+            }
+            return Ok(());
+        }
+
+        let shortlist_bytes = SampleArgs::shortlist_row_bytes(vocab, args.top_k, true);
+        let shortlist = args
+            .shortlist_tiles()
+            .filter(|_| shortlist_bytes <= scratch_bytes);
+        let row_bytes = shortlist.map_or(vocab as usize * size_of::<f32>(), |_| shortlist_bytes);
+        let chunk = (scratch_bytes / row_bytes).min(rows as usize);
+        assert!(chunk > 0);
+        for first in (0..rows as usize).step_by(chunk) {
+            let count = (rows as usize - first).min(chunk) as u32;
+            let args = SampleArgs {
+                logits: args.logits.offset(first * vocab as usize * 2),
+                out_token: args.out_token.offset(first * 4),
+                ..args
+            };
+            let depths = depths.offset(first * 4);
+            if let Some(tiles) = shortlist {
+                unsafe {
+                    self.sample_shortlist(
+                        stream,
+                        args,
+                        tiles,
+                        ShortlistDrafts::TreeDepthsDynSeed { depths, seed_ptr },
+                        count,
+                        seed_stride,
+                    )?
+                };
+                continue;
+            }
+            unsafe {
+                self.sample.function(c"ion_sample_dense_tree")?.launch(
+                    stream,
+                    LaunchConfig {
+                        grid: [1, count, 1],
+                        block: [256, 1, 1],
+                        shared_mem_bytes: 0,
+                    },
+                    &mut [
+                        (&raw const args.logits.0).cast_mut().cast(),
+                        (&raw const args.scratch_probs.0).cast_mut().cast(),
+                        (&raw const args.out_token.0).cast_mut().cast(),
+                        (&raw const vocab).cast_mut().cast(),
+                        (&raw const args.temperature).cast_mut().cast(),
+                        (&raw const args.top_k).cast_mut().cast(),
+                        (&raw const args.top_p).cast_mut().cast(),
+                        (&raw const depths.0).cast_mut().cast(),
+                        (&raw const seed_ptr.0).cast_mut().cast(),
+                        (&raw const seed_stride).cast_mut().cast(),
+                    ],
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// Verify one through seven sparse proposals and sample their bonus row.

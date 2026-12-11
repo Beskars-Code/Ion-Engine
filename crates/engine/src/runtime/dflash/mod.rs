@@ -28,10 +28,6 @@ const DRAFT: usize = BLOCK - 1;
 const LAYERS: usize = 5;
 const RANK: usize = 256;
 const VOCAB: usize = 248320;
-// Draft-only vocabulary shortlist: BPE merges are ordered by frequency, so the
-// prefix covers nearly all draft proposals while cutting draft `lm_head` + `top16`
-// bandwidth proportionally. Target verification always stays full-vocab lossless.
-const DRAFT_VOCAB_SHORTLIST: usize = 98_304;
 const WINDOW: usize = 2048;
 const MAX_POSITION: usize = 1 << 20;
 const COMMIT_ROWS: usize = 128;
@@ -418,7 +414,6 @@ impl Dflash {
         target_tree_meta: DevicePtr,
         target_sample_seed: DevicePtr,
         stream: &Stream,
-        tree_temp: f32,
     ) -> Result<()> {
         let cache = self.slot(slot)?;
         self.check_context((params.pos as usize).saturating_add(1))?;
@@ -440,7 +435,6 @@ impl Dflash {
             target_decode_pos,
             target_tree_meta,
             target_sample_seed,
-            tree_temp,
         );
         if target_lm_head.format != WeightFormat::Bf16
             && self
@@ -466,7 +460,6 @@ impl Dflash {
                     target_decode_pos,
                     target_tree_meta,
                     target_sample_seed,
-                    tree_temp,
                 )
             })?;
             if let Some(state) = next {
@@ -484,7 +477,6 @@ impl Dflash {
                     target_decode_pos,
                     target_tree_meta,
                     target_sample_seed,
-                    tree_temp,
                 )?;
             }
         }
@@ -535,7 +527,6 @@ impl Dflash {
         target_decode_pos: DevicePtr,
         target_tree_meta: DevicePtr,
         target_sample_seed: DevicePtr,
-        tree_temp: f32,
     ) -> Result<()> {
         let position: DflashScalar = tparams.into();
         let anchor: DflashScalar = tparams.offset(4).into();
@@ -569,24 +560,13 @@ impl Dflash {
                     .as_deref()
                     .expect("initialized target head backend")
             };
-            let draft_vocab = if target_lm_head.out_features > 131_072
-                && target_lm_head.tensor_scale == target_lm_head.tensor_scale_hi
-            {
-                DRAFT_VOCAB_SHORTLIST
-            } else {
-                target_lm_head.out_features
-            };
-            let draft_head = LinearWeights {
-                out_features: draft_vocab,
-                ..*target_lm_head
-            };
-            backend.forward(stream, &draft_head, masked, buf!(self, logits), DRAFT)?;
+            backend.forward(stream, target_lm_head, masked, buf!(self, logits), DRAFT)?;
             self.ops.dflash_top16(
                 stream,
                 buf!(self, logits),
                 buf!(self, top_ids),
                 buf!(self, top_values),
-                draft_vocab as u32,
+                VOCAB as u32,
                 buf!(self, tile_ids),
                 buf!(self, tile_values),
             )?;
@@ -604,7 +584,6 @@ impl Dflash {
                 target_decode_pos,
                 target_tree_meta,
                 target_sample_seed,
-                tree_temp,
             )?;
         }
         Ok(())
@@ -791,7 +770,8 @@ impl Dflash {
         }
         let params = buf!(self, graph_params);
         let sampled = tree_temp.is_none() && sampling.temperature > 0.0;
-        let graph_idx = if tree_temp.is_some() {
+        let graph_idx = if let Some(temperature) = tree_temp {
+            self.graphs.bind_tree_temperature(temperature);
             2usize
         } else {
             usize::from(sampled)
@@ -889,24 +869,13 @@ impl Dflash {
                     .as_deref()
                     .expect("initialized target head backend")
             };
-            let draft_vocab = if target_lm_head.out_features > 131_072
-                && target_lm_head.tensor_scale == target_lm_head.tensor_scale_hi
-            {
-                DRAFT_VOCAB_SHORTLIST
-            } else {
-                target_lm_head.out_features
-            };
-            let draft_head = LinearWeights {
-                out_features: draft_vocab,
-                ..*target_lm_head
-            };
-            backend.forward(stream, &draft_head, masked, buf!(self, logits), DRAFT)?;
+            backend.forward(stream, target_lm_head, masked, buf!(self, logits), DRAFT)?;
             self.ops.dflash_top16(
                 stream,
                 buf!(self, logits),
                 buf!(self, top_ids),
                 buf!(self, top_values),
-                draft_vocab as u32,
+                VOCAB as u32,
                 buf!(self, tile_ids),
                 buf!(self, tile_values),
             )?;

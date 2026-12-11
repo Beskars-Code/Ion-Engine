@@ -59,13 +59,13 @@ struct FusedTreeBinding {
     decode_pos: DevicePtr,
     tree_meta: DevicePtr,
     sample_seed: DevicePtr,
-    tree_temp_bits: u32,
 }
 
 #[derive(Default)]
 pub(super) struct Graphs {
     target: Option<TargetBinding>,
     fused_tree: Option<FusedTreeBinding>,
+    tree_temp_bits: u32,
     pub proposal: [GraphState; 4],
     pub commit: [GraphState; BLOCK],
 }
@@ -86,20 +86,26 @@ impl Graphs {
         }
     }
 
+    pub fn bind_tree_temperature(&mut self, temperature: f32) {
+        let bits = temperature.to_bits();
+        if self.tree_temp_bits != bits {
+            self.proposal[2] = GraphState::Cold;
+            self.tree_temp_bits = bits;
+        }
+    }
+
     pub fn bind_fused_tree(
         &mut self,
         token_ids: DevicePtr,
         decode_pos: DevicePtr,
         tree_meta: DevicePtr,
         sample_seed: DevicePtr,
-        tree_temp: f32,
     ) {
         let binding = FusedTreeBinding {
             token_ids,
             decode_pos,
             tree_meta,
             sample_seed,
-            tree_temp_bits: tree_temp.to_bits(),
         };
         if self.fused_tree.as_ref() != Some(&binding) {
             self.proposal[3] = GraphState::Cold;

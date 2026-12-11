@@ -50,8 +50,9 @@ pub struct DflashTreeParams {
     pub conv_k: u32,
     pub ple_k: u32,
     pub ple_dilation: u32,
-    pub pad0: u32,
-    pub pad1: u32,
+    pub tree_temp: f32,
+    pub root_width: u16,
+    pub branch_width: u16,
     pub sample_seed: u64,
     pub sam_tokens: [u32; 8],
 }
@@ -427,7 +428,6 @@ impl KernelOps {
         target_decode_pos: DevicePtr,
         target_tree_meta: DevicePtr,
         target_sample_seed: DevicePtr,
-        tree_temp: f32,
     ) -> Result<()> {
         launch!(
             self,
@@ -447,7 +447,6 @@ impl KernelOps {
             target_decode_pos.0,
             target_tree_meta.0,
             target_sample_seed.0,
-            tree_temp,
         )
     }
 

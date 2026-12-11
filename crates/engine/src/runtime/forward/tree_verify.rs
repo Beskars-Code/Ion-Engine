@@ -97,32 +97,6 @@ impl Qwen4Runtime {
         (conv_k, ple_k, ple_dilation)
     }
 
-    fn can_graph_sample_tree(&self, n: usize, sampling: &SamplingParams) -> bool {
-        let vocab = self.config.vocab_size;
-        let k = sampling.top_k;
-        if !(2..=64).contains(&k)
-            || k >= vocab
-            || sampling.temperature <= 0.0
-            || !sampling.temperature.is_finite()
-            || vocab > (1 << 24)
-        {
-            return false;
-        }
-        let tiles = vocab.div_ceil(1024);
-        let keys = tiles * k;
-        let words = 4 + 2 * (keys + keys.div_ceil(1024) * k);
-        if words > vocab {
-            return false;
-        }
-        let row_scratch_bytes = SampleArgs::shortlist_row_bytes(vocab, k, true);
-        let max_chunk = (self.scratch.qkv_conv.bytes() / row_scratch_bytes).min(n);
-        if max_chunk < 2 {
-            return false;
-        }
-        let rem = n % max_chunk;
-        rem == 0 || rem >= 2
-    }
-
     fn use_typical_acceptance(&self) -> bool {
         matches!(
             self.acceptance_policy,
@@ -185,8 +159,9 @@ impl Qwen4Runtime {
             conv_k,
             ple_k,
             ple_dilation,
-            pad0: 0,
-            pad1: 0,
+            tree_temp,
+            root_width: if greedy { 6 } else { 4 },
+            branch_width: if greedy { 4 } else { 3 },
             sample_seed,
             sam_tokens: sam_arr,
         };
@@ -211,7 +186,6 @@ impl Qwen4Runtime {
                     self.scratch.tree_meta.device_ptr(),
                     self.scratch.sample_seed.device_ptr(),
                     &self.stream,
-                    tree_temp,
                 )?;
             }
         }
@@ -223,24 +197,19 @@ impl Qwen4Runtime {
             None
         };
         let use_typical = self.use_typical_acceptance();
-        let graph_sampled = !greedy && self.can_graph_sample_tree(n, sampling);
         let all_hot = self.slots[slot].all_kv_hot(base_pos);
         let kv_staged = !all_hot;
         let stage_idx = usize::from(kv_staged);
         let tail_key = VerifyTreeTailKey {
             greedy,
-            temp_bits: if graph_sampled {
+            temp_bits: if !greedy {
                 sampling.temperature.to_bits()
             } else {
                 0
             },
-            top_k: if graph_sampled { sampling.top_k } else { 0 },
-            top_p_bits: if graph_sampled {
-                sampling.top_p.to_bits()
-            } else {
-                0
-            },
-            use_typical: use_typical && (greedy || graph_sampled),
+            top_k: if !greedy { sampling.top_k } else { 0 },
+            top_p_bits: if !greedy { sampling.top_p.to_bits() } else { 0 },
+            use_typical,
             kv_staged,
         };
 
@@ -413,16 +382,8 @@ impl Qwen4Runtime {
         };
 
         let max_depth = tree.depths.iter().copied().max().unwrap_or(0) as usize;
-        let (committed, emitted) = self.finish_verify_tree(
-            slot,
-            base_pos,
-            &tree,
-            sampling,
-            greedy,
-            graph_sampled,
-            use_typical,
-            first_draw,
-        )?;
+        let (committed, emitted) =
+            self.finish_verify_tree(slot, base_pos, &tree, sampling, greedy, use_typical)?;
         Ok((max_depth, committed, emitted))
     }
 
@@ -506,24 +467,19 @@ impl Qwen4Runtime {
             None
         };
         let use_typical = self.use_typical_acceptance();
-        let graph_sampled = !greedy && self.can_graph_sample_tree(n, sampling);
         let all_hot = self.slots[slot].all_kv_hot(base_pos);
         let kv_staged = !all_hot;
         let stage_idx = usize::from(kv_staged);
         let tail_key = VerifyTreeTailKey {
             greedy,
-            temp_bits: if graph_sampled {
+            temp_bits: if !greedy {
                 sampling.temperature.to_bits()
             } else {
                 0
             },
-            top_k: if graph_sampled { sampling.top_k } else { 0 },
-            top_p_bits: if graph_sampled {
-                sampling.top_p.to_bits()
-            } else {
-                0
-            },
-            use_typical: use_typical && (greedy || graph_sampled),
+            top_k: if !greedy { sampling.top_k } else { 0 },
+            top_p_bits: if !greedy { sampling.top_p.to_bits() } else { 0 },
+            use_typical,
             kv_staged,
         };
 
@@ -641,19 +597,9 @@ impl Qwen4Runtime {
                 self.graphs.verify_tree_warmed = true;
             }
         }
-        self.finish_verify_tree(
-            slot,
-            base_pos,
-            tree,
-            sampling,
-            greedy,
-            graph_sampled,
-            use_typical,
-            first_draw,
-        )
+        self.finish_verify_tree(slot, base_pos, tree, sampling, greedy, use_typical)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn finish_verify_tree(
         &mut self,
         slot: usize,
@@ -661,9 +607,7 @@ impl Qwen4Runtime {
         tree: &DraftTree,
         sampling: &SamplingParams,
         greedy: bool,
-        graph_sampled: bool,
         use_typical: bool,
-        first_draw: u64,
     ) -> Result<(Vec<u32>, Vec<u32>)> {
         let n = tree.len();
         if let Some(ring) = &mut self.ple_ring {
@@ -672,30 +616,6 @@ impl Qwen4Runtime {
         }
         self.last_logits_rows = n;
         self.mark_tiered_step_logged(n)?;
-
-        // Ungraphed fallback only when sampling uses `top_k == 0` or `top_k > 64`.
-        if !greedy && !graph_sampled {
-            let vocab = self.config.vocab_size;
-            for row in 0..n {
-                let depth = tree.depths[row];
-                let args = SampleArgs {
-                    logits: self
-                        .scratch
-                        .logits
-                        .device_ptr()
-                        .offset(row * vocab as usize * 2),
-                    scratch_probs: self.scratch.sample_probs.device_ptr(),
-                    out_token: self.scratch.sampled_token.device_ptr().offset(row * 4),
-                    vocab_size: vocab,
-                    temperature: sampling.temperature,
-                    top_k: sampling.top_k,
-                    top_p: sampling.top_p,
-                    seed: sampling_seed(sampling, first_draw.wrapping_add(u64::from(depth))),
-                };
-                // SAFETY: single-row fallback buffers are sized for `vocab`.
-                unsafe { self.ops.sample_logits(&self.stream, args)? };
-            }
-        }
 
         let token_bytes = n * size_of::<u32>();
         let edge_bytes = if use_typical {
@@ -707,27 +627,6 @@ impl Qwen4Runtime {
             .scratch
             .sampled_token
             .subregion(0, token_bytes + edge_bytes)?;
-        if use_typical && !greedy && !graph_sampled {
-            let parents_ptr = self
-                .scratch
-                .tree_meta
-                .device_ptr()
-                .offset(offset_of!(TreeVerifyMeta, gdn_parent));
-            // SAFETY: The checked result region holds n token IDs followed by 32 edge logits.
-            unsafe {
-                self.ops.tree_edge_logits(
-                    &self.stream,
-                    self.scratch.logits.device_ptr(),
-                    self.scratch.token_ids.device_ptr(),
-                    parents_ptr,
-                    self.scratch.sampled_token.device_ptr(),
-                    result.device_ptr().offset(token_bytes),
-                    n as u32,
-                    self.config.vocab_size,
-                )?;
-            }
-        }
-
         let mut raw = [0u8; MAX_TREE_NODES * 4 + 32 * 4];
         let raw = &mut raw[..result.bytes()];
         self.decode_inputs
@@ -1564,40 +1463,31 @@ impl Qwen4Runtime {
                     vocab,
                     tiles as u32,
                 )?;
-            } else if tail_key.top_k >= 2 {
-                let workspace = &self.scratch.qkv_conv;
-                let row_scratch_bytes =
-                    SampleArgs::shortlist_row_bytes(vocab, sampling.top_k, true);
-                let max_chunk = (workspace.bytes() / row_scratch_bytes).clamp(2, n);
-                let mut offset = 0usize;
-                while offset < n {
-                    let count = (n - offset).min(max_chunk);
-                    let row_args = SampleArgs {
-                        logits: self
-                            .scratch
-                            .logits
-                            .device_ptr()
-                            .offset(offset * vocab as usize * 2),
+            } else {
+                let workspace = if self.scratch.qkv_conv.bytes() > self.scratch.sample_probs.bytes()
+                {
+                    &self.scratch.qkv_conv
+                } else {
+                    &self.scratch.sample_probs
+                };
+                self.ops.sample_logits_tree_dynseed(
+                    &self.stream,
+                    SampleArgs {
+                        logits: self.scratch.logits.device_ptr(),
                         scratch_probs: workspace.device_ptr(),
-                        out_token: self.scratch.sampled_token.device_ptr().offset(offset * 4),
+                        out_token: self.scratch.sampled_token.device_ptr(),
                         vocab_size: vocab,
                         temperature: sampling.temperature,
                         top_k: sampling.top_k,
                         top_p: sampling.top_p,
                         seed: 0,
-                    };
-                    let ok = self.ops.try_sample_logits_tree_dynseed(
-                        &self.stream,
-                        row_args,
-                        count as u32,
-                        workspace.bytes(),
-                        DRAW_SEED_STRIDE,
-                        node_depths_ptr.offset(offset * 4),
-                        self.scratch.sample_seed.device_ptr(),
-                    )?;
-                    debug_assert!(ok, "can_graph_sample_tree guaranteed shortlist fits");
-                    offset += count;
-                }
+                    },
+                    n_u32,
+                    workspace.bytes(),
+                    DRAW_SEED_STRIDE,
+                    node_depths_ptr,
+                    self.scratch.sample_seed.device_ptr(),
+                )?;
             }
             if tail_key.use_typical {
                 let token_bytes = n * size_of::<u32>();

@@ -499,6 +499,144 @@ extern "C" __global__ void ion_sample_norm_finish(float* stats, uint32_t vocab) 
 using SampleKey = unsigned long long;
 constexpr unsigned SAMPLE_THREADS = 128, SAMPLE_ITEMS = 8, SAMPLE_TILE = SAMPLE_THREADS * SAMPLE_ITEMS;
 
+struct alignas(16) GumbelChoice {
+    double log_weight;
+    uint32_t token;
+    float noise;
+};
+
+__device__ __forceinline__ GumbelChoice choose_gumbel(
+    GumbelChoice a, GumbelChoice b, float noise_scale
+) {
+    const double weight_gap = (b.log_weight == a.log_weight) ? 0.0 : b.log_weight - a.log_weight;
+    const double gap = fma(double(noise_scale), double(b.noise) - double(a.noise), weight_gap);
+    return gap > 0.0 || (gap == 0.0 && b.token < a.token) ? b : a;
+}
+
+__device__ __forceinline__ GumbelChoice warp_choose_gumbel(GumbelChoice best, float scale) {
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const double weight = __shfl_down_sync(0xffffffffu, best.log_weight, offset);
+        const uint32_t token = __shfl_down_sync(0xffffffffu, best.token, offset);
+        const float noise = __shfl_down_sync(0xffffffffu, best.noise, offset);
+        best = choose_gumbel(best, {weight, token, noise}, scale);
+    }
+    return best;
+}
+
+__device__ __forceinline__ GumbelChoice block_choose_gumbel(GumbelChoice best, float scale) {
+    __shared__ GumbelChoice warps[4];
+    const unsigned lane = threadIdx.x & 31;
+    const unsigned warp = threadIdx.x >> 5;
+    best = warp_choose_gumbel(best, scale);
+    if (lane == 0) warps[warp] = best;
+    __syncthreads();
+    if (warp == 0) {
+        best = lane < (blockDim.x >> 5) ? warps[lane] : GumbelChoice{-INFINITY, UINT32_MAX, 0.0f};
+        best = warp_choose_gumbel(best, scale);
+    }
+    return best;
+}
+
+extern "C" __global__ void ion_sample_gumbel_tiles(
+    const __nv_bfloat16* logits, GumbelChoice* partial, uint32_t vocab,
+    float temperature, const uint32_t* depths, const uint64_t* seed_ptr, uint64_t stride
+) {
+    const size_t row = blockIdx.y;
+    logits += row * vocab;
+    const uint64_t seed = *seed_ptr + depths[row] * stride;
+    GumbelChoice best{-INFINITY, UINT32_MAX, 0.0f};
+    const unsigned base = blockIdx.x * SAMPLE_TILE + threadIdx.x;
+    #pragma unroll
+    for (unsigned i = 0; i < SAMPLE_ITEMS; ++i) {
+        const unsigned id = base + i * SAMPLE_THREADS;
+        if (id < vocab) {
+            const float x = __bfloat162float(logits[id]);
+            const float noise = isfinite(x) ? -logf(-logf(uniform_open01(seed, id))) : 0.0f;
+            best = choose_gumbel(best, {double(x), id, noise}, temperature);
+        }
+    }
+    best = block_choose_gumbel(best, temperature);
+    if (threadIdx.x == 0) partial[row * gridDim.x + blockIdx.x] = best;
+}
+
+extern "C" __global__ void ion_sample_gumbel_finish(
+    const GumbelChoice* partial, uint32_t* out, uint32_t tiles, float temperature
+) {
+    const size_t row = blockIdx.y;
+    partial += row * tiles;
+    GumbelChoice best{-INFINITY, UINT32_MAX, 0.0f};
+    for (unsigned i = threadIdx.x; i < tiles; i += blockDim.x) {
+        best = choose_gumbel(best, partial[i], temperature);
+    }
+    best = block_choose_gumbel(best, temperature);
+    if (threadIdx.x == 0) out[row] = best.token == UINT32_MAX ? 0u : best.token;
+}
+
+extern "C" __global__ void ion_sample_dense_tree(
+    const __nv_bfloat16* logits, float* scratch, uint32_t* out, uint32_t vocab,
+    float temperature, uint32_t k, float p, const uint32_t* depths,
+    const uint64_t* seed_ptr, uint64_t stride
+) {
+    const size_t row = blockIdx.y;
+    sample_full_vocab(logits + row * vocab, scratch + row * vocab, out + row,
+        vocab, temperature, k, p, *seed_ptr + depths[row] * stride);
+}
+
+
+__device__ __forceinline__ SampleKey bitonic_warp_step(
+    SampleKey key, unsigned index, unsigned width, unsigned gap
+) {
+    const SampleKey other = __shfl_xor_sync(0xffffffffu, key, gap);
+    const bool larger = ((index & width) == 0) == ((index & gap) == 0);
+    return larger ? max(key, other) : min(key, other);
+}
+
+__device__ __forceinline__ void sort_sample_tile(SampleKey* keys) {
+    __syncthreads();
+    #pragma unroll
+    for (unsigned j = 0; j < SAMPLE_ITEMS; ++j) {
+        const unsigned index = threadIdx.x + j * SAMPLE_THREADS;
+        SampleKey key = keys[index];
+        #pragma unroll
+        for (unsigned width = 2; width <= 32; width <<= 1) {
+            #pragma unroll
+            for (unsigned gap = width >> 1; gap; gap >>= 1) {
+                key = bitonic_warp_step(key, index, width, gap);
+            }
+        }
+        keys[index] = key;
+    }
+    __syncthreads();
+    for (unsigned width = 64; width <= SAMPLE_TILE; width <<= 1) {
+        for (unsigned gap = width >> 1; gap >= 32; gap >>= 1) {
+            #pragma unroll
+            for (unsigned j = 0; j < SAMPLE_ITEMS / 2; ++j) {
+                const unsigned pair = j * SAMPLE_THREADS + threadIdx.x;
+                const unsigned a = (pair / gap) * (2 * gap) + pair % gap;
+                const unsigned b = a + gap;
+                const SampleKey x = keys[a], y = keys[b];
+                if ((a & width) ? x > y : x < y) {
+                    keys[a] = y;
+                    keys[b] = x;
+                }
+            }
+            __syncthreads();
+        }
+        #pragma unroll
+        for (unsigned j = 0; j < SAMPLE_ITEMS; ++j) {
+            const unsigned index = threadIdx.x + j * SAMPLE_THREADS;
+            SampleKey key = keys[index];
+            #pragma unroll
+            for (unsigned gap = 16; gap; gap >>= 1) {
+                key = bitonic_warp_step(key, index, width, gap);
+            }
+            keys[index] = key;
+        }
+        __syncthreads();
+    }
+}
+
+
 // Lexicographic key (positive normalized FP32 probability, inverted token id).
 // This ranks ties arising in softmax and in BF16 logits exactly like the reference.
 template <bool Merge>
@@ -520,20 +658,7 @@ __device__ __forceinline__ void sample_tile(const __nv_bfloat16* logits, const f
             }
         }
     }
-    __syncthreads();
-    for (unsigned width = 2; width <= SAMPLE_TILE; width <<= 1) {
-        for (unsigned gap = width >> 1; gap; gap >>= 1) {
-            #pragma unroll
-            for (unsigned j = 0; j < SAMPLE_ITEMS / 2; ++j) {
-                const unsigned pair = j * SAMPLE_THREADS + threadIdx.x;
-                const unsigned a = (pair / gap) * (2 * gap) + pair % gap;
-                const unsigned b = a + gap;
-                SampleKey x = keys[a], y = keys[b];
-                if ((a & width) ? x > y : x < y) { keys[a] = y; keys[b] = x; }
-            }
-            __syncthreads();
-        }
-    }
+    sort_sample_tile(keys);
     if (threadIdx.x < k) output[blockIdx.x * k + threadIdx.x] = keys[threadIdx.x];
 }
 
@@ -621,20 +746,7 @@ extern "C" __global__ void ion_sample_raw_topk_tiles(
             }
         }
     }
-    __syncthreads();
-    for (unsigned width = 2u; width <= SAMPLE_TILE; width <<= 1) {
-        for (unsigned gap = width >> 1; gap; gap >>= 1) {
-            #pragma unroll
-            for (unsigned j = 0u; j < SAMPLE_ITEMS / 2u; ++j) {
-                const unsigned pair = j * SAMPLE_THREADS + threadIdx.x;
-                const unsigned a = (pair / gap) * (2u * gap) + pair % gap;
-                const unsigned b = a + gap;
-                SampleKey x = keys[a], y = keys[b];
-                if ((a & width) ? x > y : x < y) { keys[a] = y; keys[b] = x; }
-            }
-            __syncthreads();
-        }
-    }
+    sort_sample_tile(keys);
     if (threadIdx.x < k) output[blockIdx.x * k + threadIdx.x] = keys[threadIdx.x];
 }
 
@@ -657,78 +769,49 @@ __device__ __forceinline__ void finish_raw_shortlist(
     float top_p,
     uint64_t seed
 ) {
-    __shared__ uint32_t id[64];
-    __shared__ float logit[64];
-    __shared__ float p[64];
-    __shared__ float g_val[64];
-    __shared__ uint32_t g_id[64];
-    __shared__ uint32_t s_keep_n;
-    __shared__ int s_fallback;
     const uint32_t t = threadIdx.x;
+    const uint32_t greedy = ~static_cast<uint32_t>(shortlist[0]);
+    const float peak = sort_ord_to_f32(static_cast<uint32_t>(shortlist[0] >> 32));
+    if (!isfinite(peak)) {
+        if (t == 0) *out = greedy;
+        return;
+    }
+
+    double scaled = -INFINITY;
+    uint32_t id = UINT32_MAX;
     if (t < k) {
         const SampleKey key = shortlist[t];
-        id[t] = ~static_cast<uint32_t>(key);
         const uint32_t ord = static_cast<uint32_t>(key >> 32);
-        logit[t] = (ord == 0u) ? -1.0e30f : sort_ord_to_f32(ord);
+        const float logit = ord == 0 ? -INFINITY : sort_ord_to_f32(ord);
+        id = ~static_cast<uint32_t>(key);
+        scaled = (double(logit) - double(peak)) / temperature;
     }
-    __syncthreads();
 
-    const float max_logit = logit[0];
-    const uint32_t greedy_id = id[0];
-    const float inv_temp = 1.0f / temperature;
-    if (t < k) {
-        const float d = (logit[t] - max_logit) * inv_temp;
-        p[t] = (isfinite(max_logit) && d >= -25.0f) ? expf(d) : 0.0f;
-    }
-    __syncthreads();
-
-    if (t == 0u) {
-        float sum = 0.0f;
-        for (uint32_t j = 0u; j < k; ++j) sum += p[j];
-        if (!(sum > 0.0f && isfinite(sum))) {
-            s_fallback = 1;
-            *out = greedy_id;
-        } else {
-            s_fallback = 0;
-            const float inv_sum = 1.0f / sum;
-            for (uint32_t j = 0u; j < k; ++j) p[j] *= inv_sum;
-            uint32_t keep_n = k;
-            if (top_p > 0.0f && top_p < 1.0f) {
-                float total = 0.0f;
-                for (uint32_t j = 0u; j < k; ++j) total += p[j];
-                const float target = total * top_p;
-                float cum = 0.0f;
-                keep_n = 1u;
-                for (uint32_t j = 0u; j < k; ++j) {
-                    cum += p[j];
-                    keep_n = j + 1u;
-                    if (cum >= target) break;
-                }
-            }
-            s_keep_n = keep_n;
+    bool keep = t < k;
+    if (top_p > 0.0f && top_p < 1.0f) {
+        __shared__ double totals[2];
+        const unsigned lane = t & 31, warp = t >> 5;
+        double prefix = exp(scaled);
+        for (unsigned offset = 1; offset < 32; offset <<= 1) {
+            const double other = __shfl_up_sync(0xffffffffu, prefix, offset);
+            if (lane >= offset) prefix += other;
         }
-    }
-    __syncthreads();
-    if (s_fallback) return;
-
-    float best = -1.0e30f;
-    uint32_t tok = greedy_id;
-    if (t < s_keep_n && p[t] > 0.0f) {
-        best = logf(p[t]) - logf(-logf(uniform_open01(seed, id[t])));
-        tok = id[t];
-    }
-    g_val[t] = best;
-    g_id[t] = tok;
-    __syncthreads();
-    for (uint32_t s = 32u; s > 0u; s >>= 1) {
-        if (t < s && (g_val[t + s] > g_val[t] || (g_val[t + s] == g_val[t] && g_id[t + s] < g_id[t]))) {
-            g_val[t] = g_val[t + s];
-            g_id[t] = g_id[t + s];
-        }
+        if (lane == 31) totals[warp] = prefix;
         __syncthreads();
+        const double prior = __shfl_up_sync(0xffffffffu, prefix, 1);
+        const double before = (lane == 0 ? 0.0 : prior) + (warp == 0 ? 0.0 : totals[0]);
+        keep = keep && (t == 0 || before < (totals[0] + totals[1]) * top_p);
     }
-    if (t == 0u) *out = g_id[0];
+
+    GumbelChoice best{-INFINITY, UINT32_MAX, 0.0f};
+    if (keep) {
+        const float noise = -logf(-logf(uniform_open01(seed, id)));
+        best = {scaled, id, noise};
+    }
+    best = block_choose_gumbel(best, 1.0f);
+    if (t == 0) *out = best.token;
 }
+
 
 extern "C" __global__ void ion_sample_raw_topk_finish(
     const SampleKey* shortlist, uint32_t* out, float temperature, uint32_t k, float top_p, uint64_t seed
