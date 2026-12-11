@@ -63,9 +63,18 @@ pub fn bench(
     mut runtime_args: RuntimeArgs,
     prompt_tokens: u32,
     gen_tokens: u32,
+    sampling: SamplingParams,
 ) -> anyhow::Result<()> {
     ensure!(prompt_tokens > 0, "--prompt-tokens must be at least 1");
     ensure!(gen_tokens > 0, "--gen-tokens must be at least 1");
+    ensure!(
+        sampling.temperature.is_finite() && sampling.temperature >= 0.0,
+        "--temperature must be finite and at least 0"
+    );
+    ensure!(
+        (0.0..=1.0).contains(&sampling.top_p),
+        "--top-p must be between 0 and 1"
+    );
     let batch_size = runtime_args.max_batch.max(1);
     let needed_ctx = u64::from(prompt_tokens) + u64::from(gen_tokens);
     runtime_args.context = runtime_args.context.max(needed_ctx);
@@ -78,8 +87,20 @@ pub fn bench(
          exceeds model max_context ({model_max_ctx})"
     );
     print_session(&session);
+    let sampled = sampling.temperature > 0.0 && sampling.top_k != 1;
+    let mode = if sampled {
+        let seed = sampling
+            .seed
+            .map_or_else(|| "default".to_owned(), |seed| seed.to_string());
+        format!(
+            "temperature={}, top_p={}, top_k={}, seed={seed}",
+            sampling.temperature, sampling.top_p, sampling.top_k
+        )
+    } else {
+        "greedy".to_owned()
+    };
     println!(
-        "workload           {prompt_tokens} prompt tokens, {gen_tokens} generated, batch={batch_size} (greedy)"
+        "workload           {prompt_tokens} prompt tokens, {gen_tokens} generated, batch={batch_size} ({mode})"
     );
 
     let vocab = session.model.architecture.config().vocab_size.max(2);
@@ -97,9 +118,17 @@ pub fn bench(
         gen_tokens.min(8),
         batch_size,
         1000,
+        &sampling,
     )?;
 
-    let timing = run_batch_once(strategy.as_mut(), &prompt, gen_tokens, batch_size, 2000)?;
+    let timing = run_batch_once(
+        strategy.as_mut(),
+        &prompt,
+        gen_tokens,
+        batch_size,
+        2000,
+        &sampling,
+    )?;
     let expert_stats = strategy.expert_cache_stats();
     let spec_stats = strategy.speculative_stats();
     let decode_bytes_total = if let Some(ec) = expert_stats {
@@ -177,6 +206,9 @@ pub fn bench(
             ss.steps,
             speculation_depth
         );
+    } else if sampled && timing.decode_steps > 0 {
+        let emitted_per_step = f64::from(total_decode_tokens) / f64::from(timing.decode_steps);
+        println!("  speculative      {emitted_per_step:.2} tok/step (no drafts)");
     }
     if let Some(ec) = expert_stats {
         let decode_steps_u64 = u64::from(timing.decode_steps.max(1));
@@ -253,6 +285,7 @@ fn run_batch_once(
     gen_tokens: u32,
     batch_size: u32,
     seq_base: u64,
+    sampling: &SamplingParams,
 ) -> anyhow::Result<RunTiming> {
     let ids: Vec<SequenceId> = (0..batch_size)
         .map(|i| SequenceId(seq_base + u64::from(i)))
@@ -266,7 +299,7 @@ fn run_batch_once(
             id,
             prompt: seq_prompt,
             max_new_tokens: gen_tokens,
-            sampling: SamplingParams::greedy(),
+            sampling: sampling.clone(),
             stop_tokens: Vec::new(),
         })?;
     }

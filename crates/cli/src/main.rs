@@ -10,6 +10,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
+use ion_engine::SamplingParams;
 
 #[derive(Parser)]
 #[command(
@@ -267,6 +268,26 @@ enum Command {
             default_value_if("human_eval", "true", "512")
         )]
         gen_tokens: u32,
+        #[arg(
+            long,
+            requires = "model",
+            help = "Offline sampling temperature (0 = greedy)"
+        )]
+        temperature: Option<f32>,
+        #[arg(
+            long,
+            requires = "model",
+            help = "Offline nucleus sampling cutoff (default 1)"
+        )]
+        top_p: Option<f32>,
+        #[arg(
+            long,
+            requires = "model",
+            help = "Offline top-k sampling cutoff (0 = uncapped)"
+        )]
+        top_k: Option<u32>,
+        #[arg(long, requires = "model", help = "Offline sampling seed")]
+        seed: Option<u64>,
         #[command(flatten)]
         runtime: RuntimeArgs,
     },
@@ -470,9 +491,36 @@ fn main() -> anyhow::Result<()> {
             reasoning_effort,
             prompt_tokens,
             gen_tokens,
+            temperature,
+            top_p,
+            top_k,
+            seed,
             runtime,
         } => match model {
-            Some(spec) => commands::bench(&spec, cli.device, runtime, prompt_tokens, gen_tokens),
+            Some(spec) => {
+                let sampling = if temperature.is_none()
+                    && top_p.is_none()
+                    && top_k.is_none()
+                    && seed.is_none()
+                {
+                    SamplingParams::greedy()
+                } else {
+                    SamplingParams {
+                        temperature: temperature.unwrap_or(0.0),
+                        top_p: top_p.unwrap_or(1.0),
+                        top_k: top_k.unwrap_or(0),
+                        seed,
+                    }
+                };
+                commands::bench(
+                    &spec,
+                    cli.device,
+                    runtime,
+                    prompt_tokens,
+                    gen_tokens,
+                    sampling,
+                )
+            }
             None => {
                 use client::bench_suite::PromptSuite;
                 let suite = if human_eval {
