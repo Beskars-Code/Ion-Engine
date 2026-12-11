@@ -19,14 +19,21 @@ use ion_kernels::ops::{
 };
 use ion_model::{FfnSpec, MixerSpec};
 
-use super::spec_sample::{DRAW_SEED_STRIDE, sampling_seed};
-use super::{
-    EngineError, LayerPleWeights, MixerWeights, PleSource, QSA_DECODE_SPLITS, Qwen4Runtime, Result,
-    SamplingParams, SequenceId, VerifyTreeTailKey, append_ple_row_for_token, run_final_norm,
-    run_hyperconn_in, run_hyperconn_in_from_normed, run_hyperconn_out_and_norm, run_moe_ffn,
+use super::super::ple::append_ple_row_for_token;
+use super::super::scratch::QSA_DECODE_SPLITS;
+use super::super::weights::{LayerPleWeights, MixerWeights};
+use super::hyperconn::{
+    run_final_norm, run_hyperconn_in, run_hyperconn_in_from_normed, run_hyperconn_out_and_norm,
 };
+use super::moe::run_moe_ffn;
+use super::ple::PleSource;
+use super::spec_sample::{DRAW_SEED_STRIDE, sampling_seed};
+use super::{Qwen4Runtime, VerifyTreeTailKey};
+
+use crate::error::{EngineError, Result};
 use crate::plan::KvPrecision;
 use crate::runtime::scratch::{LM_ARGMAX_BLOCKS, kv_row_and_scale_bytes};
+use crate::scheduler::{SamplingParams, SequenceId};
 use crate::speculative::DraftTree;
 
 impl Qwen4Runtime {

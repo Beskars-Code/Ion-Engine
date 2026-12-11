@@ -670,11 +670,6 @@ extern "C" __global__ void ion_sample_topk_tiles(const __nv_bfloat16* logits, co
     sample_tile<false>(logits, stats, nullptr, output, vocab, 1.0f / temperature, k);
 }
 
-extern "C" __global__ void ion_sample_topk_merge(const SampleKey* input, SampleKey* output,
-    uint32_t n, uint32_t k) {
-    sample_tile<true>(nullptr, nullptr, input, output, n, 0, k);
-}
-
 extern "C" __global__ void ion_sample_topk_merge_rows(const SampleKey* input, SampleKey* output,
     uint32_t n, uint32_t k, uint32_t vocab) {
     size_t offset = blockIdx.y * (sample_row_words(vocab) / 2);

@@ -1,11 +1,15 @@
 use std::path::Path;
 
 use ion_hal::{DiscreteVramArena, MemoryBackend, Region};
+use ion_kernels::ops::SparseProposal;
 
 use super::super::dflash::{Dflash, ProposalSampling, TAPS};
 use super::super::ple::GpuOfficialPle;
-use super::{EngineError, PleSource, Qwen4Runtime, Result, SamplingParams, SequenceId};
-use ion_kernels::ops::SparseProposal;
+use super::Qwen4Runtime;
+use super::ple::PleSource;
+
+use crate::error::{EngineError, Result};
+use crate::scheduler::{SamplingParams, SequenceId};
 
 // The five training taps follow the output of layers 19, 23, 27, 31, 35.
 // Qwen4 reduces its four residual branches on entry to the following layer.

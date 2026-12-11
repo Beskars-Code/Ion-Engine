@@ -1,5 +1,10 @@
-use super::{EngineError, Qwen4Runtime, Result, SampleArgs, SamplingParams, SequenceId};
+use ion_kernels::ops::SampleArgs;
 use ion_kernels::ops::SparseProposal;
+
+use super::Qwen4Runtime;
+
+use crate::error::{EngineError, Result};
+use crate::scheduler::{SamplingParams, SequenceId};
 
 pub(super) const DRAW_SEED_STRIDE: u64 = 0xBF58_476D_1CE4_E5B9;
 

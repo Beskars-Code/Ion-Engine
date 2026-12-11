@@ -1484,12 +1484,6 @@ extern "C" __global__ void tc_down_ns_v3_m16_compact(NS_V3_COMPACT_M16_ARGS) {
     routed_ns_m16_compact<false, true>(data, splits, bank_scales, x, xs, xt, sorted_routes,
                                        tile_experts, tile_starts, tile_lens, tile_count, result);
 }
-extern "C" __global__ void tc_swiglu(const __nv_bfloat16 *z, __nv_bfloat16 *y) {
-    unsigned i = blockIdx.x * blockDim.x + threadIdx.x, r = i / 512, c = i % 512;
-    float gate = __bfloat162float(z[r * 1024 + c]), up = __bfloat162float(z[r * 1024 + c + 512]);
-    y[i] = __float2bfloat16_rn((gate / (1 + expf(-gate))) * up);
-}
-
 // Fused SwiGLU + optional chunk-local Q_64 + 2-pass FP4 residual activation pack for `[m, 512]`.
 // Grid: (m, 1, 1), Block: (256, 1, 1) -> each warp owns one complete 64-neuron chunk (zero SMEM).
 template <bool Hadamard64>
