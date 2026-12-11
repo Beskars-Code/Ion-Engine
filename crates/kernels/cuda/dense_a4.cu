@@ -1,4 +1,5 @@
 #include "pack_a4.cuh"
+#include "nvfp4_projection.cuh"
 
 static __device__ __forceinline__ void dense_a4_tiled_weight(
     const unsigned* w, const unsigned* sc, unsigned tile, unsigned j, unsigned chunks,
@@ -75,9 +76,9 @@ template<bool Tiled>
 static __device__ __forceinline__ void project_m16(
     const unsigned* __restrict__ w, const unsigned* __restrict__ sc, float tlo, float thi,
     const unsigned* __restrict__ x, const unsigned* __restrict__ xs, const float* __restrict__ xt,
-    __nv_bfloat16* __restrict__ y, unsigned m, unsigned n, unsigned k) {
+    __nv_bfloat16* __restrict__ y, unsigned m, unsigned n, unsigned k, unsigned tile) {
     const unsigned lane = threadIdx.x & 31u, slice = threadIdx.x >> 5, warps = blockDim.x >> 5;
-    const unsigned grp = lane >> 2, part = lane & 3u, lo = blockIdx.x * 16u + grp, hi = lo + 8u;
+    const unsigned grp = lane >> 2, part = lane & 3u, lo = tile * 16u + grp, hi = lo + 8u;
     const unsigned chunks = k >> 6, kw = k >> 3;
     const unsigned* __restrict__ wl = w + (size_t)lo * kw;
     const unsigned* __restrict__ wh = w + (size_t)hi * kw;
@@ -94,7 +95,7 @@ static __device__ __forceinline__ void project_m16(
         const unsigned index = j * 8u + part;
         unsigned a, b, c, d, sa;
         if constexpr (Tiled) {
-            dense_a4_tiled_weight(w, sc, blockIdx.x, j, chunks, lane, a, b, c, d, sa);
+            dense_a4_tiled_weight(w, sc, tile, j, chunks, lane, a, b, c, d, sa);
         } else {
             a = __ldg(wl + index);
             b = __ldg(wh + index);
@@ -151,9 +152,26 @@ static __device__ __forceinline__ void project_m16(
 }
 #define PROJ_ARGS const unsigned* w,const unsigned* sc,float lo,float hi,const unsigned* x,const unsigned* xs,const float* xt,__nv_bfloat16* y,unsigned m,unsigned n,unsigned k
 extern "C" __global__ void ion_dense_a4r(PROJ_ARGS) { project<false>(w,sc,lo,hi,x,xs,xt,y,m,n,k); }
-extern "C" __global__ void ion_dense_a4r_m16(PROJ_ARGS) { project_m16<false>(w,sc,lo,hi,x,xs,xt,y,m,n,k); }
+extern "C" __global__ void ion_dense_a4r_m16(PROJ_ARGS) { project_m16<false>(w,sc,lo,hi,x,xs,xt,y,m,n,k,blockIdx.x); }
 extern "C" __global__ void ion_dense_a4r_planes(PROJ_ARGS) { project<true>(w,sc,lo,hi,x,xs,xt,y,m,n,k); }
-extern "C" __global__ void ion_dense_a4r_m16_planes(PROJ_ARGS) { project_m16<true>(w,sc,lo,hi,x,xs,xt,y,m,n,k); }
+extern "C" __global__ void ion_dense_a4r_m16_planes(PROJ_ARGS) { project_m16<true>(w,sc,lo,hi,x,xs,xt,y,m,n,k,blockIdx.x); }
+
+extern "C" __global__ void ion_dense_a4r_m16_pair(
+    const __grid_constant__ Nvfp4Projection first, const __grid_constant__ Nvfp4Projection second,
+    const unsigned* x, const unsigned* xs, const float* xt, unsigned m, unsigned k
+) {
+    const unsigned first_tiles = first.outputs / 16u;
+    const bool use_first = blockIdx.x < first_tiles;
+    const Nvfp4Projection& p = use_first ? first : second;
+    const unsigned tile = use_first ? blockIdx.x : blockIdx.x - first_tiles;
+    const auto* w = reinterpret_cast<const unsigned*>(p.weights);
+    const auto* sc = reinterpret_cast<const unsigned*>(p.scales);
+    if (p.planes) {
+        project_m16<true>(w, sc, p.tensor_scale, p.tensor_scale_hi, x, xs, xt, p.out, m, p.outputs, k, tile);
+    } else {
+        project_m16<false>(w, sc, p.tensor_scale, p.tensor_scale_hi, x, xs, xt, p.out, m, p.outputs, k, tile);
+    }
+}
 
 extern "C" __global__ __launch_bounds__(256) void ion_media_nvfp4_gemm_bf16(
     const unsigned* __restrict__ w,

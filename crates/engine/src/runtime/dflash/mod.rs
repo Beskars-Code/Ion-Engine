@@ -973,19 +973,12 @@ impl Dflash {
 
     unsafe fn conv_residual(&self, stream: &Stream, conv: &weights::Conv) -> Result<()> {
         unsafe {
-            self.ops.dflash_conv(
+            self.ops.dflash_conv_add(
                 stream,
                 buf!(self, projected),
                 buf!(self, coeffs),
                 self.weights.at(conv.base),
-                buf!(self, conv),
-                1,
-            )?;
-            self.ops.add_inplace(
-                stream,
                 buf!(self, residual),
-                buf!(self, conv),
-                (BLOCK * HIDDEN) as u32,
             )?;
         }
         Ok(())

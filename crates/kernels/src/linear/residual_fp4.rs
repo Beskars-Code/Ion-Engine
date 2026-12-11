@@ -2,6 +2,7 @@ use std::ffi::c_void;
 
 use ion_hal::{DevicePtr, DiscreteVramArena, LaunchConfig, MemoryBackend, Module, Region, Stream};
 
+use super::nvfp4::Nvfp4Projection;
 use super::{LinearLayout, LinearWeights};
 use crate::{Result, images};
 
@@ -62,9 +63,49 @@ impl ResidualFp4 {
         let rows = tokens as u32;
         unsafe {
             self.pack_x(stream, x, rows, w1.in_features as u32)?;
+            if rows > 8 {
+                return self.project_packed_pair(stream, (w1, y1), (w2, y2), rows);
+            }
             self.project_packed(stream, w1, y1, rows)?;
             self.project_packed(stream, w2, y2, rows)
         }
+    }
+
+    unsafe fn project_packed_pair(
+        &self,
+        stream: &Stream,
+        first: (&LinearWeights, DevicePtr),
+        second: (&LinearWeights, DevicePtr),
+        rows: u32,
+    ) -> Result<()> {
+        let codes = self.scratch.device_ptr();
+        let scales = codes.offset(MAX_CODE_BYTES);
+        let row_scales = scales.offset(MAX_SCALE_BYTES);
+        let width = first.0.in_features as u32;
+        let tiles = (first.0.out_features / 16 + second.0.out_features / 16) as u32;
+        let first = Nvfp4Projection::new(first.0, first.1);
+        let second = Nvfp4Projection::new(second.0, second.1);
+        let mut params = [
+            (&raw const first).cast_mut().cast::<c_void>(),
+            (&raw const second).cast_mut().cast(),
+            (&raw const codes.0).cast_mut().cast(),
+            (&raw const scales.0).cast_mut().cast(),
+            (&raw const row_scales.0).cast_mut().cast(),
+            (&raw const rows).cast_mut().cast(),
+            (&raw const width).cast_mut().cast(),
+        ];
+        unsafe {
+            self.module.function(c"ion_dense_a4r_m16_pair")?.launch(
+                stream,
+                LaunchConfig {
+                    grid: [tiles, 1, 1],
+                    block: [128, 1, 1],
+                    shared_mem_bytes: 128 * 32,
+                },
+                &mut params,
+            )?;
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]

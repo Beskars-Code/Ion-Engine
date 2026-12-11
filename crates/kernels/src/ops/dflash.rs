@@ -180,6 +180,30 @@ impl KernelOps {
             base.0,
             out.0,
             side,
+            0u32,
+        )
+    }
+
+    pub unsafe fn dflash_conv_add(
+        &self,
+        stream: &Stream,
+        x: DevicePtr,
+        coeffs: DevicePtr,
+        base: DevicePtr,
+        residual: DevicePtr,
+    ) -> Result<()> {
+        launch!(
+            self,
+            stream,
+            c"ion_dflash_conv",
+            [8, 8, 1],
+            256,
+            x.0,
+            coeffs.0,
+            base.0,
+            residual.0,
+            1u32,
+            1u32,
         )
     }
 

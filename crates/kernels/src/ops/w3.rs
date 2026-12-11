@@ -38,15 +38,6 @@ pub(super) struct W3Kernels {
     prefill: Option<Module>,
 }
 
-#[derive(Clone, Copy)]
-pub struct W3CompactTiles {
-    pub sorted_routes: DevicePtr,
-    pub tile_experts: DevicePtr,
-    pub tile_starts: DevicePtr,
-    pub tile_lens: DevicePtr,
-    pub tile_count: DevicePtr,
-}
-
 impl KernelOps {
     pub fn enable_w3(&mut self, residual_verify: bool) -> Result<()> {
         self.w3 = Some(W3Kernels {
@@ -609,7 +600,7 @@ impl KernelOps {
         stream: &Stream,
         gate: MoeGroupedGateUpQuantArgs,
         down: MoeGroupedDownQuantArgs,
-        tiles: W3CompactTiles,
+        tiles: MoeBuildTilesArgs,
         workspace: &Region,
     ) -> Result<()> {
         let kernels = self
@@ -623,7 +614,14 @@ impl KernelOps {
         let scratch = workspace.subregion(0, w3_workspace_bytes(MAX_FAST_ROWS, true))?;
         let temp = scratch.device_ptr();
         unsafe {
-            project_residual_block(module, stream, &gate, &down, temp, Some(tiles))?;
+            project_residual_block(
+                module,
+                stream,
+                &gate,
+                &down,
+                temp,
+                Some((&self.moe, &tiles)),
+            )?;
             self.finish_short_moe_down(stream, &down, temp)?;
         }
         Ok(())
@@ -684,7 +682,7 @@ unsafe fn project_residual_block(
     gate: &MoeGroupedGateUpQuantArgs,
     down: &MoeGroupedDownQuantArgs,
     temp: DevicePtr,
-    compact_m16: Option<W3CompactTiles>,
+    compact_m16: Option<(&Module, &MoeBuildTilesArgs)>,
 ) -> Result<()> {
     let rows = gate.tokens as usize;
     let is_m16 = rows == MAX_FAST_ROWS;
@@ -742,10 +740,39 @@ unsafe fn project_residual_block(
         } else {
             c"ion_pack_a4r"
         };
-        module
-            .function(pack_fn)?
-            .launch(stream, launch(gate_rows, 1, 256, 0), &mut pack_gate)?;
-        if let Some(tiles) = compact_m16.filter(|_| is_m16) {
+        if let Some((moe, tiles)) = compact_m16.filter(|_| is_m16) {
+            let hadamard = u32::from(gate_v3);
+            let expert_counts = tiles.out_expert_counts.map_or(0, |p| p.0);
+            let mut pack_tiles = [
+                (&raw const gate.x_norm.0).cast_mut().cast::<c_void>(),
+                (&raw const values.0).cast_mut().cast(),
+                (&raw const scales.0).cast_mut().cast(),
+                (&raw const row_scales.0).cast_mut().cast(),
+                (&raw const tiles.topk_ids.0).cast_mut().cast(),
+                (&raw const tiles.sorted_routes.0).cast_mut().cast(),
+                (&raw const tiles.tile_experts.0).cast_mut().cast(),
+                (&raw const tiles.tile_starts.0).cast_mut().cast(),
+                (&raw const tiles.tile_lens.0).cast_mut().cast(),
+                (&raw const tiles.tile_count.0).cast_mut().cast(),
+                (&raw const expert_counts).cast_mut().cast(),
+                (&raw const tiles.total_items).cast_mut().cast(),
+                (&raw const tiles.num_experts).cast_mut().cast(),
+                (&raw const gate_rows).cast_mut().cast(),
+                (&raw const hadamard).cast_mut().cast(),
+            ];
+            moe.function(c"ion_moe_pack_tiles_m16")?.launch(
+                stream,
+                launch(gate_rows + 1, 1, 256, 0),
+                &mut pack_tiles,
+            )?;
+        } else {
+            module.function(pack_fn)?.launch(
+                stream,
+                launch(gate_rows, 1, 256, 0),
+                &mut pack_gate,
+            )?;
+        }
+        if let Some((_, tiles)) = compact_m16.filter(|_| is_m16) {
             if gate_v3 {
                 let splits = gate.expert_splits.ok_or(KernelError::InvalidW3(
                     "neuron-split v3 gate_up requires expert splits table",
@@ -894,7 +921,7 @@ unsafe fn project_residual_block(
             launch(down_rows, 1, 256, 0),
             &mut swiglu_pack,
         )?;
-        if let Some(tiles) = compact_m16.filter(|_| is_m16) {
+        if let Some((_, tiles)) = compact_m16.filter(|_| is_m16) {
             if down_v3 {
                 let splits = down.expert_splits.ok_or(KernelError::InvalidW3(
                     "neuron-split v3 down requires expert splits table",

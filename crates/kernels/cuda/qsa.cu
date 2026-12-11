@@ -91,23 +91,30 @@ __device__ __forceinline__ void head_rmsnorm_rope_impl(
     uint32_t head_dim,
     uint32_t rope_dim,
     float eps,
-    float rope_theta
+    float rope_theta,
+    const __nv_bfloat16* packed = nullptr,
+    __nv_bfloat16* gate = nullptr,
+    uint32_t reduction_threads = 0u
 ) {
     extern __shared__ float smem[];
     float* s_vals = smem;
     float* s_red = s_vals + head_dim;
 
-    __nv_bfloat16* vec = x + (static_cast<uint64_t>(t) * heads + h) * head_dim;
+    const size_t offset = (static_cast<size_t>(t) * heads + h) * head_dim;
+    __nv_bfloat16* vec = x + offset;
+    const __nv_bfloat16* input = packed ? packed + 2u * offset : vec;
+    const uint32_t threads = reduction_threads ? reduction_threads : blockDim.x;
     float ss = 0.0f;
     for (uint32_t i = threadIdx.x; i < head_dim; i += blockDim.x) {
-        float v = __bfloat162float(vec[i]);
+        if (packed) gate[offset + i] = input[head_dim + i];
+        float v = __bfloat162float(input[i]);
         s_vals[i] = v;
         ss += v * v;
     }
     s_red[threadIdx.x] = ss;
     __syncthreads();
 
-    for (uint32_t stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+    for (uint32_t stride = threads / 2; stride > 0; stride >>= 1) {
         if (threadIdx.x < stride) s_red[threadIdx.x] += s_red[threadIdx.x + stride];
         __syncthreads();
     }
@@ -163,24 +170,39 @@ extern "C" __global__ void ion_head_rmsnorm_rope(
     head_rmsnorm_rope_impl(x, weight, t, h, start_pos + t, heads, head_dim, rope_dim, eps, rope_theta);
 }
 
-extern "C" __global__ void ion_head_rmsnorm_rope_tree(
-    __nv_bfloat16* x,
-    const __nv_bfloat16* weight,
+struct QsaTreeHead {
+    __nv_bfloat16* x;
+    const __nv_bfloat16* weight;
+    uint32_t heads;
+    uint32_t head_dim;
+    uint32_t rope_dim;
+    uint32_t threads;
+};
+
+static_assert(sizeof(QsaTreeHead) == 32);
+
+extern "C" __global__ void ion_qsa_tree_head_norm(
+    const __grid_constant__ QsaTreeHead q,
+    const __grid_constant__ QsaTreeHead k,
+    const __grid_constant__ QsaTreeHead index_q,
+    const __nv_bfloat16* packed_q_gate,
+    __nv_bfloat16* gate,
     const uint32_t* pos_ptr,
     const uint32_t* node_depths,
-    uint32_t tokens,
     uint32_t start_pos_val,
-    uint32_t heads,
-    uint32_t head_dim,
-    uint32_t rope_dim,
     float eps,
     float rope_theta
 ) {
-    uint32_t t = blockIdx.x;
-    uint32_t h = blockIdx.y;
-    if (t >= tokens || h >= heads) return;
-    uint32_t start_pos = load_start_pos(pos_ptr, start_pos_val);
-    head_rmsnorm_rope_impl(x, weight, t, h, start_pos + node_depths[t], heads, head_dim, rope_dim, eps, rope_theta);
+    const uint32_t row = blockIdx.x;
+    const uint32_t head = blockIdx.y;
+    const uint32_t qk_heads = q.heads + k.heads;
+    const bool query = head < q.heads;
+    const QsaTreeHead& spec = query ? q : (head < qk_heads ? k : index_q);
+    const uint32_t h = query ? head : head - (head < qk_heads ? q.heads : qk_heads);
+    const uint32_t pos = load_start_pos(pos_ptr, start_pos_val) + node_depths[row];
+    head_rmsnorm_rope_impl(spec.x, spec.weight, row, h, pos, spec.heads, spec.head_dim,
+                          spec.rope_dim, eps, rope_theta, query ? packed_q_gate : nullptr,
+                          gate, spec.threads);
 }
 
 extern "C" __global__ void ion_kv_cache_append(

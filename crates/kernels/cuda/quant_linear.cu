@@ -4,6 +4,8 @@
 #include <cuda_fp8.h>
 #include <cuda_fp4.h>
 #include <stdint.h>
+#include "moe_route.cuh"
+#include "nvfp4_projection.cuh"
 
 __device__ __forceinline__ float warp_reduce_sum(float val) {
     #pragma unroll
@@ -673,9 +675,8 @@ NV_MMA(ion_nvfp4_tile_mma_interleaved, Interleaved)
 template<MatrixStorage Layout>
 __device__ __forceinline__ void nvfp4_mma16(const uint8_t *w, const uint8_t *scales, float tensor_scale,
                                             float tensor_scale_hi, const __nv_bfloat16 *x, __nv_bfloat16 *y,
-                                            unsigned m, unsigned n, unsigned k) {
+                                            unsigned m, unsigned n, unsigned k, unsigned tile) {
     const unsigned lane = threadIdx.x % 32;
-    const unsigned tile = blockIdx.x;
     const unsigned slice = threadIdx.x / 32, slices = blockDim.x / 32;
     const unsigned group = lane / 4, part = lane % 4;
     const unsigned low = tile * 16 + group, high = low + 8;
@@ -770,11 +771,37 @@ __device__ __forceinline__ void nvfp4_mma16(const uint8_t *w, const uint8_t *sca
 }
 
 #define NV_MMA16(NAME,LAYOUT) extern "C" __global__ void NAME(NV_MULT_ARGS) { \
-    nvfp4_mma16<MatrixStorage::LAYOUT>(w,sc,ts,hi,x,y,m,n,k); \
+    nvfp4_mma16<MatrixStorage::LAYOUT>(w,sc,ts,hi,x,y,m,n,k,blockIdx.x); \
 }
 NV_MMA16(ion_nvfp4_mma16, RowMajor)
 NV_MMA16(ion_nvfp4_tile_mma16_planes, Planes)
 NV_MMA16(ion_nvfp4_tile_mma16_interleaved, Interleaved)
+
+extern "C" __global__ void ion_nvfp4_tile_mma16_planes_pair(
+    const __grid_constant__ Nvfp4Projection first, const __grid_constant__ Nvfp4Projection second,
+    const __nv_bfloat16* x, unsigned m, unsigned k
+) {
+    const unsigned first_tiles = first.outputs / 16u;
+    const bool use_first = blockIdx.x < first_tiles;
+    const Nvfp4Projection& p = use_first ? first : second;
+    const unsigned tile = use_first ? blockIdx.x : blockIdx.x - first_tiles;
+    nvfp4_mma16<MatrixStorage::Planes>(p.weights, p.scales, p.tensor_scale, p.tensor_scale_hi,
+                                      x, p.out, m, p.outputs, k, tile);
+}
+
+extern "C" __global__ __launch_bounds__(512, 2) void ion_nvfp4_mma16_moe_route(
+    const __grid_constant__ Nvfp4Projection p, const __nv_bfloat16* x,
+    const __nv_bfloat16* logits, uint32_t* ids, float* weights,
+    unsigned experts, unsigned topk
+) {
+    const unsigned tiles = p.outputs / 16u;
+    if (blockIdx.x < tiles) {
+        nvfp4_mma16<MatrixStorage::Planes>(p.weights, p.scales, p.tensor_scale, p.tensor_scale_hi,
+                                          x, p.out, 16u, p.outputs, 2048u, blockIdx.x);
+    } else if (threadIdx.x < 32u) {
+        moe_route_warp(logits, ids, weights, blockIdx.x - tiles, experts, topk);
+    }
+}
 #endif
 
 template<bool Tiled>

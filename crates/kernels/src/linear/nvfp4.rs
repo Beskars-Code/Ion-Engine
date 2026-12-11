@@ -11,6 +11,48 @@ use super::{
 use crate::error::Result;
 use crate::images;
 
+#[repr(C)]
+pub(super) struct Nvfp4Projection {
+    weights: u64,
+    scales: u64,
+    out: u64,
+    tensor_scale: f32,
+    tensor_scale_hi: f32,
+    outputs: u32,
+    planes: u32,
+}
+
+const _: () = assert!(size_of::<Nvfp4Projection>() == 40);
+
+impl Nvfp4Projection {
+    pub(super) fn new(weights: &LinearWeights, out: DevicePtr) -> Self {
+        Self {
+            weights: weights.data.0,
+            scales: weights
+                .scales
+                .expect("NVFP4 linear requires block scales")
+                .0,
+            out: out.0,
+            tensor_scale: weights.tensor_scale,
+            tensor_scale_hi: weights.tensor_scale_hi,
+            outputs: weights.out_features as u32,
+            planes: u32::from(weights.layout == LinearLayout::Nvfp4TilePlanes),
+        }
+    }
+}
+
+fn mma_threads(n: u32, k: u32) -> u32 {
+    if k < 1024 {
+        128
+    } else if n >= 65536 {
+        256
+    } else if n >= 4096 {
+        64
+    } else {
+        512
+    }
+}
+
 #[derive(Default)]
 pub struct Nvfp4Gemv {
     residual: Option<ResidualFp4>,
@@ -54,6 +96,53 @@ impl Nvfp4Gemv {
         let loaded = images::load_embedded("quant_linear")?;
         let _ = self.module.set(loaded);
         Ok(self.module.get().expect("just initialized"))
+    }
+
+    unsafe fn try_mma16_pair(
+        &self,
+        stream: &Stream,
+        first: (&LinearWeights, DevicePtr),
+        second: (&LinearWeights, DevicePtr),
+        x: DevicePtr,
+        tokens: usize,
+    ) -> Result<bool> {
+        let k = first.0.in_features as u32;
+        let m = tokens as u32;
+        let threads = mma_threads(first.0.out_features as u32, k);
+        if !(9..=16).contains(&tokens) || k < 512 || k % 32 != 0 {
+            return Ok(false);
+        }
+        for (weight, _) in [first, second] {
+            let n = weight.out_features as u32;
+            if weight.layout != LinearLayout::Nvfp4TilePlanes
+                || weight.in_features != first.0.in_features
+                || n < 128
+                || n % 16 != 0
+                || mma_threads(n, k) != threads
+                || (self.residual.is_some() && ResidualFp4::supports(weight, tokens))
+            {
+                return Ok(false);
+            }
+        }
+        let Ok(function) = self.module()?.function(c"ion_nvfp4_tile_mma16_planes_pair") else {
+            return Ok(false);
+        };
+        let first = Nvfp4Projection::new(first.0, first.1);
+        let second = Nvfp4Projection::new(second.0, second.1);
+        let mut params = [
+            (&raw const first).cast_mut().cast::<c_void>(),
+            (&raw const second).cast_mut().cast(),
+            (&raw const x.0).cast_mut().cast(),
+            (&raw const m).cast_mut().cast(),
+            (&raw const k).cast_mut().cast(),
+        ];
+        let config = LaunchConfig {
+            grid: [first.outputs / 16 + second.outputs / 16, 1, 1],
+            block: [threads, 1, 1],
+            shared_mem_bytes: threads * 32,
+        };
+        unsafe { function.launch(stream, config, &mut params)? };
+        Ok(true)
     }
 
     fn prefill_gemm(&self) -> Option<&DequantGemm> {
@@ -412,15 +501,7 @@ impl LinearBackend for Nvfp4Gemv {
                 }
             };
             if let Ok(tensor_core) = module.function(fn_name) {
-                let threads = if k < 1024 {
-                    128
-                } else if n >= 65536 {
-                    256
-                } else if n >= 4096 {
-                    64
-                } else {
-                    512
-                };
+                let threads = mma_threads(n, k);
                 let cfg = LaunchConfig {
                     grid: [n / 16, if use_m16 { 1 } else { m.div_ceil(8) }, 1],
                     block: [threads, 1, 1],
@@ -458,10 +539,57 @@ impl LinearBackend for Nvfp4Gemv {
         {
             return unsafe { residual.forward_pair(stream, w1, y1, w2, y2, x, tokens) };
         }
+        if unsafe { self.try_mma16_pair(stream, (w1, y1), (w2, y2), x, tokens)? } {
+            return Ok(());
+        }
         unsafe {
             self.forward(stream, w1, x, y1, tokens)?;
             self.forward(stream, w2, x, y2, tokens)
         }
+    }
+
+    unsafe fn try_forward_with_moe_route(
+        &self,
+        stream: &Stream,
+        weights: &LinearWeights,
+        x: DevicePtr,
+        y: DevicePtr,
+        route: &crate::ops::MoeRouteArgs,
+    ) -> Result<bool> {
+        if route.tokens != 16
+            || route.num_experts > 256
+            || route.threshold > 0.0
+            || weights.layout != LinearLayout::Nvfp4TilePlanes
+            || weights.in_features != 2048
+            || weights.out_features != 1024
+        {
+            return Ok(false);
+        }
+        let Ok(function) = self.module()?.function(c"ion_nvfp4_mma16_moe_route") else {
+            return Ok(false);
+        };
+        let projection = Nvfp4Projection::new(weights, y);
+        let mut params = [
+            (&raw const projection).cast_mut().cast::<c_void>(),
+            (&raw const x.0).cast_mut().cast(),
+            (&raw const route.router_logits.0).cast_mut().cast(),
+            (&raw const route.topk_ids.0).cast_mut().cast(),
+            (&raw const route.topk_weights.0).cast_mut().cast(),
+            (&raw const route.num_experts).cast_mut().cast(),
+            (&raw const route.topk).cast_mut().cast(),
+        ];
+        unsafe {
+            function.launch(
+                stream,
+                LaunchConfig {
+                    grid: [projection.outputs / 16 + route.tokens, 1, 1],
+                    block: [512, 1, 1],
+                    shared_mem_bytes: 512 * 32,
+                },
+                &mut params,
+            )?;
+        }
+        Ok(true)
     }
 
     unsafe fn forward_triple(
@@ -484,6 +612,15 @@ impl LinearBackend for Nvfp4Gemv {
             && ResidualFp4::supports(w3, tokens)
         {
             return unsafe { residual.forward_triple(stream, w1, y1, w2, y2, w3, y3, x, tokens) };
+        }
+        if self.residual.is_some()
+            && ResidualFp4::supports(w1, tokens)
+            && !ResidualFp4::supports(w2, tokens)
+        {
+            unsafe {
+                self.forward(stream, w1, x, y1, tokens)?;
+                return self.forward_pair(stream, w2, y2, w3, y3, x, tokens);
+            }
         }
         unsafe {
             self.forward_pair(stream, w1, y1, w2, y2, x, tokens)?;

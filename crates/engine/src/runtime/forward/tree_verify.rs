@@ -918,49 +918,6 @@ impl Qwen4Runtime {
                             self.scratch.x_norm.device_ptr(),
                             n,
                         )?;
-                        if w.has_q_gate {
-                            self.ops.split_q_gate(
-                                &self.stream,
-                                self.scratch.q_gate_raw.device_ptr(),
-                                self.scratch.q.device_ptr(),
-                                self.scratch.q_gate.device_ptr(),
-                                n_u32,
-                                *q_heads,
-                                *head_dim,
-                            )?;
-                        }
-                        self.ops.head_rmsnorm_rope_tree(
-                            &self.stream,
-                            HeadNormRopeArgs {
-                                x: self.scratch.q.device_ptr(),
-                                weight: w.q_norm,
-                                pos_ptr,
-                                tokens: n_u32,
-                                start_pos: base_pos as u32,
-                                heads: *q_heads,
-                                head_dim: *head_dim,
-                                rope_dim: *rope_dim,
-                                eps: self.config.rms_norm_eps,
-                                rope_theta: self.config.rope_theta as f32,
-                            },
-                            node_depths_ptr,
-                        )?;
-                        self.ops.head_rmsnorm_rope_tree(
-                            &self.stream,
-                            HeadNormRopeArgs {
-                                x: tree_kv.k.device_ptr(),
-                                weight: w.k_norm,
-                                pos_ptr,
-                                tokens: n_u32,
-                                start_pos: base_pos as u32,
-                                heads: *kv_heads,
-                                head_dim: *head_dim,
-                                rope_dim: *rope_dim,
-                                eps: self.config.rms_norm_eps,
-                                rope_theta: self.config.rope_theta as f32,
-                            },
-                            node_depths_ptr,
-                        )?;
                         self.linear.forward_pair(
                             &self.stream,
                             &w.index_q_proj,
@@ -970,24 +927,49 @@ impl Qwen4Runtime {
                             self.scratch.x_norm.device_ptr(),
                             n,
                         )?;
-                        if let Some(iqn) = w.idx_q_norm {
-                            self.ops.head_rmsnorm_rope_tree(
-                                &self.stream,
-                                HeadNormRopeArgs {
-                                    x: self.scratch.idx_q.device_ptr(),
-                                    weight: iqn,
-                                    pos_ptr,
-                                    tokens: n_u32,
-                                    start_pos: base_pos as u32,
-                                    heads: indexer.heads,
-                                    head_dim: indexer.head_dim,
-                                    rope_dim: (*rope_dim).min(indexer.head_dim),
-                                    eps: self.config.rms_norm_eps,
-                                    rope_theta: self.config.rope_theta as f32,
-                                },
-                                node_depths_ptr,
-                            )?;
-                        }
+                        let norm = |x, weight, heads, head_dim, rope_dim| HeadNormRopeArgs {
+                            x,
+                            weight,
+                            pos_ptr,
+                            tokens: n_u32,
+                            start_pos: base_pos as u32,
+                            heads,
+                            head_dim,
+                            rope_dim,
+                            eps: self.config.rms_norm_eps,
+                            rope_theta: self.config.rope_theta as f32,
+                        };
+                        let q_gate = w
+                            .has_q_gate
+                            .then(|| (q_dst, self.scratch.q_gate.device_ptr()));
+                        self.ops.qsa_tree_head_norm(
+                            &self.stream,
+                            norm(
+                                self.scratch.q.device_ptr(),
+                                w.q_norm,
+                                *q_heads,
+                                *head_dim,
+                                *rope_dim,
+                            ),
+                            norm(
+                                tree_kv.k.device_ptr(),
+                                w.k_norm,
+                                *kv_heads,
+                                *head_dim,
+                                *rope_dim,
+                            ),
+                            w.idx_q_norm.map(|weight| {
+                                norm(
+                                    self.scratch.idx_q.device_ptr(),
+                                    weight,
+                                    indexer.heads,
+                                    indexer.head_dim,
+                                    (*rope_dim).min(indexer.head_dim),
+                                )
+                            }),
+                            node_depths_ptr,
+                            q_gate,
+                        )?;
                         if kv_layer.compressed_block_size > 0 {
                             self.ops.qsa_index_topk_compressed_tree(
                                 &self.stream,

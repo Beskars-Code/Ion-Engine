@@ -4,11 +4,14 @@ use ion_hal::{DevicePtr, Stream};
 use ion_kernels::linear::{
     LinearBackend, LinearWeights, SharedDequantGemm, WeightFormat, backend_for_shared,
 };
+use ion_kernels::ops::MoeRouteArgs;
 
 use crate::error::Result;
 
+type Backends = HashMap<WeightFormat, Box<dyn LinearBackend>>;
+
 pub(super) struct LinearDispatcher {
-    backends: std::cell::RefCell<HashMap<WeightFormat, Box<dyn LinearBackend>>>,
+    backends: std::cell::RefCell<Backends>,
     pub(super) shared_gemm: SharedDequantGemm,
     autotune:
         std::cell::RefCell<Option<(ion_hal::DeviceProfile, ion_kernels::autotune::AutotuneCache)>>,
@@ -41,6 +44,22 @@ impl LinearDispatcher {
         }
     }
 
+    fn backend<'a>(
+        &self,
+        map: &'a mut Backends,
+        format: WeightFormat,
+    ) -> Result<&'a dyn LinearBackend> {
+        if let std::collections::hash_map::Entry::Vacant(slot) = map.entry(format) {
+            let backend = backend_for_shared(format, &self.shared_gemm);
+            backend.warmup()?;
+            if let Some((dev, cache)) = self.autotune.borrow().as_ref() {
+                backend.configure_autotune(dev, cache);
+            }
+            slot.insert(backend);
+        }
+        Ok(map.get(&format).expect("inserted above").as_ref())
+    }
+
     pub(super) unsafe fn forward(
         &self,
         stream: &Stream,
@@ -50,17 +69,22 @@ impl LinearDispatcher {
         tokens: usize,
     ) -> Result<()> {
         let mut map = self.backends.borrow_mut();
-        if let std::collections::hash_map::Entry::Vacant(slot) = map.entry(weights.format) {
-            let backend = backend_for_shared(weights.format, &self.shared_gemm);
-            backend.warmup()?;
-            if let Some((dev, cache)) = self.autotune.borrow().as_ref() {
-                backend.configure_autotune(dev, cache);
-            }
-            slot.insert(backend);
-        }
-        let backend = map.get(&weights.format).expect("inserted above");
+        let backend = self.backend(&mut map, weights.format)?;
         unsafe { backend.forward(stream, weights, x, y, tokens)? };
         Ok(())
+    }
+
+    pub(super) unsafe fn try_forward_with_moe_route(
+        &self,
+        stream: &Stream,
+        weights: &LinearWeights,
+        x: DevicePtr,
+        y: DevicePtr,
+        route: &MoeRouteArgs,
+    ) -> Result<bool> {
+        let mut map = self.backends.borrow_mut();
+        let backend = self.backend(&mut map, weights.format)?;
+        unsafe { Ok(backend.try_forward_with_moe_route(stream, weights, x, y, route)?) }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -93,15 +117,7 @@ impl LinearDispatcher {
         if w1.format != w2.format {
             let handled = {
                 let mut map = self.backends.borrow_mut();
-                if let std::collections::hash_map::Entry::Vacant(slot) = map.entry(w1.format) {
-                    let backend = backend_for_shared(w1.format, &self.shared_gemm);
-                    backend.warmup()?;
-                    if let Some((dev, cache)) = self.autotune.borrow().as_ref() {
-                        backend.configure_autotune(dev, cache);
-                    }
-                    slot.insert(backend);
-                }
-                let backend = map.get(&w1.format).expect("inserted above");
+                let backend = self.backend(&mut map, w1.format)?;
                 unsafe {
                     backend.try_forward_mixed_pair(
                         stream,
@@ -125,15 +141,7 @@ impl LinearDispatcher {
             return Ok(false);
         }
         let mut map = self.backends.borrow_mut();
-        if let std::collections::hash_map::Entry::Vacant(slot) = map.entry(w1.format) {
-            let backend = backend_for_shared(w1.format, &self.shared_gemm);
-            backend.warmup()?;
-            if let Some((dev, cache)) = self.autotune.borrow().as_ref() {
-                backend.configure_autotune(dev, cache);
-            }
-            slot.insert(backend);
-        }
-        let backend = map.get(&w1.format).expect("inserted above");
+        let backend = self.backend(&mut map, w1.format)?;
         unsafe { backend.forward_pair(stream, w1, y1, w2, y2, x, tokens)? };
         Ok(false)
     }
@@ -158,15 +166,7 @@ impl LinearDispatcher {
             }
         }
         let mut map = self.backends.borrow_mut();
-        if let std::collections::hash_map::Entry::Vacant(slot) = map.entry(w1.format) {
-            let backend = backend_for_shared(w1.format, &self.shared_gemm);
-            backend.warmup()?;
-            if let Some((dev, cache)) = self.autotune.borrow().as_ref() {
-                backend.configure_autotune(dev, cache);
-            }
-            slot.insert(backend);
-        }
-        let backend = map.get(&w1.format).expect("inserted above");
+        let backend = self.backend(&mut map, w1.format)?;
         unsafe { backend.forward_triple(stream, w1, y1, w2, y2, w3, y3, x, tokens)? };
         Ok(())
     }

@@ -209,6 +209,17 @@ pub trait LinearBackend {
         Ok(false)
     }
 
+    unsafe fn try_forward_with_moe_route(
+        &self,
+        _stream: &Stream,
+        _weights: &LinearWeights,
+        _x: DevicePtr,
+        _y: DevicePtr,
+        _route: &crate::ops::MoeRouteArgs,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     #[allow(clippy::too_many_arguments)]
     unsafe fn forward_triple(
         &self,

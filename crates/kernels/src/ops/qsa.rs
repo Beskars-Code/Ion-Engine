@@ -56,6 +56,32 @@ pub struct HeadNormRopeArgs {
     pub rope_theta: f32,
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct QsaTreeHead {
+    x: u64,
+    weight: u64,
+    heads: u32,
+    head_dim: u32,
+    rope_dim: u32,
+    threads: u32,
+}
+
+const _: () = assert!(size_of::<QsaTreeHead>() == 32);
+
+impl From<&HeadNormRopeArgs> for QsaTreeHead {
+    fn from(args: &HeadNormRopeArgs) -> Self {
+        Self {
+            x: args.x.0,
+            weight: args.weight.0,
+            heads: args.heads,
+            head_dim: args.head_dim,
+            rope_dim: args.rope_dim,
+            threads: reduction_block(args.head_dim),
+        }
+    }
+}
+
 pub struct KvAppendArgs {
     pub k_in: DevicePtr,
     pub v_in: DevicePtr,
@@ -307,57 +333,47 @@ impl KernelOps {
         Ok(())
     }
 
-    pub unsafe fn head_rmsnorm_rope_tree(
+    pub unsafe fn qsa_tree_head_norm(
         &self,
         stream: &Stream,
-        args: HeadNormRopeArgs,
+        q: HeadNormRopeArgs,
+        k: HeadNormRopeArgs,
+        index_q: Option<HeadNormRopeArgs>,
         node_depths: DevicePtr,
+        q_gate: Option<(DevicePtr, DevicePtr)>,
     ) -> Result<()> {
-        let func = self.qsa.function(c"ion_head_rmsnorm_rope_tree")?;
-        let block = reduction_block(args.head_dim);
-        let smem = (args.head_dim + block) * size_of::<f32>() as u32;
-        let (mut x, mut weight, mut pos_ptr, mut depths) = (
-            args.x.0,
-            args.weight.0,
-            args.pos_ptr.map_or(0u64, |p| p.0),
-            node_depths.0,
-        );
-        let (
-            mut tokens,
-            mut start_pos,
-            mut heads,
-            mut head_dim,
-            mut rope_dim,
-            mut eps,
-            mut rope_theta,
-        ) = (
-            args.tokens,
-            args.start_pos,
-            args.heads,
-            args.head_dim,
-            args.rope_dim,
-            args.eps,
-            args.rope_theta,
-        );
+        let query = QsaTreeHead::from(&q);
+        let key = QsaTreeHead::from(&k);
+        let index = index_q
+            .as_ref()
+            .map_or_else(QsaTreeHead::default, QsaTreeHead::from);
+        let (packed, gate) = q_gate.map_or((0, 0), |(src, dst)| (src.0, dst.0));
+        let pos_ptr = q.pos_ptr.map_or(0, |p| p.0);
+        let threads = query.threads.max(key.threads).max(index.threads);
+        let width = query.head_dim.max(key.head_dim).max(index.head_dim);
         let mut params = [
-            (&raw mut x).cast::<c_void>(),
-            (&raw mut weight).cast::<c_void>(),
-            (&raw mut pos_ptr).cast::<c_void>(),
-            (&raw mut depths).cast::<c_void>(),
-            (&raw mut tokens).cast::<c_void>(),
-            (&raw mut start_pos).cast::<c_void>(),
-            (&raw mut heads).cast::<c_void>(),
-            (&raw mut head_dim).cast::<c_void>(),
-            (&raw mut rope_dim).cast::<c_void>(),
-            (&raw mut eps).cast::<c_void>(),
-            (&raw mut rope_theta).cast::<c_void>(),
+            (&raw const query).cast_mut().cast::<c_void>(),
+            (&raw const key).cast_mut().cast(),
+            (&raw const index).cast_mut().cast(),
+            (&raw const packed).cast_mut().cast(),
+            (&raw const gate).cast_mut().cast(),
+            (&raw const pos_ptr).cast_mut().cast(),
+            (&raw const node_depths.0).cast_mut().cast(),
+            (&raw const q.start_pos).cast_mut().cast(),
+            (&raw const q.eps).cast_mut().cast(),
+            (&raw const q.rope_theta).cast_mut().cast(),
         ];
-        let cfg = LaunchConfig {
-            grid: [tokens, heads, 1],
-            block: [block, 1, 1],
-            shared_mem_bytes: smem,
-        };
-        unsafe { func.launch(stream, cfg, &mut params)? };
+        unsafe {
+            self.qsa.function(c"ion_qsa_tree_head_norm")?.launch(
+                stream,
+                LaunchConfig {
+                    grid: [q.tokens, query.heads + key.heads + index.heads, 1],
+                    block: [threads, 1, 1],
+                    shared_mem_bytes: (width + threads) * size_of::<f32>() as u32,
+                },
+                &mut params,
+            )?;
+        }
         Ok(())
     }
 

@@ -11,7 +11,7 @@ mod sample;
 mod speculative;
 mod vision;
 mod w3;
-pub use w3::{W3CompactTiles, w3_workspace_bytes};
+pub use w3::w3_workspace_bytes;
 
 pub use deltanet::{GdnCommitLayer, GdnConvArgs, GdnDecodeArgs, GdnRecurrenceArgs};
 pub use dflash::{DflashScalar, DflashTreeParams};

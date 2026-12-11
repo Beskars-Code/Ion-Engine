@@ -157,7 +157,7 @@ extern "C" __global__ void ion_dflash_embed(
 }
 
 extern "C" __global__ void ion_dflash_conv(
-    const bf16* x, const bf16* coeffs, const bf16* base, bf16* out, uint32_t side
+    const bf16* x, const bf16* coeffs, const bf16* base, bf16* out, uint32_t side, uint32_t add
 ) {
     const int row = blockIdx.x, d = blockIdx.y * blockDim.x + threadIdx.x;
     constexpr int groups = width / 16;
@@ -169,7 +169,10 @@ extern "C" __global__ void ion_dflash_conv(
         value = fmaf(__bfloat162float(weights[width]) + __bfloat162float(delta[groups]),
                      __bfloat162float(x[(row - 1) * width + d]), value);
     }
-    out[row * width + d] = __float2bfloat16_rn(value);
+    const int index = row * width + d;
+    const bf16 convolved = __float2bfloat16_rn(value);
+    out[index] = add ? __float2bfloat16_rn(
+        __bfloat162float(out[index]) + __bfloat162float(convolved)) : convolved;
 }
 
 extern "C" __global__ void ion_dflash_ctx_store(

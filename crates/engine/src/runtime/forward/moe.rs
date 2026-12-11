@@ -41,8 +41,18 @@ pub(super) fn run_moe_ffn(
         } => (threshold, min_experts),
     };
     let adaptive_routes = routed_experts <= 256 && route_threshold > 0.0;
+    let route = MoeRouteArgs {
+        router_logits: scratch.router_logits.device_ptr(),
+        topk_ids: scratch.topk_ids.device_ptr(),
+        topk_weights: scratch.topk_weights.device_ptr(),
+        tokens: t_u32,
+        num_experts: routed_experts,
+        topk: active_experts,
+        threshold: route_threshold,
+        min_experts: route_min_experts,
+    };
 
-    unsafe {
+    let shared_gate_up_ready = unsafe {
         if let Some(shared) = &moe.shared {
             linear.forward_pair(
                 stream,
@@ -62,20 +72,25 @@ pub(super) fn run_moe_ffn(
                 t,
             )?;
         }
-        ops.moe_route_topk(
-            stream,
-            MoeRouteArgs {
-                router_logits: scratch.router_logits.device_ptr(),
-                topk_ids: scratch.topk_ids.device_ptr(),
-                topk_weights: scratch.topk_weights.device_ptr(),
-                tokens: t_u32,
-                num_experts: routed_experts,
-                topk: active_experts,
-                threshold: route_threshold,
-                min_experts: route_min_experts,
-            },
-        )?;
-    }
+        let grouped = if verify
+            && t == 16
+            && let Some(shared) = &moe.shared
+        {
+            linear.try_forward_with_moe_route(
+                stream,
+                &shared.gate_up,
+                scratch.x_norm.device_ptr(),
+                scratch.shared_gu.device_ptr(),
+                &route,
+            )?
+        } else {
+            false
+        };
+        if !grouped {
+            ops.moe_route_topk(stream, route)?;
+        }
+        grouped
+    };
 
     let tile_shape = t >= 4 && routed_experts <= 512 && !(verify && t <= 16);
     let w3_tiled_max = if tile_shape
@@ -117,13 +132,15 @@ pub(super) fn run_moe_ffn(
 
     let has_shared = if let Some(shared) = &moe.shared {
         unsafe {
-            linear.forward(
-                stream,
-                &shared.gate_up,
-                scratch.x_norm.device_ptr(),
-                scratch.shared_gu.device_ptr(),
-                t,
-            )?;
+            if !shared_gate_up_ready {
+                linear.forward(
+                    stream,
+                    &shared.gate_up,
+                    scratch.x_norm.device_ptr(),
+                    scratch.shared_gu.device_ptr(),
+                    t,
+                )?;
+            }
             ops.swiglu(
                 stream,
                 scratch.shared_gu.device_ptr(),
@@ -360,20 +377,6 @@ pub(super) fn run_moe_ffn(
                     && expert_inter == 512
                     && ops.has_w3_fp4()
                 {
-                    ops.moe_build_expert_tiles_m16(
-                        stream,
-                        MoeBuildTilesArgs {
-                            topk_ids: scratch.topk_ids.device_ptr(),
-                            sorted_routes: scratch.moe_sorted_routes.device_ptr(),
-                            tile_experts: scratch.moe_tile_experts.device_ptr(),
-                            tile_starts: scratch.moe_tile_starts.device_ptr(),
-                            tile_lens: scratch.moe_tile_lens.device_ptr(),
-                            tile_count: scratch.moe_tile_count.device_ptr(),
-                            out_expert_counts: None,
-                            total_items,
-                            num_experts: routed_experts,
-                        },
-                    )?;
                     if adaptive_routes {
                         scratch
                             .logits
@@ -384,12 +387,16 @@ pub(super) fn run_moe_ffn(
                         stream,
                         gate_up,
                         down,
-                        ion_kernels::ops::W3CompactTiles {
+                        MoeBuildTilesArgs {
+                            topk_ids: scratch.topk_ids.device_ptr(),
                             sorted_routes: scratch.moe_sorted_routes.device_ptr(),
                             tile_experts: scratch.moe_tile_experts.device_ptr(),
                             tile_starts: scratch.moe_tile_starts.device_ptr(),
                             tile_lens: scratch.moe_tile_lens.device_ptr(),
                             tile_count: scratch.moe_tile_count.device_ptr(),
+                            out_expert_counts: None,
+                            total_items,
+                            num_experts: routed_experts,
                         },
                         &scratch.logits,
                     )?;

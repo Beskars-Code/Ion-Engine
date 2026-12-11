@@ -112,7 +112,7 @@ extern "C" __global__ void ion_pack_a4r(PACK_ARGS) {
     pack_impl<true>(x, values, scales, tensor, m, k);
 }
 
-extern "C" __global__ void ion_pack_a4r_h2048(PACK_ARGS) {
+static __device__ __forceinline__ void pack_a4r_h2048(PACK_ARGS) {
     __shared__ float smem[2048];
     __shared__ float warp_max[8];
     const unsigned row = blockIdx.x, t = threadIdx.x, lane = t & 31u, group = t >> 5;
@@ -168,6 +168,10 @@ extern "C" __global__ void ion_pack_a4r_h2048(PACK_ARGS) {
                 scales[pass * static_cast<size_t>(m) * (2048u / 16u) + (i >> 3)] = sb;
         }
     }
+}
+
+extern "C" __global__ void ion_pack_a4r_h2048(PACK_ARGS) {
+    pack_a4r_h2048(x, values, scales, tensor, m, k);
 }
 
 static __device__ __forceinline__ void dot(float (&sum)[4], unsigned a0, unsigned a1, unsigned a2,
