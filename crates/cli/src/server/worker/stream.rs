@@ -5,8 +5,8 @@ use ion_engine::SequenceId;
 use tokio::runtime::Handle;
 use tokio::sync::{OwnedSemaphorePermit, mpsc};
 
-use super::StreamEvent;
 use super::engine::WorkerState;
+use super::{StreamDelta, StreamEvent};
 use crate::server::metrics::ServerMetrics;
 use crate::server::telemetry::RequestRecord;
 
@@ -60,10 +60,6 @@ impl LiveJob {
         self.disconnected || self.event_tx.is_closed()
     }
 
-    fn send_nonblocking(&mut self, ev: StreamEvent) {
-        self.send_event(ev, false);
-    }
-
     pub(super) fn send_terminal(&mut self, ev: StreamEvent) {
         self.send_event(ev, true);
     }
@@ -107,26 +103,28 @@ impl LiveJob {
         }
     }
 
+    fn finish_text(&mut self) -> String {
+        if !self.pending_utf8.is_empty() {
+            self.holdback
+                .push_str(&String::from_utf8_lossy(&self.pending_utf8));
+            self.pending_utf8.clear();
+        }
+        if let Some(pos) = find_earliest_stop(&self.holdback, &self.stop_strings) {
+            self.finish_reason = Some("stop");
+            self.holdback.truncate(pos);
+        }
+        std::mem::take(&mut self.holdback)
+    }
+
     pub(super) fn finish(
         mut self,
         state: &WorkerState,
         metrics: &ServerMetrics,
         io_runtime: &Handle,
     ) {
-        let mut finish_reason = self.finish_reason.unwrap_or("length");
-        if !self.pending_utf8.is_empty() {
-            self.holdback
-                .push_str(&String::from_utf8_lossy(&self.pending_utf8));
-        }
-        let final_text = match find_earliest_stop(&self.holdback, &self.stop_strings) {
-            Some(pos) => {
-                finish_reason = "stop";
-                self.holdback[..pos].to_owned()
-            }
-            None => std::mem::take(&mut self.holdback),
-        };
+        let final_text = self.finish_text();
         if !final_text.is_empty() {
-            self.send_terminal(StreamEvent::Delta(final_text));
+            self.send_terminal(StreamEvent::Delta(StreamDelta::Text(final_text)));
         }
         let now = Instant::now();
         let first_at = self.first_token_at.unwrap_or(now);
@@ -151,7 +149,7 @@ impl LiveJob {
             prompt_tokens: prompt_len,
             cached_prompt_tokens,
             completion_tokens: generated,
-            finish_reason,
+            finish_reason: self.finish_reason.unwrap_or("length"),
         });
         self.drain(io_runtime);
         metrics.request_finished(
@@ -214,52 +212,79 @@ pub(super) fn dispatch_emitted_tokens(
         if job.first_token_at.is_none() {
             job.first_token_at = Some(Instant::now());
         }
-        for &tok in emitted {
-            if state.eos_tokens.contains(&tok) {
-                job.finish_reason = Some("stop");
-                break;
+        let previous_count = job.generated;
+        let remaining = (job.max_new_tokens - job.generated) as usize;
+        let allowed = &emitted[..emitted.len().min(remaining)];
+        let eos = allowed
+            .iter()
+            .position(|tok| state.eos_tokens.contains(tok));
+        let tokens = &allowed[..eos.unwrap_or(allowed.len())];
+        let limit = eos.map_or_else(
+            || (tokens.len() == remaining).then_some("length"),
+            |_| Some("stop"),
+        );
+        if job.stop_strings.is_empty() {
+            job.generated += tokens.len() as u32;
+            job.finish_reason = limit;
+            let flush = limit.is_some();
+            if !tokens.is_empty() || flush {
+                job.send_event(
+                    StreamEvent::Delta(StreamDelta::Tokens {
+                        ids: tokens.to_vec(),
+                        flush,
+                    }),
+                    flush,
+                );
             }
-            job.generated += 1;
-            state.recorder.tokens_decoded(1);
-            let skip_special = !state.preserve_special_tokens.contains(&tok);
-            let piece =
-                state
-                    .tokenizer
-                    .decode_stream_step(&mut job.pending_utf8, tok, skip_special);
-            match push_with_stop_holdback(&mut job.holdback, &piece, &job.stop_strings) {
-                HoldbackAction::Emit(out) => {
-                    let hit_limit = job.generated >= job.max_new_tokens;
-                    if !out.is_empty() {
-                        if hit_limit {
-                            job.send_terminal(StreamEvent::Delta(out));
-                        } else {
-                            job.send_nonblocking(StreamEvent::Delta(out));
-                        }
-                    }
-                    if job.disconnected {
-                        break;
-                    }
-                }
-                HoldbackAction::Stopped(before_stop) => {
-                    if !before_stop.is_empty() {
-                        job.send_terminal(StreamEvent::Delta(before_stop));
-                    }
-                    job.holdback.clear();
-                    job.pending_utf8.clear();
-                    job.finish_reason = Some("stop");
-                    break;
-                }
-            }
-            if job.generated >= job.max_new_tokens {
-                job.finish_reason = Some("length");
-                break;
+        } else {
+            let text = decode_until_stop(state, job, tokens, limit);
+            if !text.is_empty() {
+                job.send_event(
+                    StreamEvent::Delta(StreamDelta::Text(text)),
+                    job.finish_reason.is_some(),
+                );
             }
         }
+        state
+            .recorder
+            .tokens_decoded(u64::from(job.generated - previous_count));
         if job.is_disconnected() || job.finish_reason.is_some() {
             to_close.push(*id);
         }
     }
     to_close
+}
+
+fn decode_until_stop(
+    state: &WorkerState,
+    job: &mut LiveJob,
+    tokens: &[u32],
+    limit: Option<&'static str>,
+) -> String {
+    let mut text = String::new();
+    for &token in tokens {
+        job.generated += 1;
+        let piece = state.tokenizer.decode_stream_step(
+            &mut job.pending_utf8,
+            token,
+            !state.preserve_special_tokens.contains(&token),
+        );
+        match push_with_stop_holdback(&mut job.holdback, &piece, &job.stop_strings) {
+            HoldbackAction::Emit(out) => text.push_str(&out),
+            HoldbackAction::Stopped(before_stop) => {
+                text.push_str(&before_stop);
+                job.holdback.clear();
+                job.pending_utf8.clear();
+                job.finish_reason = Some("stop");
+                return text;
+            }
+        }
+    }
+    job.finish_reason = limit;
+    if limit.is_some() {
+        text.push_str(&job.finish_text());
+    }
+    text
 }
 
 enum HoldbackAction {

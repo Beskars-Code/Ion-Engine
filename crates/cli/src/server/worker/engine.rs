@@ -23,9 +23,11 @@ use crate::session::Session;
 const DEFAULT_PREFILL_CHUNK_BUDGET: usize = 256;
 const SINGLE_SEQUENCE_PREFILL_CHUNK_BUDGET: usize = 512;
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
+const STATUS_INTERVAL: Duration = Duration::from_millis(100);
 
 pub(super) struct WorkerStartup {
     pub(super) tokenizer: Arc<Tokenizer>,
+    pub(super) preserve_special_tokens: Arc<[u32]>,
     pub(super) max_context: usize,
     pub(super) total_kv_blocks: usize,
     pub(super) status: Arc<RwLock<ServerStatusSnapshot>>,
@@ -37,7 +39,7 @@ pub(super) struct WorkerState {
     pub(super) cache: PagedHybridCache,
     pub(super) tokenizer: Arc<Tokenizer>,
     pub(super) eos_tokens: Vec<u32>,
-    pub(super) preserve_special_tokens: Vec<u32>,
+    pub(super) preserve_special_tokens: Arc<[u32]>,
     max_context: usize,
     total_kv_blocks: usize,
     status: Arc<RwLock<ServerStatusSnapshot>>,
@@ -140,7 +142,7 @@ pub(super) fn init_worker(
         cache,
         tokenizer,
         eos_tokens,
-        preserve_special_tokens,
+        preserve_special_tokens: preserve_special_tokens.into(),
         max_context,
         total_kv_blocks,
         status: Arc::new(RwLock::new(initial_status)),
@@ -215,6 +217,7 @@ pub(super) fn run_worker_thread(
     if ready_tx
         .send(Ok(WorkerStartup {
             tokenizer: Arc::clone(&state.tokenizer),
+            preserve_special_tokens: Arc::clone(&state.preserve_special_tokens),
             max_context: state.max_context,
             total_kv_blocks: state.total_kv_blocks,
             status: Arc::clone(&state.status),
@@ -227,6 +230,8 @@ pub(super) fn run_worker_thread(
     let mut next_seq_id = 1;
     let mut live_jobs = HashMap::new();
     let mut shutdown_started = None;
+    let mut last_status_at = Instant::now();
+    let mut last_active_count = 0;
 
     loop {
         if live_jobs.is_empty() {
@@ -292,7 +297,12 @@ pub(super) fn run_worker_thread(
                 "unable to reserve KV cache for request".to_owned(),
             );
         }
-        sync_telemetry(&state, &metrics);
+        let active_count = state.scheduler.active_count();
+        if active_count != last_active_count || last_status_at.elapsed() >= STATUS_INTERVAL {
+            sync_telemetry(&state, &metrics);
+            last_active_count = active_count;
+            last_status_at = Instant::now();
+        }
     }
 }
 

@@ -81,8 +81,13 @@ pub struct ServerStatusSnapshot {
     pub spec_emitted_tokens: u64,
 }
 
+pub enum StreamDelta {
+    Text(String),
+    Tokens { ids: Vec<u32>, flush: bool },
+}
+
 pub enum StreamEvent {
-    Delta(String),
+    Delta(StreamDelta),
     Finished {
         prompt_tokens: u32,
         cached_prompt_tokens: u32,
@@ -90,6 +95,40 @@ pub enum StreamEvent {
         finish_reason: &'static str,
     },
     Failed(String),
+}
+
+pub struct StreamReceiver {
+    rx: mpsc::Receiver<StreamEvent>,
+    tokenizer: Arc<Tokenizer>,
+    preserve_special_tokens: Arc<[u32]>,
+    pending_utf8: Vec<u8>,
+}
+
+impl StreamReceiver {
+    pub async fn recv(&mut self) -> Option<StreamEvent> {
+        self.rx.recv().await
+    }
+
+    pub fn decode(&mut self, delta: StreamDelta) -> String {
+        match delta {
+            StreamDelta::Text(text) => text,
+            StreamDelta::Tokens { ids, flush } => {
+                let mut text = String::new();
+                for id in ids {
+                    text.push_str(&self.tokenizer.decode_stream_step(
+                        &mut self.pending_utf8,
+                        id,
+                        !self.preserve_special_tokens.contains(&id),
+                    ));
+                }
+                if flush {
+                    text.push_str(&String::from_utf8_lossy(&self.pending_utf8));
+                    self.pending_utf8.clear();
+                }
+                text
+            }
+        }
+    }
 }
 
 pub struct GenerationJob {
@@ -128,6 +167,7 @@ pub struct WorkerHandle {
     permits: Arc<Semaphore>,
     pub tokenizer: Arc<Tokenizer>,
     chat_prompt: Arc<Mutex<Option<Arc<ChatPrompt>>>>,
+    preserve_special_tokens: Arc<[u32]>,
     pub model_id: String,
     pub max_context: usize,
     total_kv_blocks: usize,
@@ -169,6 +209,7 @@ impl WorkerHandle {
             permits,
             tokenizer: startup.tokenizer,
             chat_prompt: Arc::new(Mutex::new(None)),
+            preserve_special_tokens: startup.preserve_special_tokens,
             model_id,
             max_context: startup.max_context,
             total_kv_blocks: startup.total_kv_blocks,
@@ -204,6 +245,19 @@ impl WorkerHandle {
             *self.chat_prompt.lock().expect("chat prompt lock") = Some(Arc::new(prompt));
         }
         Ok(tokens)
+    }
+
+    pub fn stream_channel(&self, capacity: usize) -> (mpsc::Sender<StreamEvent>, StreamReceiver) {
+        let (tx, rx) = mpsc::channel(capacity);
+        (
+            tx,
+            StreamReceiver {
+                rx,
+                tokenizer: Arc::clone(&self.tokenizer),
+                preserve_special_tokens: Arc::clone(&self.preserve_special_tokens),
+                pending_utf8: Vec::new(),
+            },
+        )
     }
 
     pub fn enqueue(&self, job: GenerationJob) -> Result<(), EnqueueError> {

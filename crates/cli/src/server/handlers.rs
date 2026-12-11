@@ -16,7 +16,7 @@ use super::types::{
     CompletionChunkChoice, CompletionRequest, CompletionResponse, ErrorDetail, ErrorEnvelope,
     PromptTokensDetails, Usage,
 };
-use super::worker::{EnqueueError, GenerationJob, StreamEvent, WorkerHandle};
+use super::worker::{EnqueueError, GenerationJob, StreamEvent, StreamReceiver, WorkerHandle};
 
 const DEFAULT_MAX_TOKENS: u32 = 256;
 const STREAM_BUFFER_CAPACITY: usize = 64;
@@ -65,7 +65,7 @@ pub async fn chat_completions(
 
     let sampling = build_sampling(req.temperature, req.top_p, req.top_k, req.seed);
     let stop_strings = req.stop.map_or_else(Vec::new, |s| s.into_vec());
-    let (event_tx, event_rx) = mpsc::channel(STREAM_BUFFER_CAPACITY);
+    let (event_tx, event_rx) = worker.stream_channel(STREAM_BUFFER_CAPACITY);
     if let Err(resp) = enqueue_or_error(
         &worker,
         GenerationJob {
@@ -123,7 +123,7 @@ pub async fn completions(
 
     let sampling = build_sampling(req.temperature, req.top_p, req.top_k, req.seed);
     let stop_strings = req.stop.map_or_else(Vec::new, |s| s.into_vec());
-    let (event_tx, event_rx) = mpsc::channel(STREAM_BUFFER_CAPACITY);
+    let (event_tx, event_rx) = worker.stream_channel(STREAM_BUFFER_CAPACITY);
     if let Err(resp) = enqueue_or_error(
         &worker,
         GenerationJob {
@@ -238,14 +238,14 @@ async fn collect_chat_json(
     id: String,
     created: u64,
     model: String,
-    mut rx: mpsc::Receiver<StreamEvent>,
+    mut rx: StreamReceiver,
 ) -> Response {
     let mut content = String::new();
     let mut finished = None;
 
     while let Some(ev) = rx.recv().await {
         match ev {
-            StreamEvent::Delta(piece) => content.push_str(&piece),
+            StreamEvent::Delta(delta) => content.push_str(&rx.decode(delta)),
             StreamEvent::Finished {
                 prompt_tokens,
                 cached_prompt_tokens,
@@ -304,7 +304,7 @@ fn stream_chat_sse(
     id: String,
     created: u64,
     model: String,
-    mut rx: mpsc::Receiver<StreamEvent>,
+    mut rx: StreamReceiver,
     residency_guard: OwnedRwLockReadGuard<()>,
 ) -> Response {
     let (sse_tx, sse_rx) = mpsc::channel::<Result<Event, Infallible>>(STREAM_BUFFER_CAPACITY);
@@ -321,7 +321,11 @@ fn stream_chat_sse(
                 },
             };
             match ev {
-                StreamEvent::Delta(piece) => {
+                StreamEvent::Delta(delta) => {
+                    let piece = rx.decode(delta);
+                    if piece.is_empty() {
+                        continue;
+                    }
                     let role = (!sent_role).then_some("assistant");
                     sent_role = true;
                     let chunk = ChatCompletionChunk {
@@ -414,14 +418,14 @@ async fn collect_completion_json(
     id: String,
     created: u64,
     model: String,
-    mut rx: mpsc::Receiver<StreamEvent>,
+    mut rx: StreamReceiver,
 ) -> Response {
     let mut text = String::new();
     let mut finished = None;
 
     while let Some(ev) = rx.recv().await {
         match ev {
-            StreamEvent::Delta(piece) => text.push_str(&piece),
+            StreamEvent::Delta(delta) => text.push_str(&rx.decode(delta)),
             StreamEvent::Finished {
                 prompt_tokens,
                 cached_prompt_tokens,
@@ -478,7 +482,7 @@ fn stream_completion_sse(
     id: String,
     created: u64,
     model: String,
-    mut rx: mpsc::Receiver<StreamEvent>,
+    mut rx: StreamReceiver,
     residency_guard: OwnedRwLockReadGuard<()>,
 ) -> Response {
     let (sse_tx, sse_rx) = mpsc::channel::<Result<Event, Infallible>>(STREAM_BUFFER_CAPACITY);
@@ -494,7 +498,11 @@ fn stream_completion_sse(
                 },
             };
             match ev {
-                StreamEvent::Delta(piece) => {
+                StreamEvent::Delta(delta) => {
+                    let piece = rx.decode(delta);
+                    if piece.is_empty() {
+                        continue;
+                    }
                     let chunk = CompletionChunk {
                         id: id.clone(),
                         object: "text_completion",
