@@ -6,11 +6,6 @@ use super::spec_sample;
 use crate::error::{EngineError, Result};
 use crate::scheduler::SamplingParams;
 
-/// Computes normalized temperature + top-k + top-p probabilities over `logits`,
-/// matching the CUDA sampler's exact temperature handling and ascending token-ID
-/// tie break (`crates/kernels/cuda/sample.cu`, F7).
-/// Mirrors `block_reduce_sum` in `crates/kernels/cuda/sample.cu` (`blockDim.x == 256`)
-/// so CPU stochastic verification and CUDA sampling perform identical FP32 reductions (F7).
 fn cuda_block_reduce_sum(n: usize, elem: impl Fn(usize) -> f32) -> f32 {
     let mut lanes = [0.0f32; 256];
     for (tid, lane) in lanes.iter_mut().enumerate() {
@@ -32,9 +27,6 @@ fn cuda_block_reduce_sum(n: usize, elem: impl Fn(usize) -> f32) -> f32 {
     lanes[0]
 }
 
-/// Applies temperature, ranked top-k, and nucleus top-p filtering on CPU logits,
-/// matching `crates/kernels/cuda/sample.cu` bit-for-bit (including 256-lane tree
-/// reduction order and ascending token-ID tie-breaks, F7).
 pub(crate) fn filtered_probs(logits: &[f32], params: &SamplingParams) -> Vec<f32> {
     let n = logits.len();
     if n == 0 {
@@ -163,7 +155,6 @@ pub(crate) fn filtered_probs(logits: &[f32], params: &SamplingParams) -> Vec<f32
     probs
 }
 
-/// Deterministic uniform `[0, 1)` draw from `(seed, step)` via SplitMix64.
 pub(crate) fn uniform_f32(seed: Option<u64>, step: u64) -> f32 {
     let mut x = seed
         .unwrap_or(0x9E37_79B9_7F4A_7C15)
@@ -175,7 +166,6 @@ pub(crate) fn uniform_f32(seed: Option<u64>, step: u64) -> f32 {
     ((x >> 40) as f32) / ((1u32 << 24) as f32)
 }
 
-/// Samples a token index from a normalized probability slice.
 pub(crate) fn sample_from_probs(probs: &[f32], seed: Option<u64>, step: u64) -> u32 {
     let u = uniform_f32(seed, step);
     let mut acc = 0.0f32;
@@ -193,8 +183,6 @@ pub(crate) fn sample_from_probs(probs: &[f32], seed: Option<u64>, step: u64) -> 
 }
 
 impl Qwen4Runtime {
-    /// Samples the next token from the last token row produced by the most
-    /// recent forward pass.
     pub fn sample_next(&mut self, params: &SamplingParams) -> Result<u32> {
         if self.last_logits_rows == 0 {
             return Err(EngineError::NoLogitsAvailable);
@@ -219,7 +207,6 @@ impl Qwen4Runtime {
         *draw_counter = draw_counter.wrapping_add(1);
         let seed = spec_sample::sampling_seed(params, *draw_counter);
 
-        // SAFETY: `scratch.logits` holds at least `row_idx + 1` rows of `vocab` BF16 values.
         unsafe {
             self.ops.sample_logits(
                 &self.stream,

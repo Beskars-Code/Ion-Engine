@@ -1,6 +1,3 @@
-//! Qwen Sparse Attention (QSA) kernel launchers (M0 + M2 split-K FlashDecoding
-//! and device-pointer position support for CUDA Graphs).
-
 use std::ffi::c_void;
 
 use ion_hal::{DevicePtr, LaunchConfig, Stream};
@@ -8,7 +5,6 @@ use ion_hal::{DevicePtr, LaunchConfig, Stream};
 use super::{KernelOps, reduction_block};
 use crate::error::Result;
 
-/// Per-layer quantized KV tree commit descriptor passed by value via `__grid_constant__`.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct QsaCommitQuantLayer {
@@ -33,7 +29,6 @@ pub struct QsaCommitQuantLayer {
 }
 const _: () = assert!(size_of::<QsaCommitQuantLayer>() == 120);
 
-/// Per-layer official QSA compressed indexer tree commit descriptor passed via `__grid_constant__`.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct QsaCompressIdxLayer {
@@ -100,7 +95,6 @@ pub struct KvAppendQuantArgs {
     pub kv_heads: u32,
     pub head_dim: u32,
     pub idx_dim: u32,
-    /// `1` = FP8 E4M3fn, `2` = NVFP4 E2M1 + per-16 FP8 scale.
     pub kv_mode: u32,
 }
 
@@ -118,9 +112,7 @@ pub struct QsaIndexArgs {
     pub idx_heads: u32,
     pub idx_head_dim: u32,
     pub block_size: u32,
-    /// Stride between token rows in `block_scores` (must be >= active blocks).
     pub scores_stride: u32,
-    /// Grid blocks along the block dimension (grid-stride covers all active blocks).
     pub grid_blocks: u32,
     pub topk_blocks: u32,
 }
@@ -271,8 +263,6 @@ pub struct QsaFlashDecodeArgs {
 }
 
 impl KernelOps {
-    /// # Safety
-    /// All device pointers in `args` must remain live and properly sized until `stream` finishes.
     pub unsafe fn head_rmsnorm_rope(&self, stream: &Stream, args: HeadNormRopeArgs) -> Result<()> {
         let func = self.qsa.function(c"ion_head_rmsnorm_rope")?;
         let block = reduction_block(args.head_dim);
@@ -317,10 +307,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Tree-depth RoPE variant (`pos = start_pos + node_depths[t]`).
-    ///
-    /// # Safety
-    /// Same requirements as `head_rmsnorm_rope`; `node_depths` holds `tokens` u32 depths.
     pub unsafe fn head_rmsnorm_rope_tree(
         &self,
         stream: &Stream,
@@ -375,8 +361,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// # Safety
-    /// All device pointers in `args` must remain live and sized for `start_pos + tokens` until `stream` finishes.
     pub unsafe fn kv_cache_append(&self, stream: &Stream, args: KvAppendArgs) -> Result<()> {
         let func = self.qsa.function(c"ion_kv_cache_append")?;
         let total = (args.tokens * args.kv_dim).max(args.tokens * args.idx_dim);
@@ -423,10 +407,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Quantized KV cache append for FP8 (`kv_mode=1`) and NVFP4 (`kv_mode=2`).
-    ///
-    /// # Safety
-    /// All device pointers in `args` must remain live and properly sized until `stream` finishes.
     pub unsafe fn kv_cache_append_quant(
         &self,
         stream: &Stream,
@@ -503,8 +483,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// # Safety
-    /// All device pointers in `args` must remain live and properly sized until `stream` finishes.
     pub unsafe fn qsa_index_topk(&self, stream: &Stream, args: QsaIndexArgs) -> Result<()> {
         let score_fn = self.qsa.function(c"ion_qsa_block_scores")?;
         let select_fn = self.qsa.function(c"ion_qsa_select_topk")?;
@@ -571,12 +549,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Official Qwen4 compressed-key indexer scoring (`mean -> k_layernorm -> group-start RoPE`)
-    /// and complete-group top-k + outside-budget tail selection (F18).
-    ///
-    /// # Safety
-    /// All device pointers in `args` must remain live and properly sized (`selected_blocks`
-    /// row stride must be `topk_blocks + 1`) until `stream` finishes.
     pub unsafe fn qsa_index_topk_official(
         &self,
         stream: &Stream,
@@ -666,8 +638,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// # Safety
-    /// All device pointers in `args` must remain live and properly sized until `stream` finishes.
     pub unsafe fn qsa_sparse_attn(&self, stream: &Stream, args: QsaSparseAttnArgs) -> Result<()> {
         let use_nvfp4_prefill = args.tokens > 1
             && args.pos_ptr.is_none()
@@ -793,10 +763,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Split-K FlashDecoding over selected blocks for single-token decode (M2 + M3 quantized KV).
-    ///
-    /// # Safety
-    /// All device pointers in `args` must remain live and properly sized until `stream` finishes.
     pub unsafe fn qsa_flash_decode(&self, stream: &Stream, args: QsaFlashDecodeArgs) -> Result<()> {
         let gqa8_nvfp4 = args.kv_mode == 2
             && args.k_scales.is_some()
@@ -913,10 +879,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Official Qwen4 compressed-key indexer over committed prefix `0..start_pos` for tree nodes.
-    ///
-    /// # Safety
-    /// Same buffer contracts as `qsa_index_topk_official`.
     pub unsafe fn qsa_index_topk_official_tree(
         &self,
         stream: &Stream,
@@ -1006,11 +968,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Tree-aware split-K FlashDecoding (`head_dim == 256`, `rows <= 16`).
-    ///
-    /// # Safety
-    /// Same contracts as `qsa_flash_decode`; `tree_k`/`tree_v` hold `[rows, kv_heads, 256]` BF16
-    /// and `ancestor_masks` holds `rows` u32 ancestor bitmasks.
     pub unsafe fn qsa_flash_decode_tree(
         &self,
         stream: &Stream,
@@ -1143,10 +1100,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Commits accepted BF16 tree K/V/idx_k rows into the paged KV cache.
-    ///
-    /// # Safety
-    /// `k_in`, `v_in`, `idx_k_in` hold `[tree_nodes, ...]` BF16 rows and cache fits `start_pos + path.len`.
     pub unsafe fn kv_cache_append_tree(
         &self,
         stream: &Stream,
@@ -1198,10 +1151,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Commits accepted quantized (FP8/NVFP4) tree K/V/idx_k rows into the paged KV cache.
-    ///
-    /// # Safety
-    /// Same contracts as `kv_cache_append_quant` with `k_in`/`v_in`/`idx_k_in` holding tree nodes.
     pub unsafe fn kv_cache_append_quant_tree(
         &self,
         stream: &Stream,
@@ -1279,11 +1228,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Batched multi-layer quantized KV commit for accepted tree nodes (up to 16 layers per launch).
-    ///
-    /// # Safety
-    /// Every layer descriptor must satisfy `kv_cache_append_quant_tree`'s pointer contracts and
-    /// target disjoint KV buffers.
     pub unsafe fn kv_cache_append_quant_layers_tree(
         &self,
         stream: &Stream,
@@ -1322,11 +1266,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Online official QSA indexer compression (`4` raw tokens -> `1` normed+RoPE'd BF16 group).
-    ///
-    /// # Safety
-    /// All device pointers in `args` must remain live until `stream` finishes; `idx_k_tail`
-    /// holds `(block_size - 1) * idx_dim` BF16 elements for the active sequence.
     pub unsafe fn qsa_compress_idx_k(
         &self,
         stream: &Stream,
@@ -1379,10 +1318,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Commits and compresses accepted tree `idx_k` rows (`path.nodes[0..path.len]`).
-    ///
-    /// # Safety
-    /// Same contracts as `qsa_compress_idx_k` with `idx_k_in` holding tree nodes.
     pub unsafe fn qsa_compress_idx_k_tree(
         &self,
         stream: &Stream,
@@ -1429,11 +1364,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Batched multi-layer official QSA indexer compression for accepted tree nodes (<= 16 layers/launch).
-    ///
-    /// # Safety
-    /// Every layer descriptor must satisfy `qsa_compress_idx_k_tree`'s pointer contracts and
-    /// target disjoint indexer buffers.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn qsa_compress_idx_k_layers_tree(
         &self,
@@ -1476,10 +1406,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Multi-row warp-tiled scoring over pre-compressed official QSA indexer keys + exact radix top-k.
-    ///
-    /// # Safety
-    /// All device pointers in `args` must remain live until `stream` finishes.
     pub unsafe fn qsa_index_topk_compressed(
         &self,
         stream: &Stream,
@@ -1488,10 +1414,6 @@ impl KernelOps {
         unsafe { self.launch_qsa_index_compressed(stream, args, false) }
     }
 
-    /// Tree-verify prefix-only (`0..start_pos`) scoring over pre-compressed official QSA indexer keys.
-    ///
-    /// # Safety
-    /// All device pointers in `args` must remain live until `stream` finishes.
     pub unsafe fn qsa_index_topk_compressed_tree(
         &self,
         stream: &Stream,
@@ -1576,7 +1498,6 @@ impl KernelOps {
             block: [128, 1, 1],
             shared_mem_bytes: 0,
         };
-        // The official selector emits all complete groups and the tail without reading scores.
         if args.pos_ptr.is_some() || groups > topk_blocks {
             unsafe { score_fn.launch(stream, score_cfg, &mut score_params)? };
         }
@@ -1602,12 +1523,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Deduplicates selected sparse block IDs across `rows` and coalesces them from mapped pinned
-    /// host RAM into a contiguous VRAM staging buffer for full-speed GDDR7 FlashDecoding.
-    ///
-    /// # Safety
-    /// All device pointers in `args` must remain live and sized for `max_unique_blocks` until
-    /// `stream` finishes.
     pub unsafe fn qsa_stage_sparse_kv(&self, stream: &Stream, args: QsaStageKvArgs) -> Result<()> {
         let dedup_fn = self.qsa.function(c"ion_qsa_dedup_blocks")?;
         let gather_fn = self.qsa.function(c"ion_qsa_gather_sparse_kv")?;

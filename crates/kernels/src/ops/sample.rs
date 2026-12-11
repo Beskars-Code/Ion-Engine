@@ -1,5 +1,3 @@
-//! GPU token sampling kernel launcher.
-
 use std::ffi::c_void;
 
 use ion_hal::{DevicePtr, LaunchConfig, Stream};
@@ -20,8 +18,6 @@ pub struct SampleArgs {
 }
 
 impl SampleArgs {
-    /// Bytes of scratch required per row by the shortlist sampler (`raw_topk` uses compact
-    /// 1-pass raw BF16 top-k layout for large vocabularies, fitting 16 tree rows in ~2 MiB).
     pub fn shortlist_row_bytes(vocab_size: u32, top_k: u32, raw_topk: bool) -> usize {
         if raw_topk && vocab_size >= 8192 && (2..=64).contains(&top_k) {
             let tiles = vocab_size.div_ceil(1024);
@@ -57,14 +53,11 @@ impl SampleArgs {
         }
         let tiles = self.vocab_size.div_ceil(1024);
         let keys = tiles * k;
-        // The two disjoint key arrays share the dense fallback's FP32 scratch.
         let words = 4 + 2 * (keys + keys.div_ceil(1024) * k);
         (words <= self.vocab_size).then_some(tiles)
     }
 }
 
-/// Exact conditional draft distribution used to sample the proposed token.
-/// Zero-mass entries are padding. CUDA receives this record by value.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct SparseProposal {
@@ -99,11 +92,6 @@ pub struct LmHeadArgmaxArgs {
 }
 
 impl KernelOps {
-    /// Projects a block of verification hidden states with the greedy BF16 head's arithmetic.
-    ///
-    /// # Safety
-    /// Pointers must be 16-byte aligned and span the respective BF16 matrices on `stream`.
-    /// The hidden dimension must be divisible by eight.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn lm_head_verify(
         &self,
@@ -135,11 +123,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Reduces all rows of a BF16 vocabulary projection in two kernel launches.
-    ///
-    /// # Safety
-    /// The two partial buffers must each hold rows * tiles elements and output must
-    /// hold rows token IDs. All buffers must remain live on the supplied stream.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn logits_argmax_rows(
         &self,
@@ -186,17 +169,10 @@ impl KernelOps {
         Ok(())
     }
 
-    /// # Safety
-    /// All device pointers in `args` must remain live and properly sized until `stream` finishes.
     pub unsafe fn sample_logits(&self, stream: &Stream, args: SampleArgs) -> Result<()> {
         unsafe { self.sample_row(stream, args, None) }
     }
 
-    /// Returns false without enqueuing work if the rows do not fit the shortlist path.
-    ///
-    /// # Safety
-    /// Supply contiguous BF16 logits and u32 output IDs for all rows. The
-    /// nonoverlapping workspace must span `scratch_bytes` and stay live on `stream`.
     pub unsafe fn try_sample_logits_rows(
         &self,
         stream: &Stream,
@@ -221,11 +197,6 @@ impl KernelOps {
         Ok(true)
     }
 
-    /// Samples `rows` speculative tree nodes using per-node depth RNG draws (`seed + depth * stride`),
-    /// matching standard autoregressive sampling bit-for-bit along any accepted path.
-    ///
-    /// # Safety
-    /// Same buffer contracts as `try_sample_logits_rows`; `node_depths` holds `rows` u32 depths.
     pub unsafe fn try_sample_logits_tree(
         &self,
         stream: &Stream,
@@ -251,10 +222,6 @@ impl KernelOps {
         Ok(true)
     }
 
-    /// Graph-capturable depth-indexed tree sampler reading the base RNG seed from `seed_ptr`.
-    ///
-    /// # Safety
-    /// Same contracts as `try_sample_logits_tree`; `seed_ptr` points to a live device `u64`.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn sample_logits_tree_dynseed(
         &self,
@@ -362,13 +329,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Verify one through seven sparse proposals and sample their bonus row.
-    /// Returns false before launching if the batch cannot use the tiled shortlist.
-    ///
-    /// # Safety
-    /// The contiguous logits, output and scratch follow `try_sample_logits_rows`
-    /// for `drafts.len() + 1` rows. Draft records are copied by the CUDA driver
-    /// at launch and need no device allocation.
     pub unsafe fn try_verify_sparse_logits_rows(
         &self,
         stream: &Stream,
@@ -399,10 +359,6 @@ impl KernelOps {
         Ok(true)
     }
 
-    /// Accept the draft token or sample the target-minus-draft residual on rejection.
-    ///
-    /// # Safety
-    /// The pointer requirements are identical to `sample_logits`.
     pub unsafe fn verify_sparse_logits(
         &self,
         stream: &Stream,
@@ -496,8 +452,6 @@ impl KernelOps {
             let row_keys = (len + len.div_ceil(1024) * top_k).next_multiple_of(2);
             let mut first = scratch_probs.0;
             let mut second = first + u64::from(len) * 8;
-            // SAFETY: argument addresses live through each driver call, and caller reserved
-            // at least `rows * row_keys * 8` bytes at `scratch_probs`.
             unsafe {
                 self.sample.function(c"ion_sample_raw_topk_tiles")?.launch(
                     stream,
@@ -614,8 +568,6 @@ impl KernelOps {
         let mut len = tiles * top_k;
         let mut first = scratch_probs.offset(16).0;
         let mut second = first + u64::from(len) * 8;
-        // SAFETY: argument addresses live through each driver call. The caller
-        // checked both shortlist capacities, and all launches share one stream.
         unsafe {
             if vocab_size >= 8192 {
                 self.sample.function(c"ion_sample_norm_max_split")?.launch(
@@ -737,11 +689,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Fused LM-head GEMV + two-stage block argmax (M2): computes greedy next token
-    /// without round-tripping `[vocab_size]` logits through DRAM.
-    ///
-    /// # Safety
-    /// All device pointers in `args` must remain live and properly sized until `stream` finishes.
     pub unsafe fn lm_head_argmax(&self, stream: &Stream, args: LmHeadArgmaxArgs) -> Result<()> {
         let s1 = self.gemv.function(c"ion_lm_head_argmax_stage1")?;
         let s2 = self.gemv.function(c"ion_lm_head_argmax_stage2")?;
@@ -787,11 +734,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Gathers per-node target logits and parent->child draft logits (`[f32; 32]`) for
-    /// opt-in ratio-to-mode typical acceptance on speculative trees (`n <= 16`).
-    ///
-    /// # Safety
-    /// All device pointers must remain live on `stream`; `out_logits` must hold at least 32 floats.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn tree_edge_logits(
         &self,

@@ -2,13 +2,6 @@
 #include <cuda_bf16.h>
 #include <stdint.h>
 
-// Deterministic SplitMix64 sign vectors and orthogonal Walsh-Hadamard transforms for
-// `ION_W2_W3_NEURON_SPLIT_V3` (`version = 5`):
-//   - Input (`K = 2048`): Q_in = (1 / sqrt(2048)) * H_2048 * D_in
-//   - Chunk-local `down` (`K = 512 = 8 x 64`): Q_64 = (1 / 8) * H_64 * D_64 on each 64-neuron chunk
-// Because Q_in and Q_64 are orthogonal (Q^T Q = I), the identical transform applies to both
-// offline weight rows/chunks and online activations with zero stored rotation parameters.
-
 static __host__ __device__ __forceinline__ uint64_t ion_splitmix64(uint64_t x) {
     x += 0x9E3779B97F4A7C15ULL;
     x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
@@ -27,25 +20,20 @@ static __host__ __device__ __forceinline__ float ion_h64_sign(unsigned idx64) {
 }
 
 static __device__ __forceinline__ void ion_fwht8(float v[8]) {
-    // Stage 0 (bit 0)
     float a0 = v[0] + v[1], a1 = v[0] - v[1];
     float a2 = v[2] + v[3], a3 = v[2] - v[3];
     float a4 = v[4] + v[5], a5 = v[4] - v[5];
     float a6 = v[6] + v[7], a7 = v[6] - v[7];
-    // Stage 1 (bit 1)
     float b0 = a0 + a2, b2 = a0 - a2;
     float b1 = a1 + a3, b3 = a1 - a3;
     float b4 = a4 + a6, b6 = a4 - a6;
     float b5 = a5 + a7, b7 = a5 - a7;
-    // Stage 2 (bit 2)
     v[0] = b0 + b4; v[4] = b0 - b4;
     v[1] = b1 + b5; v[5] = b1 - b5;
     v[2] = b2 + b6; v[6] = b2 - b6;
     v[3] = b3 + b7; v[7] = b3 - b7;
 }
 
-// Block-cooperative orthogonal Q_in * x for K = 2048 (`blockDim.x == 256`).
-// Writes the normalized 2048-element result into `smem[2048]` and returns thread-local max_abs.
 static __device__ __forceinline__ float ion_hadamard_2048_to_smem(
     const __nv_bfloat16 *__restrict__ x_row,
     float smem[2048]
@@ -97,8 +85,6 @@ static __device__ __forceinline__ float ion_hadamard_2048_to_smem(
     return max_abs;
 }
 
-// Warp-local orthogonal Q_64 * v (zero SMEM, zero CTA barriers):
-// each lane `0..31` holds elements `(2*lane, 2*lane + 1)` of one 64-element chunk.
 static __device__ __forceinline__ void ion_hadamard_64_warp(float2 &v, unsigned lane) {
     v.x *= ion_h64_sign(2u * lane);
     v.y *= ion_h64_sign(2u * lane + 1u);

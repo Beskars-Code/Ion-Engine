@@ -136,8 +136,6 @@ pub(super) fn load_hyperconn(
     })
 }
 
-/// Uploads a HyperConnections `in_down` (`[256, 8192]`) or `in_up` (`[8192, 256]`) matrix,
-/// quantizing BF16 weights on the fly to FP8 E4M3fn Block-128 when `arenas.fp8_hyperconn()` is set.
 fn upload_hyperconn_linear(
     model: &Model,
     arenas: &mut WeightArenas,
@@ -210,8 +208,6 @@ fn f32_to_fp8_e4m3fn(v: f32) -> u8 {
     sign | ((exp as u8) << 3) | (m3 as u8)
 }
 
-/// Quantizes a row-major `[rows, cols]` BF16 matrix (`rows % 128 == 0, cols % 128 == 0`)
-/// into FP8 E4M3fn weights `[rows, cols]` + FP32 `scale_inv[rows / 128, cols / 128]`.
 fn quantize_bf16_to_fp8_block128(
     bf16_bytes: &[u8],
     rows: usize,

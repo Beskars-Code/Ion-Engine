@@ -1,8 +1,3 @@
-//! Per-GPU autotuner and cache (M2). One JSON file per device key under the
-//! user cache directory; a hit skips tuning, while a changed driver, GPU, or
-//! kernel build invalidates the file. Uses NVRTC to compile shape-specialized
-//! tile variants and times candidates with CUDA events.
-
 use std::env;
 use std::ffi::c_void;
 use std::fs;
@@ -26,14 +21,12 @@ pub struct AutotuneCache {
     pub entries: Vec<AutotuneEntry>,
 }
 
-/// Identifies hardware and software that change which config wins.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceKey {
     pub name: String,
     pub sm: String,
     pub sm_count: u32,
     pub driver_version: u32,
-    /// Hash of the embedded kernel images; a rebuild invalidates the cache.
     pub kernels_hash: String,
 }
 
@@ -68,7 +61,6 @@ impl DeviceKey {
     }
 }
 
-/// The winning launch config for one kernel on one problem shape.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AutotuneEntry {
     pub kernel: String,
@@ -80,7 +72,6 @@ pub struct AutotuneEntry {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ProblemKey {
-    /// Tokens in the batch (decode buckets are 1, 2, 4, ...).
     pub m: u32,
     pub n: u32,
     pub k: u32,
@@ -110,7 +101,6 @@ impl AutotuneCache {
         Self::cache_dir().join(device.filename())
     }
 
-    /// Loads a matching cache file for `device`, or returns an empty cache.
     pub fn load_or_new(device: &DeviceProfile) -> Self {
         let key = DeviceKey::new(device, images::images_hash());
         let path = Self::path_for(&key);
@@ -157,9 +147,6 @@ impl AutotuneCache {
     }
 }
 
-/// Sweeps candidate tile configurations for BF16 decode GEMV on `problem`
-/// (compiling specialized variants with NVRTC when available, or timing the
-/// embedded kernel otherwise) and records the winner in `cache`.
 pub fn tune_bf16_gemv(
     device: &DeviceProfile,
     stream: &Stream,
@@ -186,8 +173,6 @@ pub fn tune_bf16_gemv(
     let w_reg = arena.reserve(w_bytes.max(align), align)?;
     let x_reg = arena.reserve(x_bytes.max(align), align)?;
     let y_reg = arena.reserve(y_bytes.max(align), align)?;
-    // Populate realistic non-zero BF16 values so benchmarks exercise normal
-    // FP arithmetic and DRAM traffic rather than zero-compressed paths (F23).
     let w_pattern: Vec<u8> = (0..(w_bytes / 2))
         .flat_map(|i| (0x3A00u16.wrapping_add((i & 0xFF) as u16)).to_le_bytes())
         .collect();
@@ -309,10 +294,6 @@ pub fn tune_bf16_gemv(
     Ok(winner)
 }
 
-/// Generates a header-free, shape-specialized BF16 GEMV CUDA source compiled
-/// at runtime via NVRTC with `BLOCK_THREADS`, `K_FIXED`, and `UNROLL_FACTOR`
-/// baked in as compile-time constants. Used both by the autotuner sweep and by
-/// [`crate::linear::Bf16CublasLt`] during inference (F23).
 pub fn compile_gemv_candidate(device: &DeviceProfile, cfg: &TileConfig, k: u32) -> Option<Module> {
     if !nvrtc_available() {
         return None;
@@ -430,9 +411,7 @@ fn time_gemv_module(
         (&raw mut k_v).cast::<c_void>(),
     ];
 
-    // Warmup
     for _ in 0..3 {
-        // SAFETY: `w_ptr`, `x_ptr`, `y_ptr` live in caller's arena until `stream.synchronize()`.
         unsafe { func.launch(stream, launch_cfg, &mut params)? };
     }
     stream.synchronize()?;
@@ -442,7 +421,6 @@ fn time_gemv_module(
     let mut samples_us = Vec::with_capacity(11);
     for _ in 0..11 {
         start.record(stream)?;
-        // SAFETY: buffers remain live across timed launches.
         unsafe { func.launch(stream, launch_cfg, &mut params)? };
         end.record(stream)?;
         end.synchronize()?;

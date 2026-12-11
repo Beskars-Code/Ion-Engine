@@ -1,7 +1,3 @@
-//! The linear-layer seam. Every projection in the model (attention, DeltaNet,
-//! experts, LM head) runs through a [`LinearBackend`] chosen per weight
-//! format, so adding a quantization scheme is one new backend.
-
 mod awq;
 mod bf16;
 mod fp8;
@@ -28,8 +24,6 @@ use crate::error::Result;
 pub(crate) const PREFILL_GEMM_MIN_TOKENS: usize = 32;
 pub(crate) const DEQUANT_SCRATCH_BYTES: usize = 32 << 20;
 
-/// Reusable BF16 dequantization scratch + `cuBLASLt` handle for Tensor-Core prefill
-/// inside quantized linear backends (`Nvfp4Gemv`, `Fp8Blockwise`).
 pub(crate) struct DequantGemm {
     pub(crate) cublas: CublasLt,
     _arena: DiscreteVramArena,
@@ -49,8 +43,6 @@ impl DequantGemm {
     }
 }
 
-/// Shared single-thread `DequantGemm` handle allowing mixed quantized backends
-/// (`Nvfp4Gemv` + `Fp8Blockwise`) to reuse one 32 MiB BF16 scratch buffer and one `cuBLASLt` handle.
 #[derive(Clone, Default)]
 pub struct SharedDequantGemm(Rc<DequantGemmState>);
 
@@ -98,22 +90,15 @@ impl SharedDequantGemm {
     }
 }
 
-/// On-device weight encoding, including its scale layout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WeightFormat {
-    /// Plain BF16.
     Bf16,
-    /// FP8 E4M3 with one FP32 scale per 128x128 block (HuggingFace FP8 checkpoints).
     Fp8Block128,
-    /// NVFP4: FP4 E2M1 values, one FP8 E4M3 scale per 16 values, one FP32
-    /// scale per tensor.
     Nvfp4,
-    /// AWQ INT4: groups of 128 along K with an FP16 scale and INT4 zero point.
     Int4Awq,
 }
 
 impl WeightFormat {
-    /// Storage bytes for a `rows x cols` matrix, scales included.
     pub fn bytes(self, rows: u64, cols: u64) -> u64 {
         let n = rows * cols;
         match self {
@@ -124,8 +109,6 @@ impl WeightFormat {
         }
     }
 
-    /// Whether a GPU of this generation has the instructions the format's
-    /// kernels need.
     pub fn runs_on(self, sm: SmVersion) -> bool {
         match self {
             Self::Bf16 | Self::Int4Awq => sm.major >= 8,
@@ -143,7 +126,6 @@ impl WeightFormat {
         }
     }
 
-    /// Numeric tag shared with CUDA quantized MoE kernels.
     pub fn kernel_tag(self) -> u32 {
         match self {
             Self::Bf16 => 0,
@@ -154,18 +136,14 @@ impl WeightFormat {
     }
 }
 
-/// In-memory arrangement, independent of numeric format and checkpoint shape.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LinearLayout {
     #[default]
     RowMajor,
-    /// A 16-row by 32-column tile, with separately allocated weight and scale planes.
     Nvfp4TilePlanes,
-    /// Each tile stores 256 bytes of weights followed by its 32 scale bytes.
     Nvfp4TileInterleaved,
 }
 
-/// `out_features x in_features` weights resident on the device.
 #[derive(Clone, Copy, Debug)]
 pub struct LinearWeights {
     pub layout: LinearLayout,
@@ -174,12 +152,8 @@ pub struct LinearWeights {
     pub in_features: usize,
     pub data: DevicePtr,
     pub scales: Option<DevicePtr>,
-    /// Optional auxiliary metadata (e.g. INT4 AWQ zero-points).
     pub zeros_or_meta: Option<DevicePtr>,
-    /// Per-tensor multiplier (NVFP4 `weight_scale_2` or `1.0 / weight_global_scale`; `1.0` for other formats).
     pub tensor_scale: f32,
-    /// Upper-half per-tensor multiplier (`rows >= out_features / 2`) for split NVFP4
-    /// `gate_proj` + `up_proj` concatenated along rows; equals `tensor_scale` otherwise.
     pub tensor_scale_hi: f32,
 }
 
@@ -189,20 +163,11 @@ pub trait LinearBackend {
     fn supports(&self, device: &DeviceProfile) -> bool {
         self.format().runs_on(device.sm)
     }
-    /// Eagerly initializes handles/modules before CUDA Graph capture.
     fn warmup(&self) -> Result<()> {
         Ok(())
     }
-    /// Applies cached per-GPU autotuner winners so decode and CUDA Graphs
-    /// launch the winning specialized kernel configurations (F23).
     fn configure_autotune(&self, _device: &DeviceProfile, _cache: &crate::autotune::AutotuneCache) {
     }
-    /// `y[tokens, out] = x[tokens, in] @ W^T`, BF16 activations, enqueued on `stream`.
-    ///
-    /// # Safety
-    /// `weights.data`, `weights.scales`, `x`, and `y` must point to live
-    /// device-accessible allocations large enough for `weights` and `tokens`
-    /// until `stream` completes.
     unsafe fn forward(
         &self,
         stream: &Stream,
@@ -212,11 +177,6 @@ pub trait LinearBackend {
         tokens: usize,
     ) -> Result<()>;
 
-    /// Projects two matrices sharing the same activation buffer `x` so quantized
-    /// activation backends can pack `x` once instead of twice.
-    ///
-    /// # Safety
-    /// Same lifetime and sizing requirements as `forward` for both weight/output pairs.
     #[allow(clippy::too_many_arguments)]
     unsafe fn forward_pair(
         &self,
@@ -234,12 +194,6 @@ pub trait LinearBackend {
         }
     }
 
-    /// Optional fused mixed-format pair projection sharing input `x` (e.g., NVFP4/FP8 HyperConn
-    /// `in_down` + BF16 `block_inject`), with optional fused `silu(y1) * silu_scale_y1` when
-    /// `silu_scale_y1 > 0.0`. Returns `Ok(true)` if handled, `Ok(false)` to fall back.
-    ///
-    /// # Safety
-    /// Same lifetime and sizing requirements as `forward_pair`.
     #[allow(clippy::too_many_arguments)]
     unsafe fn try_forward_mixed_pair(
         &self,
@@ -255,11 +209,6 @@ pub trait LinearBackend {
         Ok(false)
     }
 
-    /// Projects three matrices sharing the same activation buffer `x` so quantized
-    /// activation backends can pack `x` once (e.g. attention Q/K/V projections).
-    ///
-    /// # Safety
-    /// Same lifetime and sizing requirements as `forward` for all three pairs.
     #[allow(clippy::too_many_arguments)]
     unsafe fn forward_triple(
         &self,
@@ -280,12 +229,10 @@ pub trait LinearBackend {
     }
 }
 
-/// Picks the backend for a weight format. New formats register here.
 pub fn backend_for(format: WeightFormat) -> Box<dyn LinearBackend> {
     backend_for_shared(format, &SharedDequantGemm::new())
 }
 
-/// Picks the backend for a weight format, sharing `shared` across quantized backends.
 pub fn backend_for_shared(
     format: WeightFormat,
     shared: &SharedDequantGemm,

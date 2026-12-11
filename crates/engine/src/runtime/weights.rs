@@ -1,7 +1,3 @@
-//! Native weight placement and GPU/pinned-host upload following an [`ExecutionPlan`]
-//! across BF16, FP8 block-128, Blackwell NVFP4, and INT4 AWQ (M3), plus
-//! [`TieredExpertCache`] construction when routed experts exceed VRAM capacity.
-
 mod hyperconn;
 mod layer;
 mod linear;
@@ -45,7 +41,6 @@ pub enum HyperConnWeights {
         out_down: LinearWeights,
         out_up: LinearWeights,
     },
-    /// Official HuggingFace `Qwen4MoeTextGatedResidual` (F18).
     GatedResidual {
         hc_norm: DevicePtr,
         in_down: LinearWeights,
@@ -56,7 +51,6 @@ pub enum HyperConnWeights {
 
 pub enum FinalNormWeights {
     Legacy(DevicePtr),
-    /// Official HuggingFace `hyper_connection_mixer` (`Qwen4MoeTextGatedResidual(use_combine=False)`).
     GatedMixer {
         hc_norm: DevicePtr,
         in_down: LinearWeights,
@@ -138,7 +132,6 @@ pub struct MoeWeights {
 
 pub enum LayerPleWeights {
     LegacyProj(LinearWeights),
-    /// Official HuggingFace `Qwen4MoeTextPLELayer` (F17).
     Official {
         key_proj: LinearWeights,
         value_proj: LinearWeights,
@@ -159,7 +152,6 @@ pub struct LayerWeights {
     pub moe: MoeWeights,
 }
 
-/// Official HuggingFace `mtp.{pre_fc_norm_*, fc_*, layers.0.*, hyper_connection_mixer.*}`.
 pub struct OfficialMtpWeights {
     pub pre_fc_norm_embedding: DevicePtr,
     pub pre_fc_norm_hidden: DevicePtr,
@@ -170,7 +162,6 @@ pub struct OfficialMtpWeights {
     pub mixer: FinalNormWeights,
 }
 
-/// Native Qwen4 Multi-Token Prediction (MTP) head weights (M5 + F20).
 pub enum MtpWeights {
     Legacy {
         embed_norm: DevicePtr,
@@ -181,8 +172,6 @@ pub enum MtpWeights {
     Official(Box<OfficialMtpWeights>),
 }
 
-/// GPU-resident PLE table in [`UnifiedCoherentArena`] for DGX Spark zero-copy
-/// `ion_ple_gather_gpu` (M5).
 pub struct UnifiedPleTable {
     pub table: DevicePtr,
     pub scale_inv: DevicePtr,
@@ -423,7 +412,6 @@ fn allocate_arenas(
     tiered_experts: bool,
 ) -> Result<WeightArenas> {
     let inv = model.inventory();
-    // Generous per-tensor alignment slack + per-layer MoE device pointer/scale tables (up to 8 tables/layer).
     let ptr_table_bytes = (plan.experts.total_experts as usize * 64)
         + model.architecture.config().layers.len() * 8 * ALIGN;
     let slack = (model.weights.len() + 64) * ALIGN + ptr_table_bytes;
@@ -453,8 +441,6 @@ fn allocate_arenas(
     }
 
     if tiered_experts {
-        // Authoritative backing copies of routed experts live in PinnedHost; VRAM slots
-        // are allocated inside `TieredExpertCache`'s dedicated VRAM arena.
         let vram_bytes = (dense_bytes + lm_head_bytes + mtp_bytes) as usize + slack;
         let pinned_bytes = (embed_bytes + routed_total) as usize + slack;
         return Ok(WeightArenas::Discrete {

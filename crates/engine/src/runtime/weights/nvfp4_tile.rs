@@ -2,8 +2,6 @@ use ion_kernels::linear::LinearLayout;
 
 use super::Nvfp4Parts;
 
-/// Reorder fully aligned dense projections at load time. The target and DFlash
-/// share the same LM head descriptor. Dequantized values and scales stay intact.
 pub(super) fn layout(
     name: &str,
     rows: usize,

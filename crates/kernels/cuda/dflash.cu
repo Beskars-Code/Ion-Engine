@@ -1,8 +1,3 @@
-// BF16 DFlash2 for RadixArk/Qwen4-35B-A3B-Dflash2.
-// Equations follow chenwainuo/qwen4_fast, csrc/kernels_dflash2.cuh and
-// csrc/engine_iq.cu (Apache-2.0). All buffers here use Ion's native layouts.
-// The stochastic walk follows CandidateSelector.sample_path in SGLang's
-// python/sglang/srt/models/dflash.py, conditioning on the realized predecessor.
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <math_constants.h>
@@ -26,8 +21,6 @@ __device__ __forceinline__ float warp_sum(float value) {
     return value;
 }
 
-// Each CTA owns a single 128-element head. Round the normalized values to
-// BF16 before full-dimensional NeoX RoPE, as in the trained draft model.
 __device__ __forceinline__ void rotate_head(
     const bf16* input, const bf16* weight, bf16* output, uint32_t pos
 ) {
@@ -48,8 +41,6 @@ __device__ __forceinline__ void rotate_head(
     output[d] = __float2bfloat16_rn(normalized[d] * cosine + partner * sine);
 }
 
-// A sortable key keeps tied BF16 logits in ascending vocabulary-id order.
-// Reserve zero for padding even when the real logit is minus infinity.
 __device__ __forceinline__ unsigned long long ranked(float score, uint32_t id) {
     const uint32_t bits = __float_as_uint(score == 0.0f ? 0.0f : score);
     const uint32_t ordered = bits & 0x80000000u ? ~bits : bits ^ 0x80000000u;
@@ -83,7 +74,7 @@ __device__ __forceinline__ uint32_t warp_max_key(uint32_t value) {
     return static_cast<uint32_t>(warp_max(value));
 #endif
 }
-} // namespace
+}
 
 extern "C" __global__ void ion_dflash_copy_tap(
     const bf16* x, bf16* taps, uint32_t hidden, uint32_t tap_index
@@ -93,8 +84,6 @@ extern "C" __global__ void ion_dflash_copy_tap(
     if (d < hidden) taps[(row * 5 + tap_index) * hidden + d] = x[row * hidden + d];
 }
 
-// The driver copies scalar launch arguments immediately. Graphs consume this
-// stream-ordered device buffer without retaining any caller-owned host pointer.
 extern "C" __global__ void ion_dflash_set_params(uint32_t* params, uint32_t pos, uint32_t anchor) {
     params[0] = pos;
     params[1] = anchor;
@@ -151,8 +140,6 @@ extern "C" __global__ void ion_dflash_proposal_params(
     *p = {pos, anchor, temperature, 0, seed, draws};
 }
 
-// One independent proposal uniform per generated position, in a domain
-// separate from the target accept, residual and ordinary sampling draws.
 __device__ double dflash_uniform(uint64_t seed, uint64_t draw) {
     uint64_t x = (seed + draw * 0xBF58476D1CE4E5B9ULL) ^ 0xDA24B49168C30E57ULL;
     x += 0x9E3779B97F4A7C15ULL;
@@ -189,8 +176,6 @@ extern "C" __global__ void ion_dflash_ctx_store(
     const bf16* kv, const bf16* norm, bf16* keys, bf16* values, uint32_t pos, const uint32_t* dynamic_pos
 ) {
     if (dynamic_pos) pos += *dynamic_pos;
-    // When a single commit covers more than one window only its last window
-    // survives. Launching one CTA per surviving row avoids aliased writes.
     const size_t row = blockIdx.x;
     const int h = blockIdx.y, d = threadIdx.x;
     const size_t slot = (pos + row) % window;
@@ -236,10 +221,6 @@ __device__ __forceinline__ void dflash_attn_accum(
     maximum = next_max;
 }
 
-// GQA-8 shared + 16-way split-KV causal attention for DFlash2.
-// Grid: [2_kv_heads, 4_row_pairs, 16_splits] (128 CTAs), Block: [256, 1, 1] (8 warps = 8 Q heads).
-// Each warp handles one Q head of `kh` for `(row0, row1)`, sharing SMEM loads of 8 K/V tokens
-// across all 8 Q heads (8x fewer KV DRAM reads + 16x split-KV parallelism).
 constexpr int DFLASH_ATTN_SPLITS = 16;
 
 __device__ __forceinline__ void unpack_uint2_bf16x4(uint2 raw, float (&dst)[4]) {
@@ -356,7 +337,6 @@ extern "C" __global__ __launch_bounds__(256) void ion_dflash_attn_split(
     *reinterpret_cast<float4*>(partial_o + s1 * head + dim0) = make_float4(val1[0], val1[1], val1[2], val1[3]);
 }
 
-// Grid: [8_rows, 16_q_heads, 1], Block: [128, 1, 1].
 extern "C" __global__ __launch_bounds__(128) void ion_dflash_attn_combine(
     const float* partial, bf16* out
 ) {
@@ -439,8 +419,6 @@ extern "C" __global__ void ion_dflash_top16_tiles(
     }
 }
 
-// Merge sorted per-tile lists. Each of the 243 tiles in the checkpoint's
-// vocabulary has its own thread. Only the winning list advances each round.
 extern "C" __global__ void ion_dflash_top16_merge(
     const uint32_t* tile_ids, const float* tile_scores, uint32_t tiles, uint32_t* ids, float* scores
 ) {
@@ -505,7 +483,6 @@ __device__ __forceinline__ void dflash_select_path(
                     q.probs[j] = scores[j] / total;
                     mass += q.probs[j];
                 }
-                // Sample the FP32 masses actually passed to target verification.
                 const double u = fmin(dflash_uniform(params->seed, params->draws + row + 1) * mass, nextafter(mass, 0.0));
                 double cumulative = 0.0;
                 for (int j = 0; j < candidates; ++j) {
@@ -537,10 +514,6 @@ extern "C" __global__ void ion_dflash_select_sample(
                              block, params, proposals);
 }
 
-// Dynamic 16-node best-first speculative tree selector over DFlash2's already-computed
-// top-16 unary logits and bigram selector tables (Stage 2b, ~25 us inside the draft graph).
-// Allocates deeper spines on high-confidence tokens and wider branching on uncertain tokens.
-// Grid: [1, 1, 1], Block: [512, 1, 1] (16 warps, one per top-16 candidate).
 extern "C" __global__ void ion_dflash_select_tree(
     uint32_t anchor, const uint32_t* dynamic_anchor, const uint32_t* ids, const float* unary,
     const bf16* projected, const bf16* predecessor, const bf16* successor,
@@ -637,7 +610,6 @@ extern "C" __global__ void ion_dflash_select_tree(
             node_parent[dst] = p;
             node_depth[dst] = node_depth[p] + 1;
             node_logp[dst] = f_logp[best_f];
-            // Swap-remove popped frontier entry.
             --f_size;
             if (best_f < f_size) {
                 f_tok[best_f] = f_tok[f_size];
@@ -699,12 +671,8 @@ __device__ __forceinline__ void dfs_order_tree16(
         }
     }
 }
-} // namespace
+}
 
-// Zero-sync fused DFlash2 tree selector + optional SAM branch merge + DFS ordering +
-// direct target `TreeVerifyMeta` / `token_ids` / `decode_pos` / `sample_seed` population.
-// Eliminates the mid-step host roundtrip so target Layers 0..ple_split launch immediately.
-// Grid: [1, 1, 1], Block: [512, 1, 1].
 extern "C" __global__ void ion_dflash_select_tree_verify(
     const DflashTreeParams* tparams, const uint32_t* ids, const float* unary,
     const bf16* projected, const bf16* predecessor, const bf16* successor,
@@ -745,7 +713,6 @@ extern "C" __global__ void ion_dflash_select_tree_verify(
         if (u >= 0) {
             const uint32_t row = node_depth[u];
             const uint32_t prev_tok = node_tok[u];
-            // Coalesced 128-bit load of `predecessor[prev_tok]` (32 lanes x 8 BF16 = 256).
             if (c == 0) {
                 const uint4 p4 = reinterpret_cast<const uint4*>(
                     predecessor + size_t(prev_tok) * selector_rank
@@ -763,7 +730,6 @@ extern "C" __global__ void ion_dflash_select_tree_verify(
                     conditioned[lane * 8 + k * 2 + 1] = a.y * b.y;
                 }
             }
-            // Cache this depth's 16 successor rows in SMEM using coalesced 128-bit loads.
             if (int(row) != cached_succ_row) {
                 const int i = int(row) * candidates + c;
                 s_succ[c][lane] = reinterpret_cast<const uint4*>(
@@ -842,8 +808,6 @@ extern "C" __global__ void ion_dflash_select_tree_verify(
     }
 
     if (threadIdx.x == 0) {
-        // Merge SAM branch directly on best-first (descending `node_logp`, topological) order
-        // BEFORE DFS ordering so high-probability depth-1 root siblings are never evicted.
         uint32_t raw_tok[max_nodes];
         int32_t raw_par[max_nodes];
         int raw_n = max_nodes;
@@ -881,7 +845,6 @@ extern "C" __global__ void ion_dflash_select_tree_verify(
                         ++kept;
                     }
                 }
-                // `node_tok[0..max_nodes]` is already in descending `node_logp` topological order.
                 for (int i = 0; i < max_nodes && kept < budget; ++i) {
                     if (!keep[i] && (node_parent[i] < 0 || keep[node_parent[i]])) {
                         keep[i] = true;

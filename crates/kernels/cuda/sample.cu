@@ -1,5 +1,3 @@
-// GPU token sampling kernel: greedy argmax or temperature / exact ranked top-k
-// / exact nucleus top-p with deterministic smaller-id tie-break and seeded Gumbel-max.
 
 #include <cuda_bf16.h>
 #include <math.h>
@@ -12,7 +10,6 @@ __device__ __forceinline__ uint64_t splitmix64(uint64_t x) {
     return x ^ (x >> 31);
 }
 
-// Strictly inside (0, 1) in IEEE-754 FP32 (23-bit significand + 0.5 -> [2^-24, 1 - 2^-24]).
 __device__ __forceinline__ float uniform_open01(uint64_t seed, uint32_t idx) {
     uint64_t h = splitmix64(seed ^ (static_cast<uint64_t>(idx) * 0x9E3779B97F4A7C15ULL));
     uint32_t mant = static_cast<uint32_t>(h >> 41);
@@ -43,14 +40,12 @@ __device__ __forceinline__ uint32_t block_reduce_u32(uint32_t val, uint32_t* s_c
     return total;
 }
 
-// Passed by value as CUDA kernel parameters. Entries with zero mass are padding.
 struct SparseProposal {
     uint32_t token, ids[16];
     float probs[16];
 };
 
 __device__ __forceinline__ double sparse_uniform(uint64_t seed, uint64_t domain) {
-    // 52 random bits and a midpoint keep both endpoints strictly outside the draw.
     return (static_cast<double>(splitmix64(seed ^ domain) >> 12) + 0.5) * 0x1p-52;
 }
 
@@ -61,8 +56,6 @@ __device__ __forceinline__ double proposal_mass(const SparseProposal& q, uint32_
     return sum;
 }
 
-// After top-k/nucleus filtering, ids==nullptr addresses a dense target row.
-// Each accepted or corrected row writes a single id for the host prefix check.
 __device__ __forceinline__ void verify_sparse_row(const SparseProposal& q,
     const uint32_t* ids, const float* weights, uint32_t n, uint32_t greedy,
     uint64_t seed, uint32_t* out) {
@@ -75,8 +68,6 @@ __device__ __forceinline__ void verify_sparse_row(const SparseProposal& q,
         if (weights[i] > 0) local += weights[i];
     lane_mass[t] = local;
     __syncthreads();
-    // All reductions here concern probabilities after the legacy cutoff. FP64
-    // preserves very small residual masses when the distributions nearly match.
     for (unsigned stride = 128; stride; stride >>= 1) {
         if (t < stride) lane_mass[t] += lane_mass[t + stride];
         __syncthreads();
@@ -89,7 +80,6 @@ __device__ __forceinline__ void verify_sparse_row(const SparseProposal& q,
         if (ids) {
             for (uint32_t j = 0; j < n; ++j) if (ids[j] == q.token) proposed_weight = weights[j];
         } else if (q.token < n) proposed_weight = weights[q.token];
-        // Keep error-prone input logits consistent with the target's greedy fallback.
         accepted = !(total_p > 0) || !isfinite(total_p) || !(q_sum > 0)
             ? 2 : sparse_uniform(seed, 0xA914F50C63D27B81ULL) * proposal_mass(q, q.token) * total_p
                 < proposed_weight * q_sum;
@@ -97,7 +87,6 @@ __device__ __forceinline__ void verify_sparse_row(const SparseProposal& q,
     }
     __syncthreads();
     if (accepted) return;
-    // Multiplying both distributions by total_p*q_sum avoids two divisions.
     auto residual = [&](uint32_t i) {
         return fmax(0., static_cast<double>(weights[i]) * q_sum -
             proposal_mass(q, ids ? ids[i] : i) * total_p);
@@ -133,8 +122,6 @@ __device__ __forceinline__ void verify_sparse_row(const SparseProposal& q,
     }
 }
 
-// Single-block kernel (blockDim.x == 256) sampling one token from `logits[vocab_size]`.
-// `scratch_probs` must hold at least `vocab_size` floats when temperature > 0.
 __device__ __forceinline__ void sample_full_vocab(
     const __nv_bfloat16* logits,
     float* scratch_probs,
@@ -152,7 +139,6 @@ __device__ __forceinline__ void sample_full_vocab(
 
     uint32_t tid = threadIdx.x;
 
-    // 1. Find global max logit and greedy argmax (smaller id breaks ties).
     float best_v = -1.0e30f;
     uint32_t best_i = 0;
     for (uint32_t i = tid; i < vocab_size; i += blockDim.x) {
@@ -189,7 +175,6 @@ __device__ __forceinline__ void sample_full_vocab(
 
     float inv_temp = 1.0f / temperature;
 
-    // 2. Normalized softmax probabilities in scratch_probs.
     float local_sum = 0.0f;
     for (uint32_t i = tid; i < vocab_size; i += blockDim.x) {
         float p = expf((__bfloat162float(logits[i]) - max_logit) * inv_temp);
@@ -202,10 +187,9 @@ __device__ __forceinline__ void sample_full_vocab(
     }
     __syncthreads();
 
-    // 3. Exact ranked top-k with deterministic smaller-id tie-breaking.
     if (top_k > 0 && top_k < vocab_size) {
         uint32_t lo = 0u;
-        uint32_t hi = 0x3F800000u; // IEEE-754 bits of 1.0f; monotonic for non-negative floats.
+        uint32_t hi = 0x3F800000u;
         for (int iter = 0; iter < 32; ++iter) {
             uint32_t mid = lo + ((hi - lo + 1u) >> 1);
             uint32_t cnt = 0u;
@@ -251,7 +235,6 @@ __device__ __forceinline__ void sample_full_vocab(
         __syncthreads();
     }
 
-    // 4. Exact nucleus top-p on the ranked surviving prefix with smaller-id tie-break.
     if (top_p > 0.0f && top_p < 1.0f) {
         float mass_local = 0.0f;
         for (uint32_t i = tid; i < vocab_size; i += blockDim.x) {
@@ -322,7 +305,6 @@ __device__ __forceinline__ void sample_full_vocab(
         return;
     }
 
-    // 5. Exact Gumbel-max over surviving tokens (tie-break smaller id).
     float g_best = -1.0e30f;
     uint32_t g_idx = greedy_id;
     for (uint32_t i = tid; i < vocab_size; i += blockDim.x) {
@@ -354,7 +336,6 @@ __device__ __forceinline__ void sample_full_vocab(
     if (tid == 0) *out_token = s_idx[0];
 }
 
-// Full-vocabulary reference and fallback for large/disabled top-k.
 extern "C" __global__ void ion_sample_logits(
     const __nv_bfloat16* logits, float* scratch, uint32_t* out, uint32_t vocab,
     float temperature, uint32_t top_k, float top_p, uint64_t seed
@@ -369,13 +350,10 @@ extern "C" __global__ void ion_verify_sparse_logits(
     sample_full_vocab(logits, scratch, out, vocab, temperature, top_k, top_p, seed, &proposal);
 }
 
-// Align each row of FP32 scratch for the 64-bit shortlist keys it also holds.
 __device__ __forceinline__ size_t sample_row_words(uint32_t vocab) {
     return (static_cast<size_t>(vocab) + 1) & ~size_t(1);
 }
 
-// Preserve the original 256 lane sums and reduction tree. Using a different
-// denominator can shift a nucleus cutoff by one rounded FP32 probability.
 extern "C" __global__ void ion_sample_normalizer(const __nv_bfloat16* logits, float* stats,
     uint32_t vocab, float temperature) {
     logits += static_cast<size_t>(blockIdx.y) * vocab;
@@ -412,8 +390,6 @@ extern "C" __global__ void ion_sample_normalizer(const __nv_bfloat16* logits, fl
     }
 }
 
-// 16-way split parallel normalizer for large vocabularies (e.g. 248K Qwen4 across 8-16 tree rows):
-// saturates all SMs instead of running 1 block/row serially, cutting sampled tree latency by ~2 ms/step.
 constexpr uint32_t NORM_SPLITS = 16u;
 
 extern "C" __global__ void ion_sample_norm_max_split(
@@ -582,7 +558,6 @@ extern "C" __global__ void ion_sample_dense_tree(
         vocab, temperature, k, p, *seed_ptr + depths[row] * stride);
 }
 
-
 __device__ __forceinline__ SampleKey bitonic_warp_step(
     SampleKey key, unsigned index, unsigned width, unsigned gap
 ) {
@@ -636,9 +611,6 @@ __device__ __forceinline__ void sort_sample_tile(SampleKey* keys) {
     }
 }
 
-
-// Lexicographic key (positive normalized FP32 probability, inverted token id).
-// This ranks ties arising in softmax and in BF16 logits exactly like the reference.
 template <bool Merge>
 __device__ __forceinline__ void sample_tile(const __nv_bfloat16* logits, const float* stats,
     const SampleKey* candidates, SampleKey* output, uint32_t n, float inv_temp, uint32_t k) {
@@ -676,9 +648,6 @@ extern "C" __global__ void ion_sample_topk_merge_rows(const SampleKey* input, Sa
     sample_tile<true>(nullptr, nullptr, input + offset, output + offset, n, 0, k);
 }
 
-// 1-pass raw BF16 top-k shortlist for large vocabularies (vocab >= 8192):
-// avoids both full-vocab normalizer passes (3x -> 1x logits read) and runs expf() ONLY on
-// the <= 64 shortlisted candidates, cutting 16-row tree sampling from 14 -> 4 kernel launches.
 __device__ __forceinline__ uint32_t bf16_to_sort_ord(uint16_t raw) {
     if ((raw & 0x7FFFu) > 0x7F80u) return 0u;
     const uint32_t r = (raw == 0x8000u) ? 0u : static_cast<uint32_t>(raw);
@@ -807,7 +776,6 @@ __device__ __forceinline__ void finish_raw_shortlist(
     if (t == 0) *out = best.token;
 }
 
-
 extern "C" __global__ void ion_sample_raw_topk_finish(
     const SampleKey* shortlist, uint32_t* out, float temperature, uint32_t k, float top_p, uint64_t seed
 ) {
@@ -843,8 +811,6 @@ extern "C" __global__ void ion_sample_raw_topk_finish_tree_dynseed(
         *seed_ptr + depth * seed_stride);
 }
 
-// Traverse each lane's surviving tokens in ascending token ID, exactly as in
-// the full-vocab kernel. Only k records, spread over 256 lanes, contribute.
 template <bool TiesOnly>
 __device__ __forceinline__ float shortlist_mass(const uint32_t* id, const float* prob,
     const unsigned char* next, unsigned first, float p_min, uint32_t id_max, float* shared) {
@@ -876,7 +842,6 @@ __device__ __forceinline__ void finish_shortlist(const __nv_bfloat16* logits, fl
         p[t] = __uint_as_float(static_cast<uint32_t>(key >> 32));
     }
     __syncthreads();
-    // Scan at most 64 IDs once to build the sparse map of the original lanes.
     unsigned first = 64, after = 64;
     uint32_t first_id = UINT32_MAX, after_id = UINT32_MAX;
     for (unsigned j = 0; j < k; ++j) {
@@ -893,8 +858,6 @@ __device__ __forceinline__ void finish_shortlist(const __nv_bfloat16* logits, fl
     uint32_t last_id = UINT32_MAX;
     if (top_p > 0 && top_p < 1) {
         float target = shortlist_mass<false>(id, p, next, first, 0, 0, sums) * top_p;
-        // The reference binary-searches FP32 bit patterns. Its boundary is one
-        // of these probabilities whenever the requested target mass is positive.
         unsigned lo = 0, hi = k - 1;
         while (lo < hi) {
             unsigned mid = (lo + hi) / 2;
@@ -906,7 +869,6 @@ __device__ __forceinline__ void finish_shortlist(const __nv_bfloat16* logits, fl
         if (above >= target) {
             cutoff = nextafterf(cutoff, INFINITY);
         } else {
-            // Tied probability records already occur in ascending token ID.
             unsigned begin = lo, end = lo;
             while (begin && p[begin-1] == cutoff) --begin;
             while (end+1 < k && p[end+1] == cutoff) ++end;
@@ -920,7 +882,6 @@ __device__ __forceinline__ void finish_shortlist(const __nv_bfloat16* logits, fl
         }
     }
     if (proposal) {
-        // Finish all shared p[] reads used to find the cutoff before applying it.
         __syncthreads();
         if (t < k && !(p[t] > cutoff || (p[t] == cutoff && id[t] <= last_id))) p[t] = 0;
         __syncthreads();
@@ -960,8 +921,6 @@ extern "C" __global__ void ion_sample_topk_finish_rows(const __nv_bfloat16* logi
         top_p, seed + row * seed_stride, shortlist + offset / 2, nullptr);
 }
 
-// Depth-indexed tree sampler: every node at depth `d` uses `seed + d * seed_stride`,
-// matching standard autoregressive decode bit-for-bit along any accepted root-to-leaf path.
 extern "C" __global__ void ion_sample_topk_finish_tree(const __nv_bfloat16* logits, float* stats,
     uint32_t* out, uint32_t vocab, float temperature, uint32_t k, float top_p, uint64_t seed,
     const SampleKey* shortlist, uint64_t seed_stride, const uint32_t* node_depths) {
@@ -971,7 +930,6 @@ extern "C" __global__ void ion_sample_topk_finish_tree(const __nv_bfloat16* logi
         top_p, seed + depth * seed_stride, shortlist + offset / 2, nullptr);
 }
 
-// Graph-capturable depth-indexed tree sampler: reads base seed from device memory `*seed_ptr`.
 extern "C" __global__ void ion_sample_topk_finish_tree_dynseed(const __nv_bfloat16* logits, float* stats,
     uint32_t* out, uint32_t vocab, float temperature, uint32_t k, float top_p,
     const uint64_t* seed_ptr, const SampleKey* shortlist, uint64_t seed_stride,
@@ -987,8 +945,6 @@ struct SparseProposalBatch {
 };
 static_assert(sizeof(SparseProposalBatch) == 924);
 
-// One conditional draft distribution per proposed row. The last target row
-// produces an ordinary bonus sample, using its original position in the RNG stream.
 extern "C" __global__ void ion_verify_sparse_topk_rows(const __nv_bfloat16* logits, float* stats,
     uint32_t* out, uint32_t vocab, float temperature, uint32_t k, float top_p, uint64_t seed,
     const SampleKey* shortlist, uint64_t seed_stride, const __grid_constant__ SparseProposalBatch drafts) {
@@ -1004,9 +960,6 @@ extern "C" __global__ void ion_verify_sparse_topk(const __nv_bfloat16* logits, f
     finish_shortlist(logits, stats, out, vocab, temperature, k, top_p, seed, shortlist, &proposal);
 }
 
-// Extracts target-token logits and parent->child draft-token logits for <=16 tree nodes
-// into `out_logits[0..16]` (target) and `out_logits[16..32]` (child) for opt-in typical acceptance.
-// Grid: [1, 1, 1], Block: [32, 1, 1].
 extern "C" __global__ void ion_tree_edge_logits(
     const __nv_bfloat16* logits,
     const uint32_t* tree_tokens,

@@ -1,6 +1,3 @@
-//! DFlash2 uses the target's embeddings and LM head. Only accepted target
-//! hidden states enter its per-sequence attention window.
-
 mod graphs;
 mod weights;
 
@@ -33,11 +30,9 @@ const MAX_POSITION: usize = 1 << 20;
 const COMMIT_ROWS: usize = 128;
 const KV_PLANE: usize = WINDOW * KV * size_of::<u16>();
 const SLOT_BYTES: usize = LAYERS * 2 * KV_PLANE;
-// Bf16CublasLt's shared per-handle cuBLASLt workspace in ion-hal.
 const CUBLAS_BYTES: usize = 4 << 20;
 const TOP16_PARTIAL: usize = DRAFT * VOCAB.div_ceil(1024) * 16;
 
-// This type describes device memory only. It is never instantiated on the host.
 #[repr(C, align(256))]
 struct Buffers {
     commit_taps: [u16; BLOCK * TAPS.len() * HIDDEN],
@@ -104,9 +99,6 @@ fn resident_bytes(weights: &Layout<'_>, workspace: usize) -> Result<(u64, u64)> 
     Ok((total, weights.pinned_bytes() as u64))
 }
 
-/// Device and mapped pinned-host bytes required by the selected drafter. Includes
-/// scratch, target-head logits, and all KV cache slots (including snapshots).
-/// Target hidden-state tap capture is reserved by the caller.
 pub fn dflash_memory(
     checkpoint_spec: &str,
     max_context: usize,
@@ -192,7 +184,6 @@ impl Dflash {
         let src = self.slot(src_slot)?;
         let dst = self.slot(dst_slot)?;
         if src_slot != dst_slot {
-            // SAFETY: both full slots belong to this cache and are disjoint.
             unsafe { dst.copy_from_device_async(src, SLOT_BYTES, stream)? };
         }
         Ok(())
@@ -252,11 +243,6 @@ impl Dflash {
         Ok(())
     }
 
-    /// Project accepted target rows into all five layer-specific draft KV windows.
-    ///
-    /// # Safety
-    /// `taps` must contain `rows` contiguous rows of five BF16 target hidden
-    /// states, live until the stream completes. Drive a drafter on one ordered stream.
     pub unsafe fn commit(
         &mut self,
         slot: usize,
@@ -271,8 +257,6 @@ impl Dflash {
         if slot == 0 && (1..=BLOCK).contains(&rows) {
             let params = buf!(self, graph_params);
             let staged = buf!(self, commit_taps);
-            // Only the fixed device address enters the graph. Taps can come
-            // from any offset of the verifier/prefill feature buffer.
             unsafe {
                 staged.copy_from_device_async(taps, rows * tap_width * 2, stream)?;
                 self.ops
@@ -286,7 +270,6 @@ impl Dflash {
             }
             return Ok(());
         }
-        // Rows older than the last complete window have no visible cache entries.
         let first = rows.saturating_sub(WINDOW);
         for start in (first..rows).step_by(COMMIT_ROWS) {
             let count = (rows - start).min(COMMIT_ROWS);
@@ -304,10 +287,6 @@ impl Dflash {
         Ok(())
     }
 
-    /// Commits a non-contiguous accepted root-to-leaf tree path from `taps` into DFlash2 KV.
-    ///
-    /// # Safety
-    /// `taps` holds `[<= 16, 5 * 2048]` BF16 target hidden states live on `stream`.
     pub unsafe fn commit_tree(
         &mut self,
         slot: usize,
@@ -348,11 +327,6 @@ impl Dflash {
         Ok(())
     }
 
-    /// Proposes a dynamic 16-node speculative tree (`[u32; 16]` tokens, `[i32; 16]` parents)
-    /// using the already-computed DFlash2 top-16 unary + bigram selector in one captured graph.
-    ///
-    /// # Safety
-    /// Same device-pointer contracts as `draft`.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn draft_tree(
         &mut self,
@@ -490,8 +464,6 @@ impl Dflash {
         Ok(())
     }
 
-    /// Waits on the lightweight DFlash2 tree readout event (while target Layer 0..1 run on GPU)
-    /// and decodes the DFS-ordered `(tokens, parents)` from pinned host RAM.
     pub fn wait_tree_verify_nodes(&self) -> Result<([u32; 16], [i32; 16])> {
         self.tree_ready.synchronize()?;
         unsafe { self.read_tree_verify_nodes() }
@@ -618,13 +590,6 @@ impl Dflash {
         Ok(())
     }
 
-    /// Propose seven successors to the anchor at `base_pos`. Positions strictly
-    /// before the anchor must already be committed to this slot.
-    ///
-    /// # Safety
-    /// The target embedding must be a BF16 [vocab, hidden] table. The LM head
-    /// must own valid device-resident weights for its declared format. Both
-    /// must remain live for the call. Use the same ordered stream as context commit.
     pub unsafe fn draft(
         &mut self,
         slot: usize,
@@ -656,8 +621,6 @@ impl Dflash {
             .collect())
     }
 
-    /// Reads only the realized conditional distribution at each visited selector node.
-    /// Uses the same device-pointer contracts and ordered stream as `draft`.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn draft_sparse(
         &mut self,
@@ -696,10 +659,8 @@ impl Dflash {
             };
             DRAFT
         ];
-        // SAFETY: repr(C) of u32 and f32 fields with no padding. Every bit pattern is valid.
         let bytes =
             unsafe { std::slice::from_raw_parts_mut(rows.as_mut_ptr().cast::<u8>(), BYTES) };
-        // The selector reuses the tile ID scratch after top-16 merge has finished.
         self.buffers
             .subregion(offset_of!(Buffers, tile_ids), BYTES)?
             .read_to_host_on_stream(bytes, stream)?;

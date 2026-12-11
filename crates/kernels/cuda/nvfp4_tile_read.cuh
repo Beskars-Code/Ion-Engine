@@ -1,6 +1,3 @@
-// Address a logical row without changing production GEMV/dequant arithmetic.
-// For a tiled weight, a null scale plane means each 288-byte tile interleaves
-// its 32 scale bytes after 256 value bytes. All tiles cover 16 rows by K32.
 template<bool Tiled>
 struct Nvfp4Row {
     const uint8_t *weights,*scales;

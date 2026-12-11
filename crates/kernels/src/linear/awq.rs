@@ -1,5 +1,3 @@
-//! Native INT4 AWQ group-128 linear backend (`Int4Awq`, M3) for Ampere+ GPUs.
-
 use std::cell::OnceCell;
 use std::ffi::c_void;
 
@@ -9,7 +7,6 @@ use super::{LinearBackend, LinearWeights, WeightFormat};
 use crate::error::Result;
 use crate::images;
 
-/// AWQ INT4: groups of 128 along K with FP16 scales and 4-bit zero-points.
 #[derive(Default)]
 pub struct Int4Awq {
     module: OnceCell<Module>,
@@ -82,7 +79,6 @@ impl LinearBackend for Int4Awq {
             block: [128, 1, 1],
             shared_mem_bytes: 0,
         };
-        // SAFETY: caller provides device pointers sized for `weights` and `tokens`.
         unsafe { func.launch(stream, cfg, &mut params)? };
         Ok(())
     }

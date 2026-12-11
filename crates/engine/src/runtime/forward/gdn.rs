@@ -26,7 +26,6 @@ pub(super) fn run_gdn_mixer(
 ) -> Result<()> {
     let t_u32 = t as u32;
     let qkv_dim = (2 * qk_heads + v_heads) * head_dim;
-    // SAFETY: GDN weights, recurrent state regions, and scratch buffers match layer dimensions.
     unsafe {
         linear.forward(
             stream,

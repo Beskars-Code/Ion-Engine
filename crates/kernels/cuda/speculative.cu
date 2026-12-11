@@ -1,8 +1,3 @@
-// M5 speculative decoding & unified zero-copy kernels:
-//   - ion_tree_attention_mask : applies speculative draft-tree visibility mask
-//   - ion_gdn_rollback        : copies GDN recurrent state + conv tail snapshot
-//   - ion_mtp_combine         : fused dual RMSNorm + concat for Qwen4 MTP head
-//   - ion_ple_gather_gpu      : GPU-side PLE gather for UnifiedCoherentArena (DGX Spark)
 
 #include <cuda_bf16.h>
 #include <math.h>
@@ -52,10 +47,6 @@ static __device__ __forceinline__ uint64_t ple_row_id(
     return h % num_entries;
 }
 
-// Applies a speculative draft-tree visibility mask to attention score logits
-// `scores[heads, tree_size, tree_size]`.
-// Node `key_idx` is visible to `query_idx` iff `key_idx` is `query_idx` or an
-// ancestor of `query_idx` via `parent_idx` (`parent_idx[root] = -1`).
 extern "C" __global__ void ion_tree_attention_mask(
     float* __restrict__ scores,
     const int32_t* __restrict__ parent_idx,
@@ -84,8 +75,6 @@ extern "C" __global__ void ion_tree_attention_mask(
     }
 }
 
-// Vectorized GPU copy restoring (or snapshotting) one Gated DeltaNet layer's
-// recurrent state matrix (FP32) and causal conv tail (BF16).
 extern "C" __global__ void ion_gdn_rollback(
     float* __restrict__ dst_rec_state,
     const float* __restrict__ src_rec_state,
@@ -112,10 +101,6 @@ extern "C" __global__ void ion_gdn_rollback(
     }
 }
 
-// Fused Qwen4 MTP input combination:
-//   out[0..hidden]          = RMSNorm(embed, embed_norm_w)
-//   out[hidden..2*hidden]   = RMSNorm(hidden_state, hidden_norm_w)
-// One block of 256 threads computes both norms and writes `out[2 * hidden]`.
 extern "C" __global__ void ion_mtp_combine(
     const __nv_bfloat16* __restrict__ embed,
     const __nv_bfloat16* __restrict__ hidden_state,
@@ -160,9 +145,6 @@ extern "C" __global__ void ion_mtp_combine(
     }
 }
 
-// GPU-side PLE n-gram gather directly from UnifiedCoherentArena (DGX Spark zero-copy).
-// `triples[tokens * 3]` holds `(t0, t1, t2)` for each token to gather.
-// Supports BF16 (`is_fp8 == 0`) and FP8 E4M3fn + optional block-128 FP32 `scale_inv` (`is_fp8 == 1`).
 extern "C" __global__ void ion_ple_gather_gpu(
     const uint8_t* __restrict__ table,
     const float* __restrict__ scale_inv,

@@ -1,10 +1,3 @@
-//! Online Suffix Automaton (SAM) draft source (`SamDraftSource`, Stage 2a).
-//!
-//! Indexes each active sequence's full token history (prompt + multi-turn context +
-//! generated tokens) in O(1) amortized time per token with zero VRAM overhead,
-//! finding the longest exact suffix match of arbitrary length and its most recent
-//! continuation. Replaces the narrow fixed-length n-gram scan behind `DraftSource`.
-
 use std::collections::HashMap;
 
 use super::sources::{DraftContext, DraftSource, DraftToken};
@@ -18,12 +11,8 @@ const MAX_POS_PROPAGATION: usize = 16;
 struct SamState {
     len: usize,
     link: i32,
-    /// Earliest end index (never overwritten, guarantees fallback if `last_pos` hits the tail).
     first_pos: usize,
-    /// Most recent end index in `SequenceSam::tokens` for this equivalence class.
     last_pos: usize,
-    /// Outgoing transitions `(token_id, next_state)`. Average out-degree in a
-    /// suffix automaton is < 1.5, so a compact linear vec beats a per-state map.
     edges: Vec<(u32, u32)>,
 }
 
@@ -116,8 +105,6 @@ impl SequenceSam {
         }
         self.last_state = cur;
 
-        // Propagate the most recent end position up a bounded number of suffix links
-        // so longer recurring phrases favor their latest occurrence in chat/code.
         let mut link = self.states[cur].link;
         let mut hops = 0usize;
         while link > 0 && hops < MAX_POS_PROPAGATION {
@@ -127,9 +114,6 @@ impl SequenceSam {
         }
     }
 
-    /// Synchronizes the automaton with `prefix` (all committed tokens strictly
-    /// before `last_token`). Handles incremental appends in O(new tokens) and
-    /// cleanly rebuilds if a prefix restore or rollback shortened/changed history.
     fn sync_prefix(&mut self, prefix: &[u32]) {
         if self.tokens.len() <= prefix.len()
             && self.tokens.as_slice() == &prefix[..self.tokens.len()]
@@ -147,8 +131,6 @@ impl SequenceSam {
         }
     }
 
-    /// Finds the longest suffix of `query` (ending with `last_token`) that appeared
-    /// earlier in `self.tokens`, returning `(match_len, continuation_tokens)`.
     fn match_suffix(&self, query: &[u32], depth: usize) -> (usize, Vec<u32>) {
         if self.tokens.is_empty() || query.is_empty() || depth == 0 {
             return (0, Vec::new());
@@ -184,7 +166,6 @@ impl SequenceSam {
     }
 }
 
-/// Suffix-Automaton speculative draft source (O(1) incremental indexing, zero VRAM).
 pub struct SamDraftSource {
     sequences: HashMap<SequenceId, SequenceSam>,
     min_match: usize,
@@ -204,7 +185,6 @@ impl SamDraftSource {
         }
     }
 
-    /// Queries the sequence's suffix automaton for `(match_len, continuation)`.
     pub fn query(&mut self, ctx: &DraftContext<'_>, depth: usize) -> (usize, Vec<DraftToken>) {
         if depth == 0 {
             return (0, Vec::new());
@@ -220,8 +200,6 @@ impl SamDraftSource {
             .sequences
             .entry(ctx.seq_id)
             .or_insert_with(SequenceSam::new);
-        // Index `history` (strictly before `last_token`) so any match in `sam` is
-        // guaranteed to have at least one earlier occurrence before the current tail.
         sam.sync_prefix(history);
 
         let prefix_tail = history.len().saturating_sub(MAX_QUERY_WINDOW - 1);

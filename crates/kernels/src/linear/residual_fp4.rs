@@ -1,4 +1,3 @@
-//! Small-batch (`M <= 16`) Blackwell FP4xFP4 projections with a second FP4 pass for the activation residual.
 use std::ffi::c_void;
 
 use ion_hal::{DevicePtr, DiscreteVramArena, LaunchConfig, MemoryBackend, Module, Region, Stream};
@@ -8,8 +7,6 @@ use crate::{Result, images};
 
 pub(super) const MAX_ROWS: usize = 16;
 pub(super) const MAX_WIDTH: usize = 2048;
-// Two passes of half-byte values (total 1 byte/element) and two one-byte scales per group of 16
-// (total 1/8 byte/element), plus one FP32 scale per row.
 const MAX_CODE_BYTES: usize = MAX_ROWS * MAX_WIDTH;
 const MAX_SCALE_BYTES: usize = MAX_CODE_BYTES / 8;
 pub const DENSE_RESIDUAL_WORKSPACE_BYTES: usize =
@@ -37,7 +34,6 @@ impl ResidualFp4 {
             && matches!(weights.out_features, 4096 | 8192)
     }
 
-    /// Both kernels enqueue on the target runtime's stream and reuse the same scratch region.
     pub unsafe fn forward(
         &self,
         stream: &Stream,
@@ -52,7 +48,6 @@ impl ResidualFp4 {
         }
     }
 
-    /// Packs `x` once into `self.scratch` and projects two weight matrices sharing `x`.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn forward_pair(
         &self,
@@ -72,7 +67,6 @@ impl ResidualFp4 {
         }
     }
 
-    /// Packs `x` once into `self.scratch` and projects three weight matrices sharing `x`.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn forward_triple(
         &self,

@@ -1,9 +1,3 @@
-// Qwen Sparse Attention (QSA) kernels (M0 + M2):
-// - QK-norm + partial RoPE (supports scalar or device-pointer position for CUDA Graphs)
-// - KV + indexer cache append (supports scalar or device-pointer position)
-// - Parallel MQA block indexer scoring (grid-stride for fixed CUDA Graph grids)
-// - Parallel block-level top-k block selection with exact IEEE-754 tie-break
-// - Sparse GQA prefill attention + Split-K FlashDecoding for decode
 
 #include "qsa_common.cuh"
 
@@ -39,7 +33,6 @@ __device__ __forceinline__ float qsa_fp4_packed_lane_to_f32(uint8_t packed, uint
 #endif
 }
 
-// Nearest OCP FP4 E2M1 quantization in [-6, 6].
 __device__ __forceinline__ uint8_t qsa_f32_to_fp4(float x) {
     uint8_t sign = (x < 0.0f) ? 8u : 0u;
     float a = fabsf(x);
@@ -55,7 +48,6 @@ __device__ __forceinline__ uint8_t qsa_f32_to_fp4(float x) {
     return sign | code;
 }
 
-// Dequantizes one K or V element from BF16 (kv_mode=0), FP8 (kv_mode=1), or NVFP4 (kv_mode=2).
 __device__ __forceinline__ float load_kv_elem(
     const void* cache,
     const void* scales,
@@ -76,7 +68,6 @@ __device__ __forceinline__ float load_kv_elem(
         const float* sc = reinterpret_cast<const float*>(scales);
         return qsa_fp8_to_f32(p[head_slot * head_dim + d]) * sc[head_slot];
     }
-    // kv_mode == 2: NVFP4 packed E2M1 + per-16 FP8 scale
     const uint8_t* p = reinterpret_cast<const uint8_t*>(cache);
     const uint8_t* sc = reinterpret_cast<const uint8_t*>(scales);
     uint32_t half_dim = (head_dim + 1u) >> 1;
@@ -90,7 +81,6 @@ __device__ __forceinline__ uint32_t load_start_pos(const uint32_t* pos_ptr, uint
     return pos_ptr ? *pos_ptr : fallback;
 }
 
-// Per-head RMSNorm followed by split-half RoPE on the first `rope_dim` elements.
 __device__ __forceinline__ void head_rmsnorm_rope_impl(
     __nv_bfloat16* x,
     const __nv_bfloat16* weight,
@@ -154,7 +144,6 @@ __device__ __forceinline__ void head_rmsnorm_rope_impl(
     }
 }
 
-// Grid: (tokens, heads). Block: power-of-two in 32..=256.
 extern "C" __global__ void ion_head_rmsnorm_rope(
     __nv_bfloat16* x,
     const __nv_bfloat16* weight,
@@ -174,7 +163,6 @@ extern "C" __global__ void ion_head_rmsnorm_rope(
     head_rmsnorm_rope_impl(x, weight, t, h, start_pos + t, heads, head_dim, rope_dim, eps, rope_theta);
 }
 
-// Tree-depth RoPE variant (`pos = start_pos + node_depths[t]`).
 extern "C" __global__ void ion_head_rmsnorm_rope_tree(
     __nv_bfloat16* x,
     const __nv_bfloat16* weight,
@@ -195,7 +183,6 @@ extern "C" __global__ void ion_head_rmsnorm_rope_tree(
     head_rmsnorm_rope_impl(x, weight, t, h, start_pos + node_depths[t], heads, head_dim, rope_dim, eps, rope_theta);
 }
 
-// Appends K, V, and indexer K for `tokens` consecutive positions starting at `start_pos`.
 extern "C" __global__ void ion_kv_cache_append(
     const __nv_bfloat16* k_in,
     const __nv_bfloat16* v_in,
@@ -243,7 +230,6 @@ struct QsaAcceptedPath {
     uint32_t len;
 };
 
-// Commits `path.len` accepted BF16 tree nodes into paged KV cache at `start_pos..start_pos+path.len`.
 extern "C" __global__ void ion_kv_cache_append_tree(
     const __nv_bfloat16* k_in,
     const __nv_bfloat16* v_in,
@@ -428,9 +414,6 @@ __device__ __forceinline__ void kv_cache_append_quant_one(
     }
 }
 
-// Quantized KV cache append (M3) for FP8 (kv_mode=1) and NVFP4 (kv_mode=2).
-// Grid: (tokens, kv_heads), Block: power-of-two in 32..=256.
-// Shared memory: (2 * head_dim + blockDim.x) * sizeof(float).
 extern "C" __global__ void ion_kv_cache_append_quant(
     const __nv_bfloat16* k_in,
     const __nv_bfloat16* v_in,
@@ -472,7 +455,6 @@ extern "C" __global__ void ion_kv_cache_append_quant(
     );
 }
 
-// Commits `path.len` accepted tree nodes into quantized paged KV cache at `start_pos..start_pos+path.len`.
 extern "C" __global__ void ion_kv_cache_append_quant_tree(
     const __nv_bfloat16* k_in,
     const __nv_bfloat16* v_in,
@@ -538,9 +520,6 @@ struct QsaCommitQuantBatch {
     QsaCommitQuantLayer layers[16];
 };
 
-// Batched multi-layer quantized KV commit for accepted tree nodes (1 launch for up to 16 QSA layers).
-// Grid: (path.len, max_kv_heads, num_layers), Block: power-of-two in 32..=256.
-// Shared memory: (2 * max_head_dim + blockDim.x) * sizeof(float).
 extern "C" __global__ void ion_kv_cache_append_quant_layers_tree(
     const __grid_constant__ QsaCommitQuantBatch batch,
     const uint32_t* block_table,
@@ -566,8 +545,6 @@ extern "C" __global__ void ion_kv_cache_append_quant_layers_tree(
     );
 }
 
-// Computes per-block max indexer score for each (query token t, block blk) using
-// a grid-stride loop over active blocks so fixed-grid CUDA Graphs handle any context length.
 extern "C" __global__ void ion_qsa_block_scores(
     const __nv_bfloat16* idx_q,
     const __nv_bfloat16* idx_k_cache,
@@ -618,7 +595,6 @@ extern "C" __global__ void ion_qsa_block_scores(
     }
 }
 
-// Inclusive scan across eight warps. Only the warp totals cross warp boundaries.
 __device__ __forceinline__ void qsa_scan_256(uint32_t* s_buf, uint32_t tid) {
     __shared__ uint32_t s_warp_totals[8];
     uint32_t lane = tid & 31u;
@@ -639,8 +615,6 @@ __device__ __forceinline__ void qsa_scan_256(uint32_t* s_buf, uint32_t tid) {
     __syncthreads();
 }
 
-// Finds the descending bin index in `s_hist[0..num_bins]` where cumulative count crosses `remaining`.
-// Requires `blockDim.x == 256` and `num_bins` divisible by 256 (`1024` or `2048`).
 __device__ __forceinline__ void qsa_hist_find_bin(
     const uint32_t* s_hist,
     uint32_t num_bins,
@@ -677,9 +651,6 @@ __device__ __forceinline__ void qsa_hist_find_bin(
     __syncthreads();
 }
 
-// Exact 4-pass radix top-k over `scores[0..n]` choosing `want` largest ordered IEEE-754 keys
-// with deterministic smaller-index tie breaking, emitted in ascending block order into `out[0..want]`.
-// Requires `blockDim.x == 256` and `0 < want < n`.
 __device__ __forceinline__ void qsa_radix_select_topk(
     const float* scores,
     uint32_t n,
@@ -693,7 +664,6 @@ __device__ __forceinline__ void qsa_radix_select_topk(
     __shared__ uint32_t s_write_pos;
     __shared__ uint32_t s_tie_taken;
 
-    // Pass 0: top 11 bits (31..21), 2048 bins.
     for (uint32_t i = tid; i < 2048u; i += 256u) s_hist[i] = 0u;
     __syncthreads();
     for (uint32_t b = tid; b < n; b += 256u) {
@@ -705,7 +675,6 @@ __device__ __forceinline__ void qsa_radix_select_topk(
     uint32_t bin0 = s_found[0];
     uint32_t remaining = want - s_found[1];
 
-    // Pass 1: middle 11 bits (20..10), 2048 bins.
     for (uint32_t i = tid; i < 2048u; i += 256u) s_hist[i] = 0u;
     __syncthreads();
     for (uint32_t b = tid; b < n; b += 256u) {
@@ -720,7 +689,6 @@ __device__ __forceinline__ void qsa_radix_select_topk(
     remaining -= s_found[1];
     uint32_t hi22 = (bin0 << 11) | bin1;
 
-    // Pass 2: low 10 bits (9..0), 1024 bins.
     for (uint32_t i = tid; i < 1024u; i += 256u) s_hist[i] = 0u;
     __syncthreads();
     for (uint32_t b = tid; b < n; b += 256u) {
@@ -734,7 +702,6 @@ __device__ __forceinline__ void qsa_radix_select_topk(
     uint32_t tau_key = (hi22 << 10) | s_found[0];
     uint32_t tie_budget = remaining - s_found[1];
 
-    // Pass 3: single ascending compaction pass with exact smaller-ID tie-break.
     if (tid == 0u) {
         s_write_pos = 0u;
         s_tie_taken = 0u;
@@ -752,7 +719,6 @@ __device__ __forceinline__ void qsa_radix_select_topk(
         }
         uint32_t tie_base = s_tie_taken;
         s_buf[tid] = is_tie;
-        // Both decisions are uniform across the block, including partial tiles.
         bool needs_ties = tie_base < tie_budget;
         if (!__syncthreads_or(is_strict || (is_tie && needs_ties))) continue;
 
@@ -781,9 +747,6 @@ __device__ __forceinline__ void qsa_radix_select_topk(
     }
 }
 
-// Parallel block-level top-k selection (M2 + 1M radix): 1 block (256 threads) per token.
-// Always retains the current block (`last_blk`) and chooses exact top `(topk_blocks - 1)`
-// prior blocks with deterministic smaller-index tie-breaking, emitted in ascending order.
 extern "C" __global__ void ion_qsa_select_topk(
     const float* block_scores,
     uint32_t* selected_blocks,
@@ -826,8 +789,6 @@ extern "C" __global__ void ion_qsa_select_topk(
     }
 }
 
-// Maps a compressed QSA group index (`blk = pos / block_size`) into the paged pool when
-// `KV_PAGE_TOKENS (64)` is divisible by `block_size` (`groups_per_page = 64 / block_size`).
 __device__ __forceinline__ uint32_t map_kv_group(
     const uint32_t* block_table,
     uint32_t blk,
@@ -839,8 +800,6 @@ __device__ __forceinline__ uint32_t map_kv_group(
     return block_table[page] * groups_per_page + off;
 }
 
-// Compresses one completed `block_size`-token group (already accumulated as BF16 mean in `s_k`)
-// via `+1`-shifted `idx_k_norm` RMSNorm + group-start RoPE and stores FP8 E4M3 into `idx_k_cache`.
 __device__ __forceinline__ void qsa_compress_group_store(
     float* s_k,
     float* s_red,
@@ -894,9 +853,6 @@ __device__ __forceinline__ void qsa_compress_group_store(
     __syncthreads();
 }
 
-// Race-free online official QSA indexer compression:
-// CTA 0 owns the only group that may bridge `idx_k_tail` (gi == 0) AND updates `idx_k_tail`
-// for the new incomplete remainder after compressing gi == 0; CTAs >= 1 only touch `idx_k_in`.
 template<bool IsTree>
 __device__ __forceinline__ void qsa_compress_idx_k_impl(
     const __nv_bfloat16* idx_k_in,
@@ -1043,9 +999,6 @@ struct QsaCompressIdxBatch {
     QsaCompressIdxLayer layers[16];
 };
 
-// Batched multi-layer official QSA indexer compression for accepted tree nodes (1 launch for <= 16 layers).
-// Grid: (max_groups, num_layers, 1), Block: power-of-two in 32..=256.
-// Shared memory: (max_idx_dim + blockDim.x) * sizeof(float).
 extern "C" __global__ void ion_qsa_compress_idx_k_layers_tree(
     const __grid_constant__ QsaCompressIdxBatch batch,
     const uint32_t* block_table,
@@ -1062,10 +1015,6 @@ extern "C" __global__ void ion_qsa_compress_idx_k_layers_tree(
     );
 }
 
-// Warp-tiled multi-row scorer over pre-compressed FP8 E4M3 official QSA indexer keys (`idx_k_cache`).
-// Loads each compressed key group ONCE into registers (128 B/group, 2x less VRAM & bandwidth than BF16)
-// and scores all `tokens` query rows.
-// Grid: (grid_blocks, 1, 1), Block: 128 threads (4 warps).
 template<bool PrefixOnly>
 __device__ __forceinline__ void qsa_block_scores_compressed_impl(
     const __nv_bfloat16* idx_q,
@@ -1196,8 +1145,6 @@ extern "C" __global__ void ion_qsa_block_scores_compressed(
     );
 }
 
-// One CTA covers 16 tokens and a 16-group FP8 KV page. Each warp multiplies
-// four tokens' four query heads by that page, with a separate dot per head.
 extern "C" __global__ void ion_qsa_block_scores_compressed_tree(
     const __nv_bfloat16* idx_q,
     const uint8_t* idx_k_cache,
@@ -1218,13 +1165,6 @@ extern "C" __global__ void ion_qsa_block_scores_compressed_tree(
     );
 }
 
-// Official Qwen4MoeTextSparseIndexer compressed-key block scoring (F18):
-// For each complete compression group `blk` (`0..seq_len / block_size`), averages raw
-// keys across `block_size` tokens in FP32, rounds to BF16, applies `+1`-shifted
-// `k_layernorm`, applies partial RoPE at group-start position `blk * block_size`,
-// and scores `sum_h relu(dot(idx_q[t, h], k_group)) / sqrt(idx_head_dim)`.
-// Grid: (grid_blocks, tokens, 1), Block: power-of-two in 32..=256.
-// Shared memory: (idx_head_dim + blockDim.x) * sizeof(float).
 template<bool PrefixOnly>
 __device__ __forceinline__ void qsa_block_scores_official_impl(
     const __nv_bfloat16* idx_q,
@@ -1458,9 +1398,6 @@ extern "C" __global__ void ion_qsa_select_topk_official_tree(
     );
 }
 
-// Deduplicates selected sparse block IDs across `rows` (`<= 16`) into `unique_blocks[0..U]`
-// and remaps `sel_blocks[r, j]` -> `staged_sel_blocks[r, j] = u` in one 256-thread CTA (<5 us).
-// Grid: (1, 1, 1), Block: (256, 1, 1).
 extern "C" __global__ void ion_qsa_dedup_blocks(
     const uint32_t* sel_blocks,
     const uint32_t* sel_counts,
@@ -1583,9 +1520,6 @@ __device__ __forceinline__ uint32_t qsa_block_start(
     return (stage_orig_blocks ? stage_orig_blocks->blocks()[block] : block) * block_size;
 }
 
-// Gathers unique selected sparse KV blocks from `DEVICEMAP` pinned host RAM into a contiguous
-// VRAM staging buffer using coalesced 128-bit `uint4` loads so FlashDecoding runs at GDDR7 speed.
-// Grid: (min(max_unique, 512), 1, 1), Block: (128, 1, 1) (4 warps = 4 blocks per CTA iteration).
 extern "C" __global__ void ion_qsa_gather_sparse_kv(
     const void* src_k,
     const void* src_v,
@@ -1706,9 +1640,6 @@ extern "C" __global__ void ion_qsa_gather_sparse_kv(
     }
 }
 
-// Sparse GQA attention over selected blocks (prefill & general path).
-// Grid: (tokens, q_heads), Block: power-of-two in 32..=256.
-// Shared memory: (head_dim + blockDim.x) * sizeof(float).
 extern "C" __global__ void ion_qsa_sparse_attn(
     const __nv_bfloat16* q,
     const void* k_cache,
@@ -1808,9 +1739,6 @@ __device__ __forceinline__ float2 qsa_fp4_pair_to_f32(uint8_t packed) {
 #endif
 }
 
-// Qwen4 NVFP4 prefill: eight warps per row and head, each processing its own
-// selected blocks. Lanes read adjacent packed bytes and reduce each key within
-// a warp. The CTA only synchronizes to combine the eight softmax accumulators.
 extern "C" __global__ __launch_bounds__(256) void ion_qsa_sparse_attn_nvfp4_prefill(
     const __nv_bfloat16* q,
     const uint32_t* k_cache,
@@ -1930,31 +1858,26 @@ extern "C" __global__ __launch_bounds__(256) void ion_qsa_sparse_attn_nvfp4_pref
     out[row + lane * DIMS_PER_LANE + warp] = __float2bfloat16(value / total);
 }
 
-// Tensor-Core FlashAttention-2 causal NVFP4 dense prefill for Qwen4 GQA-8 (`head_dim == 256`).
-// Each 128-thread CTA owns 8 Q tokens x 8 Q heads (64 Q rows: 4 warps x 16 rows/warp) and tiles
-// 16 contiguous KV tokens per iteration, sharing each NVFP4 dequant across all 64 Q rows and
-// computing both `Q @ K^T` and `P @ V` on BF16 `m16n8k16` Tensor Cores with zero SMEM round-trip for P.
-// Grid: (ceil(tokens / 8), 2, 1), Block: (128, 1, 1).
 extern "C" __global__ __launch_bounds__(128, 2) void ion_qsa_dense_attn_nvfp4_prefill_tc(
     const __nv_bfloat16* __restrict__ q,
     const uint32_t* __restrict__ k_cache,
     const uint32_t* __restrict__ v_cache,
     const uint8_t* __restrict__ k_scales,
     const uint8_t* __restrict__ v_scales,
-    const uint32_t* /*selected_blocks*/,
-    const uint32_t* /*selected_counts*/,
+    const uint32_t* ,
+    const uint32_t* ,
     __nv_bfloat16* __restrict__ out,
     const uint32_t* pos_ptr,
     const uint32_t* __restrict__ block_table,
-    const QsaStagedBlocks* /*stage_orig_blocks*/,
+    const QsaStagedBlocks* ,
     uint32_t tokens,
     uint32_t start_pos_val,
-    uint32_t /*q_heads*/,
-    uint32_t /*kv_heads*/,
-    uint32_t /*head_dim*/,
-    uint32_t /*block_size*/,
-    uint32_t /*topk_blocks*/,
-    uint32_t /*kv_mode*/
+    uint32_t ,
+    uint32_t ,
+    uint32_t ,
+    uint32_t ,
+    uint32_t ,
+    uint32_t
 ) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const uint32_t tid = threadIdx.x;
@@ -1970,7 +1893,6 @@ extern "C" __global__ __launch_bounds__(128, 2) void ion_qsa_dense_attn_nvfp4_pr
     const uint32_t valid_toks = (t_base + 8u < tokens) ? 8u : (tokens - t_base);
     const uint32_t max_kv_len = start_pos + t_base + valid_toks;
 
-    // 33.0 KiB (s_q) + 12.0 KiB (s_kv union) = 45.0 KiB static SMEM -> 2 CTAs/SM on Blackwell.
     __shared__ __align__(16) __nv_bfloat16 s_q[64][264];
     union KvTileSmem {
         __nv_bfloat16 k[16][264];
@@ -2008,7 +1930,6 @@ extern "C" __global__ __launch_bounds__(128, 2) void ion_qsa_dense_attn_nvfp4_pr
     float o[32][4] = {};
 
     for (uint32_t kv0 = 0u; kv0 < max_kv_len; kv0 += 16u) {
-        // kv0 is a multiple of 16 and KV_PAGE_TOKENS == 64, so kv0..kv0+15 share one physical page.
         const uint32_t phys0 = map_kv_slot(block_table, kv0);
 
         #pragma unroll
@@ -2188,9 +2109,6 @@ extern "C" __global__ __launch_bounds__(128, 2) void ion_qsa_dense_attn_nvfp4_pr
 #endif
 }
 
-// Split-K FlashDecoding Stage 1 (M2 + M3 quantized KV): parallelizes single-token decode across KV block splits.
-// Grid: (q_heads, num_splits, 1), Block: power-of-two in 32..=256.
-// Shared memory: (head_dim + blockDim.x) * sizeof(float).
 extern "C" __global__ void ion_qsa_flash_decode_split(
     const __nv_bfloat16* q,
     const void* k_cache,
@@ -2303,8 +2221,6 @@ extern "C" __global__ void ion_qsa_flash_decode_split(
     }
 }
 
-// Scores 64 selected positions per tile across 8 warps, then computes the exact
-// 64-wide online-softmax factors in two warps (3 barriers per 64 tokens vs 16).
 template<uint32_t Mode>
 __device__ __forceinline__ void qsa_flash_split_256(
     const __nv_bfloat16* q, const void* k_cache, const void* v_cache,
@@ -2351,8 +2267,6 @@ __device__ __forceinline__ void qsa_flash_split_256(
                                                lane + 32 * i, kv_heads, 256);
                         p[i] = __fmul_rn(query[i], k);
                     }
-                    // Match the 256-thread tree: 128, 64 and 32 dimension strides
-                    // within the lane followed by 16, 8, 4, 2 and 1 lane strides.
                     float a = (p[0] + p[4]) + (p[2] + p[6]);
                     float b = (p[1] + p[5]) + (p[3] + p[7]);
                     float dot = a + b;
@@ -2369,7 +2283,6 @@ __device__ __forceinline__ void qsa_flash_split_256(
         }
         __syncthreads();
 
-        // Warps 0 and 1 derive exact sequential online-softmax factors for all 64 slots.
         if (warp < 2u) {
             float previous = maximum;
             if (warp == 1u) {
@@ -2445,11 +2358,6 @@ extern "C" __global__ void ion_qsa_flash_decode_split_256(
     #undef QSA_SPLIT_256_ARGS
 }
 
-// Tree-aware QSA split-K decode for head_dim=256 (`M <= 16` tree nodes).
-// All splits attend to the committed prefix `0..start_pos-1` in paged KV cache;
-// split 0 additionally attends to this node's tree ancestors `{a : (mask >> a) & 1}`
-// directly from the BF16 tree K/V scratch (`tree_k`, `tree_v`), keeping sibling
-// branches 100% isolated with zero KV cache pollution or rollback.
 template<uint32_t Mode>
 __device__ __forceinline__ void qsa_flash_split_256_tree(
     const __nv_bfloat16* q, const void* k_cache, const void* v_cache,
@@ -2565,7 +2473,6 @@ __device__ __forceinline__ void qsa_flash_split_256_tree(
         __syncthreads();
     }
 
-    // Split 0 attends to this node's tree ancestors (at most 16 nodes in BF16 scratch).
     if (do_tree) {
         for (uint32_t sub = warp; sub < 16u; sub += 8u) {
             float score = -1.0e30f;
@@ -2666,10 +2573,6 @@ extern "C" __global__ void ion_qsa_flash_decode_split_256_tree(
     #undef QSA_TREE_ARGS
 }
 
-// Qwen4 GQA-8 shared-KV NVFP4 split-K FlashDecoding (`q_heads=16, kv_heads=2, head_dim=256, block_size=4`).
-// One CTA owns `(kv_head, split, row)` and its 8 warps own all 8 Q heads for that KV head, cutting
-// CTA count and KV cache memory traffic by 8x while loading 8 FP4 elements per 32-bit transaction.
-// Grid: (2, num_splits, rows), Block: (256, 1, 1).
 template<bool TreeMode, bool ReadHot = false>
 __device__ __forceinline__ void qsa_flash_split_256_nvfp4_gqa8_impl(
     const __nv_bfloat16* __restrict__ q,
@@ -2721,7 +2624,6 @@ __device__ __forceinline__ void qsa_flash_split_256_nvfp4_gqa8_impl(
     const uint32_t seq_limit = TreeMode ? start_pos : (start_pos + row + 1u);
     const uint32_t* sel = selected_blocks + static_cast<size_t>(row) * selected_stride;
 
-    // Load 8 query elements per lane via one 128-bit transaction, pre-scaled by 1/sqrt(256).
     const uint4 q_pack = reinterpret_cast<const uint4*>(q + row_head * 256u)[lane];
     const __nv_bfloat162* q_pairs = reinterpret_cast<const __nv_bfloat162*>(&q_pack);
     float query[8];
@@ -2742,8 +2644,6 @@ __device__ __forceinline__ void qsa_flash_split_256_nvfp4_gqa8_impl(
     __shared__ float s_vs[16][16];
     __shared__ uint32_t s_valid[4];
 
-    // Batch 4 blocks (16 tokens) per barrier: warps 0..3 load K, warps 4..7 load V in parallel,
-    // cutting __syncthreads() 4x and rescaling `acc[0..7]` once per 4-token block instead of per token.
     for (uint32_t bi = first; bi < end; bi += 4u) {
         const uint32_t bc = min(4u, end - bi);
         const uint32_t b_load = warp & 3u;
@@ -2907,8 +2807,8 @@ extern "C" __global__ __launch_bounds__(256) void ion_qsa_flash_decode_split_256
     const uint32_t* selected_counts, float* partial_m, float* partial_l,
     float* partial_o, const uint32_t* pos_ptr, const uint32_t* block_table,
     const QsaStagedBlocks* stage_orig_blocks,
-    uint32_t start_pos_val, uint32_t /*q_heads*/, uint32_t /*kv_heads*/, uint32_t /*head_dim*/,
-    uint32_t /*block_size*/, uint32_t num_splits, uint32_t /*kv_mode*/, uint32_t selected_stride
+    uint32_t start_pos_val, uint32_t , uint32_t , uint32_t ,
+    uint32_t , uint32_t num_splits, uint32_t , uint32_t selected_stride
 ) {
     qsa_flash_split_256_nvfp4_gqa8_impl<false>(
         q,
@@ -2930,8 +2830,8 @@ extern "C" __global__ __launch_bounds__(256) void ion_qsa_flash_decode_split_256
     float* partial_o, const uint32_t* pos_ptr, const uint32_t* block_table,
     const QsaStagedBlocks* stage_orig_blocks,
     const __nv_bfloat16* tree_k, const __nv_bfloat16* tree_v, const uint32_t* ancestor_masks,
-    uint32_t start_pos_val, uint32_t tree_nodes, uint32_t /*q_heads*/, uint32_t /*kv_heads*/,
-    uint32_t /*head_dim*/, uint32_t /*block_size*/, uint32_t num_splits, uint32_t /*kv_mode*/,
+    uint32_t start_pos_val, uint32_t tree_nodes, uint32_t , uint32_t ,
+    uint32_t , uint32_t , uint32_t num_splits, uint32_t ,
     uint32_t selected_stride
 ) {
     qsa_flash_split_256_nvfp4_gqa8_impl<true>(
@@ -2954,8 +2854,8 @@ extern "C" __global__ __launch_bounds__(256) void ion_qsa_flash_decode_split_256
     float* partial_o, const uint32_t* pos_ptr, const uint32_t* block_table,
     const QsaStagedBlocks* stage_orig_blocks,
     const __nv_bfloat16* tree_k, const __nv_bfloat16* tree_v, const uint32_t* ancestor_masks,
-    uint32_t start_pos_val, uint32_t tree_nodes, uint32_t /*q_heads*/, uint32_t /*kv_heads*/,
-    uint32_t /*head_dim*/, uint32_t /*block_size*/, uint32_t num_splits, uint32_t /*kv_mode*/,
+    uint32_t start_pos_val, uint32_t tree_nodes, uint32_t , uint32_t ,
+    uint32_t , uint32_t , uint32_t num_splits, uint32_t ,
     uint32_t selected_stride
 ) {
     qsa_flash_split_256_nvfp4_gqa8_impl<true, true>(
@@ -2971,8 +2871,6 @@ extern "C" __global__ __launch_bounds__(256) void ion_qsa_flash_decode_split_256
     );
 }
 
-// Split-K FlashDecoding Stage 2 (M2): combines partial LSE states across splits.
-// Grid: (q_heads, 1, 1), Block: power-of-two in 32..=256.
 extern "C" __global__ void ion_qsa_flash_decode_combine(
     const float* partial_m,
     const float* partial_l,

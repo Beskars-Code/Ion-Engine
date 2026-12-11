@@ -34,7 +34,6 @@ pub(super) fn load_gdn(
     {
         upload_linear(model, arenas, pool, &ab_name, 2 * v_heads, h)?.0
     } else {
-        // Official HF Qwen4 stores separate `in_proj_a.weight` and `in_proj_b.weight` (F18).
         upload_concat_bf16_rows(
             model,
             arenas,
@@ -150,7 +149,6 @@ pub(super) fn load_qsa(
     let fused_idx_name = format!("{base}.indexer.index_qk_proj.weight");
     let (index_q_proj, index_k_proj, idx_q_norm, idx_k_norm, index_head_weights) =
         if model.weights.contains(&fused_idx_name) {
-            // Official HF QSA indexer: fused `index_qk_proj` + `q_layernorm` + `k_layernorm` (F18).
             let (iq, ik) = upload_split_bf16_rows(
                 model,
                 arenas,

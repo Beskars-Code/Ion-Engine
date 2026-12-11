@@ -19,7 +19,6 @@ pub(super) fn load_mtp_weights(
     let h = config.hidden_size as usize;
     let b = config.hyper_branches as usize;
     let r = config.hyper_rank as usize;
-    // Official HuggingFace Qwen4 MTP layout (F20).
     let off_emb = find_first_tensor(
         model,
         &[
@@ -58,7 +57,6 @@ pub(super) fn load_mtp_weights(
             h,
         )?
         .0;
-        // Official MTP layer 0 is a QSA + MoE decoder layer; take specs from the model's QSA layer.
         let qsa_spec = config
             .layers
             .iter()

@@ -5,7 +5,6 @@ use super::{Allocation, DevicePtr, MemoryBackend, Region, Residency};
 use crate::error::{Result, check};
 use crate::ffi::driver::{self, CUdeviceptr};
 
-/// One VRAM slab for hot weights, KV blocks and recurrent state (RTX 5080).
 pub struct DiscreteVramArena {
     alloc: Arc<Allocation>,
     base: CUdeviceptr,
@@ -15,7 +14,6 @@ pub struct DiscreteVramArena {
 impl DiscreteVramArena {
     pub fn new(capacity: usize) -> Result<Self> {
         let mut base = 0;
-        // SAFETY: out-pointer is a valid local; requires a current context.
         check("cuMemAlloc", unsafe {
             driver::cuMemAlloc_v2(&mut base, capacity)
         })?;

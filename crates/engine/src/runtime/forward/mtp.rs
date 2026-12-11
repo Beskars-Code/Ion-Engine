@@ -22,9 +22,6 @@ use crate::scheduler::{SamplingParams, SequenceId};
 const MTP_RNG_DOMAIN: u64 = 0xD6E8_FEB8_6659_FD93;
 
 impl Qwen4Runtime {
-    /// Drafts `depth` candidate tokens autoregressively using the native Qwen4 MTP
-    /// head (`ion_mtp_combine` -> `eh_proj` -> `head_norm` -> shared `lm_head`) with
-    /// zero main-transformer layer passes (M5).
     pub fn draft_mtp_tokens(
         &mut self,
         id: SequenceId,
@@ -42,7 +39,6 @@ impl Qwen4Runtime {
         let h = self.config.hidden_size;
         let vocab = self.config.vocab_size;
         let greedy = sampling.temperature <= 0.0 || sampling.top_k == 1;
-        // Leave room for the prepended `last_token` so verification has <= MAX_VERIFY_TOKENS rows (F1).
         let depth = depth.min(MAX_VERIFY_TOKENS - 1);
         if depth == 0 || seed_token >= vocab {
             return Ok(Vec::new());
@@ -82,7 +78,6 @@ impl Qwen4Runtime {
                     self.scratch
                         .token_ids
                         .write_from_host_on_stream(&cur_tok.to_le_bytes(), &self.stream)?;
-                    // SAFETY: official MTP weights, `mtp_kv_layer`, and scratch buffers stay live on `stream`.
                     unsafe {
                         self.ops.embed_gather(
                             &self.stream,
@@ -110,8 +105,6 @@ impl Qwen4Runtime {
                             self.scratch.mtp_hidden.device_ptr(),
                             1,
                         )?;
-                        // Official Qwen4 MTP normalizes the flattened `[B * H]` stream with a
-                        // single RMS denominator before reshaping to `[B, H]` for `fc_hidden` (F20).
                         self.ops.rmsnorm(
                             &self.stream,
                             RmsNormArgs {
@@ -140,7 +133,6 @@ impl Qwen4Runtime {
                         )?;
                     }
 
-                    // Run `mtp.layers.0` (QSA + MoE decoder layer) at sequence-relative `mtp_pos` (F20).
                     run_hyperconn_in(
                         &self.ops,
                         &self.linear,
@@ -237,8 +229,6 @@ impl Qwen4Runtime {
                         &self.config,
                         1,
                     )?;
-                    // Persist updated `[B, H]` stream for the next autoregressive draft step.
-                    // SAFETY: `mtp_stream` and `residual_stream` both hold `bh_bytes`.
                     unsafe {
                         self.scratch
                             .mtp_stream
@@ -260,7 +250,6 @@ impl Qwen4Runtime {
                     )?;
                     if greedy {
                         let out_tok_ptr = self.scratch.sampled_token.device_ptr();
-                        // SAFETY: `final_norm` and `sampled_token` remain live on `stream`.
                         unsafe {
                             if fused_bf16 {
                                 self.ops.lm_head_argmax(
@@ -307,7 +296,6 @@ impl Qwen4Runtime {
                         drafts.push((next_tok, None));
                         cur_tok = next_tok;
                     } else {
-                        // SAFETY: `final_norm` and `logits` remain live on `stream`.
                         unsafe {
                             self.linear.forward(
                                 &self.stream,
@@ -343,8 +331,6 @@ impl Qwen4Runtime {
                 head_norm,
             } => {
                 if greedy {
-                    // Zero intermediate host syncs: chain `sampled_token[d-1]` -> `embed_gather`
-                    // on GPU across all `depth` draft steps, reading all `depth` u32s in ONE sync.
                     self.scratch
                         .token_ids
                         .write_from_host_on_stream(&seed_token.to_le_bytes(), &self.stream)?;
@@ -354,7 +340,6 @@ impl Qwen4Runtime {
                     let mut cur_hidden_ptr = self.slots[slot].last_hidden.device_ptr();
                     for d in 0..depth {
                         let out_tok_ptr = self.scratch.sampled_token.device_ptr().offset(d * 4);
-                        // SAFETY: MTP weights, `sampled_token[0..depth]`, and scratch buffers stay live on `stream`.
                         unsafe {
                             self.ops.embed_gather(
                                 &self.stream,
@@ -455,7 +440,6 @@ impl Qwen4Runtime {
                     self.scratch
                         .token_ids
                         .write_from_host_on_stream(&cur_tok.to_le_bytes(), &self.stream)?;
-                    // SAFETY: MTP weights and scratch buffers are sized for `h` and `vocab_size`.
                     unsafe {
                         self.ops.embed_gather(
                             &self.stream,
@@ -524,11 +508,6 @@ impl Qwen4Runtime {
         }
     }
 
-    /// Populates `mtp_kv_pool` at sequence-relative positions `mtp_start_pos..`
-    /// from `(hidden_streams[i], tokens[i])` pairs so official `mtp.layers.0`
-    /// attends over the sequence's prior MTP context (F20).
-    ///
-    /// Leaves `scratch.final_norm`, `scratch.logits`, and `scratch.sampled_token` untouched.
     pub(super) fn sync_official_mtp_kv(
         &mut self,
         slot: usize,
@@ -575,8 +554,6 @@ impl Qwen4Runtime {
         let h = self.config.hidden_size;
         let b = self.config.hyper_branches;
         let c_u32 = count as u32;
-        // SAFETY: `count <= scratch.max_tokens`, `hidden_streams` holds `count * b * h` BF16 values,
-        // and all MTP weights / `mtp_pool` buffers stay live on `self.stream`.
         unsafe {
             self.ops.embed_gather(
                 &self.stream,
@@ -662,7 +639,6 @@ impl Qwen4Runtime {
             };
             let k_scale_ptr = kv_layer.k_scales.as_ref().map(Region::device_ptr);
             let v_scale_ptr = kv_layer.v_scales.as_ref().map(Region::device_ptr);
-            // SAFETY: `mtp_pool.layer` and scratch projections are sized for `count` tokens.
             unsafe {
                 self.linear.forward(
                     &self.stream,

@@ -7,8 +7,6 @@ use ion_kernels::linear::{
 
 use crate::error::Result;
 
-/// Dispatches each projection through [`backend_for`] keyed by [`WeightFormat`],
-/// caching initialized backends without duplicating format registration (F16).
 pub(super) struct LinearDispatcher {
     backends: std::cell::RefCell<HashMap<WeightFormat, Box<dyn LinearBackend>>>,
     pub(super) shared_gemm: SharedDequantGemm,
@@ -80,8 +78,6 @@ impl LinearDispatcher {
         Ok(())
     }
 
-    /// Runs a pair projection and, when a fused mixed-format kernel handles it, applies
-    /// `silu(y1 * silu_scale_y1)` inside the reduction epilogue (returning `true` when fused).
     #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn forward_pair_with_silu(
         &self,

@@ -31,8 +31,6 @@ pub(super) fn capture_bf16(
 }
 
 impl Qwen4Runtime {
-    /// Runs a forward pass over `tokens` on slot 0 and invokes `sink` after each
-    /// MoE layer's router with `(layer_idx, x_norm_bf16_bytes, topk_ids_bytes, topk_weights_bytes)`.
     pub fn forward_capture_moe_inputs(
         &mut self,
         tokens: &[u32],
@@ -48,8 +46,6 @@ impl Qwen4Runtime {
         Ok(())
     }
 
-    /// Runs a single contiguous forward pass over `tokens` on slot 0, capturing
-    /// `embed`, `layers.{i}.mixer_out`, `layers.{i}.output`, `final_norm`, and `logits`.
     pub fn forward_with_capture(&mut self, tokens: &[u32]) -> Result<Vec<CapturedTensor>> {
         if tokens.is_empty() {
             return Ok(Vec::new());

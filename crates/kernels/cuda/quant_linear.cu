@@ -1,10 +1,3 @@
-// Native quantized linear kernels (M3 + M4/M5 4-token weight reuse):
-// - FP8 E4M3fn block-128 (`Fp8Blockwise`)
-// - Blackwell NVFP4 E2M1 + per-16 FP8 E4M3 scale + FP32 tensor scale (`Nvfp4Gemv`)
-// - INT4 AWQ group-128 packed weights + FP16 scales + INT4 zero-points (`Int4Awq`)
-//
-// Each kernel processes up to 4 tokens per warp (`grid.y = ceil(m / 4)`), reading
-// and dequantizing every weight row once from DRAM across 4 tokens.
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -26,16 +19,12 @@ __device__ __forceinline__ float fp8_e4m3_to_f32(uint8_t bits) {
     return static_cast<float>(v);
 }
 
-// OCP FP4 E2M1 signed decode: bit 3 = sign, bits 2..0 -> {0, 0.5, 1, 1.5, 2, 3, 4, 6}.
 __device__ __forceinline__ float fp4_e2m1_to_f32(uint8_t nibble) {
     static constexpr float MAG[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
     float val = MAG[nibble & 7u];
     return (nibble & 8u) ? -val : val;
 }
 
-// Decode a packed byte (2 FP4 E2M1 values: low nibble = even, high nibble = odd) into float2.
-// Uses Blackwell hardware FP4 conversion intrinsics on `sm_120a`/`sm_121a`, with portable
-// LUT fallback on non-`a` targets in the same fatbin.
 __device__ __forceinline__ float2 fp4x2_to_float2(uint8_t packed) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200) && defined(__CUDA_ARCH_FAMILY_SPECIFIC__)
     __half2_raw h2 = __nv_cvt_fp4x2_to_halfraw2(
@@ -49,10 +38,6 @@ __device__ __forceinline__ float2 fp4x2_to_float2(uint8_t packed) {
 #endif
 }
 
-// -----------------------------------------------------------------------------
-// 1. FP8 E4M3fn block-128 GEMV/GEMM: y[m, n] = x[m, k] @ dequant(W[n, k])^T
-// Grid: (ceil(n / 4), ceil(m / 4), 1), Block: (128, 1, 1) -> 4 warps/block, 1 row/warp.
-// -----------------------------------------------------------------------------
 extern "C" __global__ void ion_fp8_block128_gemv(
     const uint8_t* __restrict__ w,
     const float* __restrict__ scale_inv,
@@ -161,17 +146,6 @@ extern "C" __global__ void ion_fp8_block128_gemv(
     }
 }
 
-// -----------------------------------------------------------------------------
-// 2. Blackwell NVFP4 GEMV/GEMM & BF16 dequant for Tensor-Core prefill:
-//    w_packed: [n, k/2] uint8 (2 E2M1 values per byte)
-//    block_scales: [n, ceil(k/16)] uint8 FP8 E4M3 (one scale per 16 values along K)
-//    tensor_scale: FP32 per-tensor multiplier for rows [0, n/2)
-//    tensor_scale_hi: FP32 multiplier for rows [n/2, n) (equals tensor_scale unless split gate_up)
-// -----------------------------------------------------------------------------
-
-// Specialized batch-1 NVFP4 decode GEMV: 8 warps/block (256 threads) + shared-memory
-// activation caching when `k <= 4096`, zero multi-token branching.
-// Grid: (ceil(n / 8), 1, 1), Block: (256, 1, 1).
 #include "nvfp4_tile_read.cuh"
 template<bool Tiled>
 __device__ __forceinline__ void nvfp4_gemv_m1(
@@ -257,7 +231,6 @@ __device__ __forceinline__ void nvfp4_gemv_m1(
     }
 }
 
-// Grid: (ceil(n / 4), ceil(m / 4), 1), Block: (128, 1, 1) -> 4 warps/block, 1 row/warp.
 template<uint32_t TileRows, bool Tiled>
 __device__ __forceinline__ void nvfp4_gemv_rows(
     const uint8_t* __restrict__ w_packed,
@@ -345,7 +318,6 @@ __device__ __forceinline__ void nvfp4_gemv_rows(
     }
 }
 
-
 #define NV1_ARGS const uint8_t* w,const uint8_t* sc,float ts,float hi,const __nv_bfloat16* x,__nv_bfloat16* y,unsigned n,unsigned k
 #define NV_MULT_ARGS const uint8_t* w,const uint8_t* sc,float ts,float hi,const __nv_bfloat16* x,__nv_bfloat16* y,unsigned m,unsigned n,unsigned k
 #define NV_ENTRY(NAME,TILED) extern "C" __global__ void NAME(NV1_ARGS){ nvfp4_gemv_m1<TILED>(w,sc,ts,hi,x,y,n,k); }
@@ -356,10 +328,6 @@ NV_ROWS(ion_nvfp4_gemv,4,false)
 NV_ROWS(ion_nvfp4_tile_gemv,4,true)
 NV_ROWS(ion_nvfp4_gemv_m8,8,false)
 NV_ROWS(ion_nvfp4_tile_gemv_m8,8,true)
-// Each CTA projects 16 output channels across at most eight token rows.
-// Warps split the inner dimension and combine their FP32 accumulators. The
-// tensor scale is applied after the dot product. FP4 * FP8 has an exact BF16
-// representation before scaling. Only accumulation order differs from GEMV.
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200) && defined(__CUDA_ARCH_FAMILY_SPECIFIC__)
 static __device__ __forceinline__ unsigned nvfp4_bf16_pair_h2(unsigned packed, __half2 scale_h2) {
@@ -389,9 +357,6 @@ static __device__ __forceinline__ void mma_bf16_16x8(float (&sum)[4], unsigned a
         : "+f"(sum[0]), "+f"(sum[1]), "+f"(sum[2]), "+f"(sum[3])
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
-// Each HyperConnections projection warp covers 16 rows, eight tokens,
-// and one 128-column FP8 scaling group. The BF16 operands represent the FP8
-// codes exactly, so a single FP32 scale applies to each completed group.
 __device__ __forceinline__ unsigned hc_pair(unsigned fp8) {
 #if defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && (__CUDA_ARCH__ >= 1200) && \
     (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 4))
@@ -463,8 +428,6 @@ extern "C" __global__ void ion_fp8_hc_down8_reduce(const float* partial, __nv_bf
     y[pos] = __float2bfloat16(sum);
 }
 
-// Single-pass M=16 FP8 Block-128 HyperConnections projection: reads each FP8 weight block ONCE
-// across all 16 tree nodes using two BF16 m16n8k16 MMAs per weight load (exact BF16 activations).
 template<unsigned K, unsigned N, unsigned Groups>
 __device__ __forceinline__ void hc_fp8_mma_m16(const uint8_t* __restrict__ w,
                                                const float* __restrict__ scales,
@@ -525,9 +488,6 @@ extern "C" __global__ void ion_fp8_hc_down16(const uint8_t* w, const float* scal
                                              const __nv_bfloat16* x, float* partial) {
     hc_fp8_mma_m16<8192, 256, 4>(w, scales, x, nullptr, partial);
 }
-// Co-launched M=16 FP8 HyperConn `in_down` [256, 8192] + BF16 `block_inject` [4, 8192]:
-// uses 16 split-K parts of 512 K-elements (`Groups = 4`), cutting FP32 partial traffic 4x
-// (256 KiB vs 1 MiB) while sharing `hc_normed` in L2. Grid: [68, 1, 1], Block: [128, 1, 1].
 extern "C" __global__ void ion_fp8_hc_down16_pair(
     const uint8_t* __restrict__ w_fp8,
     const float* __restrict__ scales,
@@ -572,8 +532,6 @@ extern "C" __global__ void ion_fp8_hc_down16_pair(
     }
 }
 
-// 16-part reduce for single `[256, 8192]` HC down with optional fused `silu(x * silu_scale)`.
-// Grid: [16, 1, 1], Block: [256, 1, 1].
 extern "C" __global__ void ion_hc_down16_reduce_p16(
     const float* __restrict__ partial,
     __nv_bfloat16* __restrict__ y_down,
@@ -590,8 +548,6 @@ extern "C" __global__ void ion_hc_down16_reduce_p16(
     y_down[pos] = __float2bfloat16(sum);
 }
 
-// 16-part reduce for paired `in_down` + `block_inject` with optional fused `silu(x * silu_scale)`.
-// Grid: [17, 1, 1], Block: [256, 1, 1].
 extern "C" __global__ void ion_hc_down16_pair_reduce_p16(
     const float* __restrict__ partial,
     __nv_bfloat16* __restrict__ y_down,
@@ -630,7 +586,6 @@ __device__ __forceinline__ void nvfp4_mma8(const uint8_t *w, const uint8_t *scal
     const unsigned slice = threadIdx.x / 32, slices = blockDim.x / 32;
     const unsigned group = lane / 4, part = lane % 4;
     const unsigned low = tile * 16 + group, high = low + 8;
-    // Dispatch requires n divisible by 16 and k divisible by 32.
     const unsigned token_low = tok0 + 2 * part, token_high = token_low + 1;
     const unsigned kw = k / 8, ks = k / 16;
     const uint32_t *w_lo = reinterpret_cast<const uint32_t *>(w) + size_t(low) * kw;
@@ -715,8 +670,6 @@ NV_MMA(ion_nvfp4_mma8, RowMajor)
 NV_MMA(ion_nvfp4_tile_mma_planes, Planes)
 NV_MMA(ion_nvfp4_tile_mma_interleaved, Interleaved)
 
-// Single-pass weight-reusing Tensor-Core NVFP4 GEMM for M in 9..=16 (e.g. M=16 speculative trees):
-// reads each weight block ONCE from VRAM and runs two m16n8k16 MMAs across token rows 0..8 and 8..m.
 template<MatrixStorage Layout>
 __device__ __forceinline__ void nvfp4_mma16(const uint8_t *w, const uint8_t *scales, float tensor_scale,
                                             float tensor_scale_hi, const __nv_bfloat16 *x, __nv_bfloat16 *y,
@@ -824,8 +777,6 @@ NV_MMA16(ion_nvfp4_tile_mma16_planes, Planes)
 NV_MMA16(ion_nvfp4_tile_mma16_interleaved, Interleaved)
 #endif
 
-// Fast coalesced NVFP4 -> BF16 dequantizer for cuBLASLt Tensor-Core prefill (`k` even).
-// Grid: (ceil(n * (k / 2) / 256), 1, 1), Block: (256, 1, 1).
 template<bool Tiled>
 __device__ __forceinline__ void nvfp4_dequant_bf16(
     const uint8_t* __restrict__ w_packed,
@@ -849,15 +800,10 @@ __device__ __forceinline__ void nvfp4_dequant_bf16(
     out_bf16_pairs[idx] = __floats2bfloat162_rn(v.x * sc, v.y * sc);
 }
 
-
 #define NV_DEQUANT(NAME,TILED) extern "C" __global__ void NAME(const uint8_t* w,const uint8_t* sc,float ts,float hi,__nv_bfloat162* y,unsigned n,unsigned k){ nvfp4_dequant_bf16<TILED>(w,sc,ts,hi,y,n,k); }
 NV_DEQUANT(ion_nvfp4_dequant_bf16,false)
 NV_DEQUANT(ion_nvfp4_tile_dequant_bf16,true)
 
-// Tile-native warp NVFP4 -> BF16 dequantizer for 16x32 tiled weights (`n % 16 == 0, k % 32 == 0`).
-// 1 warp (32 lanes) owns 1 16x32 tile (512 weights): 1 coalesced `uint2` load + 1 `uint16_t` scale
-// load + 2 128-bit `uint4` BF16 stores per lane, zero integer division.
-// Grid: (ceil((k / 32) / 4), n / 16, 1), Block: (128, 1, 1).
 extern "C" __global__ void ion_nvfp4_tile_dequant_bf16_warp(
     const uint8_t* __restrict__ w_packed,
     const uint8_t* __restrict__ block_scales,
@@ -906,9 +852,6 @@ extern "C" __global__ void ion_nvfp4_tile_dequant_bf16_warp(
     *reinterpret_cast<uint4*>(out_bf16 + static_cast<size_t>(row_hi) * k + col) = out_hi;
 }
 
-// Vectorized 16-element row-major NVFP4 -> BF16 dequantizer (`k % 16 == 0`).
-// 1 thread per 16-weight scale group: 1 `uint2` load + 1 scale load + 2 `uint4` stores, zero division.
-// Grid: (ceil((k / 16) / block), n, 1), Block: (block, 1, 1).
 extern "C" __global__ void ion_nvfp4_dequant_bf16_vec16(
     const uint8_t* __restrict__ w_packed,
     const uint8_t* __restrict__ block_scales,
@@ -943,8 +886,6 @@ extern "C" __global__ void ion_nvfp4_dequant_bf16_vec16(
     row_out[grp * 2u + 1u] = out1;
 }
 
-// Fast coalesced FP8 block-128 -> BF16 dequantizer for cuBLASLt Tensor-Core prefill.
-// Grid: (ceil(n * k / 256), 1, 1), Block: (256, 1, 1).
 extern "C" __global__ void ion_fp8_block128_dequant_bf16(
     const uint8_t* __restrict__ w,
     const float* __restrict__ scale_inv,
@@ -962,8 +903,6 @@ extern "C" __global__ void ion_fp8_block128_dequant_bf16(
     out_bf16[idx] = __float2bfloat16(fp8_e4m3_to_f32(w[idx]) * sc);
 }
 
-// Vectorized 8-element FP8 block-128 -> BF16 dequantizer (`k % 8 == 0`, zero division).
-// Grid: (ceil((k / 8) / block), n, 1), Block: (block, 1, 1).
 extern "C" __global__ void ion_fp8_block128_dequant_bf16_vec8(
     const uint8_t* __restrict__ w,
     const float* __restrict__ scale_inv,
@@ -992,13 +931,6 @@ extern "C" __global__ void ion_fp8_block128_dequant_bf16_vec8(
     reinterpret_cast<uint4*>(out_bf16 + static_cast<size_t>(row) * k)[g] = out4;
 }
 
-// -----------------------------------------------------------------------------
-// 3. INT4 AWQ group-128 GEMV/GEMM (Ampere+ fallback):
-//    qweight: [n, k/8] uint32 (8 unsigned 4-bit weights per word along K)
-//    scales:  [n, ceil(k/128)] __half
-//    qzeros:  [n, ceil(k/128)] uint8 (4-bit zero-point per group)
-// Grid: (ceil(n / 4), ceil(m / 4), 1), Block: (128, 1, 1) -> 4 warps/block, 1 row/warp.
-// -----------------------------------------------------------------------------
 extern "C" __global__ void ion_awq_int4_gemv(
     const uint32_t* __restrict__ qweight,
     const __half* __restrict__ scales,

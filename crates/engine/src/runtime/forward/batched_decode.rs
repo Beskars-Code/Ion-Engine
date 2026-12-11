@@ -97,10 +97,8 @@ impl Qwen4Runtime {
                 let replay = ring
                     .and_then(|r| r.replay.get(layer_idx))
                     .and_then(Option::as_ref);
-                // Retain the raw convolution input at its producer, avoiding a device copy.
                 let raw_qkv =
                     replay.map_or(self.scratch.qkv.device_ptr(), |r| r.raw_qkv.device_ptr());
-                // Batched linear projections share one weight read across all `batch` sequences!
                 unsafe {
                     self.linear.forward_pair(
                         &self.stream,
@@ -148,8 +146,6 @@ impl Qwen4Runtime {
                         eps: self.config.rms_norm_eps,
                         use_sigmoid_gate: *sigmoid_gate,
                     };
-                    // SAFETY: the ring is sized for every verification row, and the stream
-                    // preserves these layer inputs until commit_speculative_prefix.
                     unsafe {
                         if let Some(replay) = replay {
                             self.ops.gdn_conv_readonly(&self.stream, conv)?;
@@ -312,7 +308,6 @@ impl Qwen4Runtime {
                     KvPrecision::Fp8 => 1u32,
                     KvPrecision::Nvfp4 => 2u32,
                 };
-                // Batched Q/K/V/indexer projections share one weight read across all `batch` sequences!
                 unsafe {
                     if w.has_q_gate {
                         self.linear.forward(

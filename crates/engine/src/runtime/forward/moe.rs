@@ -42,8 +42,6 @@ pub(super) fn run_moe_ffn(
     };
     let adaptive_routes = routed_experts <= 256 && route_threshold > 0.0;
 
-    // 1. Router logits (+ shared expert gate co-launched when present) and top-k selection on GPU.
-    // SAFETY: router weights and routing buffers match `t` and `routed_experts`.
     unsafe {
         if let Some(shared) = &moe.shared {
             linear.forward_pair(
@@ -79,8 +77,6 @@ pub(super) fn run_moe_ffn(
         )?;
     }
 
-    // 2. Zero-sync async route logging for tiered expert promotion after the step finishes
-    // (safe inside captured CUDA Graphs; tiled prefills use the GPU frequency histogram instead).
     let tile_shape = t >= 4 && routed_experts <= 512 && !(verify && t <= 16);
     let w3_tiled_max = if tile_shape
         && matches!(
@@ -119,9 +115,7 @@ pub(super) fn run_moe_ffn(
         }
     }
 
-    // 3. Shared expert on `stream` (`shared.gate` already computed alongside `moe.router`).
     let has_shared = if let Some(shared) = &moe.shared {
-        // SAFETY: shared expert weights and scratch buffers match `t` and `shared_inter`.
         unsafe {
             linear.forward(
                 stream,
@@ -158,7 +152,6 @@ pub(super) fn run_moe_ffn(
         } else {
             None
         };
-        // SAFETY: pointer tables, tile scratch, and activation buffers match `t` and layer dims.
         unsafe {
             ops.moe_build_expert_tiles(
                 stream,
@@ -182,7 +175,6 @@ pub(super) fn run_moe_ffn(
             .moe_accum
             .subregion(0, t * h as usize * 4)?
             .zero_async(stream)?;
-        // SAFETY: the route builder populated the tile arrays on this stream.
         unsafe {
             ops.moe_tiled_gate_up_swiglu_quant(
                 stream,
@@ -242,7 +234,6 @@ pub(super) fn run_moe_ffn(
             )?;
         }
     } else {
-        // SAFETY: pointer tables, activations, and scratch buffers match layer dims.
         unsafe {
             let gate_up = MoeGroupedGateUpQuantArgs {
                 expert_data_ptrs: moe.gu_data_ptrs,
@@ -279,7 +270,6 @@ pub(super) fn run_moe_ffn(
                 format_tag: down_format,
                 expert_splits: moe.down_splits,
             };
-            // The LM projection follows every MoE layer, so its scratch can hold per-route down outputs.
             let down_bytes = t * active_experts as usize * h as usize * 2;
             let iq_scratch =
                 down_bytes + t * active_experts as usize * expert_inter as usize / 32 * 36;

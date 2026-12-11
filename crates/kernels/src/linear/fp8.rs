@@ -1,7 +1,3 @@
-//! Native FP8 E4M3fn block-128 linear backend (`Fp8Blockwise`, M3):
-//! vectorized warp GEMV for small decode batches and BF16 dequant + `cuBLASLt`
-//! Tensor-Core GEMM for prefill (`tokens >= 16`).
-
 use std::cell::OnceCell;
 use std::ffi::c_void;
 
@@ -14,7 +10,6 @@ use super::{
 use crate::error::Result;
 use crate::images;
 
-/// FP8 E4M3 with per-128x128 FP32 `weight_scale_inv` (HuggingFace FP8 checkpoints).
 #[derive(Default)]
 pub struct Fp8Blockwise {
     module: OnceCell<Module>,
@@ -46,13 +41,6 @@ impl Fp8Blockwise {
         self.prefill.get_or_init()
     }
 
-    /// Co-launches `M=16` FP8 Block-128 HyperConn `in_down` (`[256, 8192]`) alongside
-    /// BF16 `block_inject` (`[4, 8192]`), using 16 split-K parts (256 KiB partials) and optional
-    /// fused `silu(y_down * silu_scale_y1)`.
-    ///
-    /// # Safety
-    /// All pointers must remain valid on `stream`; `w_down` is `[256, 8192]` `Fp8Block128`
-    /// and `w_inject` is `[4, 8192]` `Bf16`.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn forward_hc_down16_bf16_pair(
         &self,
@@ -191,7 +179,6 @@ impl LinearBackend for Fp8Blockwise {
                 (&raw mut n).cast::<c_void>(),
                 (&raw mut k).cast::<c_void>(),
             ];
-            // SAFETY: `bf16_buf` holds at least `n * k * 2` bytes; all buffers stay live on `stream`.
             unsafe {
                 deq.launch(stream, cfg, &mut params)?;
                 pg.cublas.gemm_bf16_tn(
@@ -207,9 +194,6 @@ impl LinearBackend for Fp8Blockwise {
             return Ok(());
         }
 
-        // The rank-256 HyperConnections pair has two complementary shapes.
-        // Split the long K projection across 128-column scale groups. The
-        // reverse projection fits in one pass without intermediate storage.
         if (m == 8 || m == 16)
             && (k, n) == (8192, 256)
             && let Some(pg) = self.prefill_gemm()
@@ -239,8 +223,6 @@ impl LinearBackend for Fp8Blockwise {
                 (&raw mut silu_scale).cast(),
             ];
             let mut sum_args_m8 = [(&raw mut partial).cast::<c_void>(), (&raw mut y_p).cast()];
-            // SAFETY: 16 parts of 16*256 FP32 partials (256 KiB) or 64 parts of 8*256 (512 KiB)
-            // fit in the existing 32 MiB dequantization workspace. Both launches share the stream.
             unsafe {
                 down.launch(
                     stream,
@@ -275,7 +257,6 @@ impl LinearBackend for Fp8Blockwise {
                 (&raw mut x_p).cast(),
                 (&raw mut y_p).cast(),
             ];
-            // SAFETY: four warps per CTA each write sixteen of the 8192 rows.
             unsafe {
                 up.launch(
                     stream,
@@ -304,7 +285,6 @@ impl LinearBackend for Fp8Blockwise {
             block: [128, 1, 1],
             shared_mem_bytes: 0,
         };
-        // SAFETY: caller provides device pointers sized for `weights` and `tokens`.
         unsafe { func.launch(stream, cfg, &mut params)? };
         Ok(())
     }

@@ -10,9 +10,6 @@ use crate::error::{EngineError, Result};
 use crate::scheduler::{SamplingParams, SequenceId};
 
 impl Qwen4Runtime {
-    /// Runs one steady-state decode token on slot 0 using a captured CUDA Graph
-    /// (including zero-sync tiered expert caching when offloaded) and returns the
-    /// next sampled token.
     pub fn decode_one(&mut self, token: u32, params: &SamplingParams) -> Result<u32> {
         self.validate_input_tokens_slot(0, &[token])?;
         if self.mtp_kv_pool.is_some() {
@@ -76,8 +73,6 @@ impl Qwen4Runtime {
                 ring.has_consumed = true;
             }
         } else {
-            // In unified-memory mode, PLE lives in `UnifiedCoherentArena` and gathers
-            // directly on `self.stream` right before replaying the single decode graph (F4).
             if self.weights.unified_ple.is_some() {
                 self.enqueue_ple_prefetch_slot(0, 1, pos, false)?;
             }
@@ -112,9 +107,6 @@ impl Qwen4Runtime {
         }
     }
 
-    /// Batched multi-sequence decode step (M4): shares every dense, MoE, and
-    /// LM-head weight read across all `requests.len()` active sequences while
-    /// updating each sequence's own GDN recurrent state and QSA KV cache slot.
     pub fn decode_batch(
         &mut self,
         requests: &[(SequenceId, u32, SamplingParams)],
@@ -122,7 +114,6 @@ impl Qwen4Runtime {
         if requests.is_empty() {
             return Ok(Vec::new());
         }
-        // Single active sequence in slot 0 uses the captured CUDA Graph fast path.
         if requests.len() == 1
             && let Some(&slot) = self.slot_map.get(&requests[0].0)
             && slot == 0
@@ -162,7 +153,6 @@ impl Qwen4Runtime {
         self.scratch
             .token_ids
             .write_from_host_on_stream(&token_bytes, &self.stream)?;
-        // SAFETY: `batch <= scratch.max_tokens` and all token ids were validated.
         unsafe {
             self.ops.embed_gather(
                 &self.stream,
@@ -205,7 +195,6 @@ impl Qwen4Runtime {
             &self.config,
             batch,
         )?;
-        // SAFETY: batched head buffers are sized for `batch <= scratch.max_tokens`.
         unsafe {
             self.linear.forward(
                 &self.stream,
@@ -226,7 +215,6 @@ impl Qwen4Runtime {
             let slot = slot_indices[row_idx];
             self.commit_dflash(slot, start_positions[row_idx], row_idx, 1)?;
             if self.weights.mtp.is_some() {
-                // SAFETY: `scratch.final_norm` / `residual_stream` / `ple_conv_out` hold `batch` rows.
                 unsafe {
                     if sync_mtp && start_positions[row_idx] > 0 {
                         self.scratch
@@ -384,7 +372,6 @@ impl Qwen4Runtime {
     fn record_decode_stem(&self) -> Result<()> {
         let h = self.config.hidden_size;
         let b = self.config.hyper_branches;
-        // SAFETY: `token_ids`, `embed`, and `residual_stream` are sized for >= 1 token.
         unsafe {
             self.ops.embed_gather(
                 &self.stream,
@@ -417,7 +404,6 @@ impl Qwen4Runtime {
             &self.config,
             1,
         )?;
-        // SAFETY: head buffers remain live for the lifetime of the captured graph.
         unsafe {
             if fused_greedy {
                 let blocks = self

@@ -1,6 +1,3 @@
-//! Loads compiled kernel images (fatbin, cubin, or NUL-terminated PTX) and
-//! launches their entry points. No CUDA runtime is involved.
-
 use std::ffi::{CStr, c_void};
 use std::marker::PhantomData;
 
@@ -11,8 +8,6 @@ use crate::stream::Stream;
 const FATBIN_MAGIC: u32 = 0xBA55_ED50;
 const ELF_MAGIC: [u8; 4] = *b"\x7fELF";
 
-/// Validates that `image` contains a self-delimited fatbin, ELF cubin, or
-/// NUL-terminated PTX string so `cuModuleLoadData` cannot read past the slice.
 fn validate_module_image(image: &[u8]) -> Result<()> {
     if image.is_empty() {
         return Err(HalError::InvalidModuleImage("empty image"));
@@ -34,7 +29,6 @@ fn validate_module_image(image: &[u8]) -> Result<()> {
             return Ok(());
         }
         if image[..4] == ELF_MAGIC {
-            // 64-bit little-endian ELF header is 64 bytes; verify section table lies within slice.
             if image.len() < 64 || image[4] != 2 || image[5] != 1 {
                 return Err(HalError::InvalidModuleImage(
                     "truncated or unsupported ELF cubin",
@@ -60,10 +54,6 @@ fn validate_module_image(image: &[u8]) -> Result<()> {
     ))
 }
 
-/// Verifies that `ptx` is pure ASCII PTX source text beginning with a `.version`
-/// directive (after optional whitespace and `//` / `/* */` comments), guaranteeing
-/// that `cuModuleLoadData` parses it strictly as NUL-terminated PTX text rather
-/// than an ELF cubin, fatbin, or other lengthless binary image (F3).
 fn validate_ptx_source(ptx: &CStr) -> Result<()> {
     let bytes = ptx.to_bytes();
     if bytes.is_empty() {
@@ -116,34 +106,18 @@ pub struct Module {
 }
 
 impl Module {
-    /// Loads a NUL-terminated PTX source string into the current CUDA context.
-    ///
-    /// Safe because [`CStr`] guarantees NUL termination within valid memory and
-    /// `validate_ptx_source` enforces pure ASCII PTX text starting with `.version`,
-    /// preventing `cuModuleLoadData` from misinterpreting the input as a binary image.
     pub fn load_ptx(ptx: &CStr) -> Result<Self> {
         validate_ptx_source(ptx)?;
         let mut raw = std::ptr::null_mut();
-        // SAFETY: `ptx` is validated ASCII PTX text with a NUL terminator live for this call.
         check("cuModuleLoadData", unsafe {
             driver::cuModuleLoadData(&mut raw, ptx.as_ptr().cast())
         })?;
         Ok(Self { raw })
     }
 
-    /// Loads a compiled CUDA binary image (fatbin or ELF cubin) into the current
-    /// context. The driver JIT-compiles any embedded PTX it needs for the running GPU.
-    ///
-    /// # Safety
-    /// `cuModuleLoadData` accepts a raw pointer without a length parameter. The
-    /// caller must guarantee that `image` contains a complete, well-formed NVIDIA
-    /// fatbin or ELF cubin (for example, embedded at build time from `nvcc`) whose
-    /// internal payload offsets all lie within `image`.
     pub unsafe fn load_binary(image: &[u8]) -> Result<Self> {
         validate_module_image(image)?;
         let mut raw = std::ptr::null_mut();
-        // SAFETY: caller guarantees `image` is a complete, well-formed binary image
-        // and `validate_module_image` verified the top-level header bounds.
         check("cuModuleLoadData", unsafe {
             driver::cuModuleLoadData(&mut raw, image.as_ptr().cast())
         })?;
@@ -152,7 +126,6 @@ impl Module {
 
     pub fn function(&self, name: &CStr) -> Result<Function<'_>> {
         let mut raw = std::ptr::null_mut();
-        // SAFETY: module is live; name is NUL-terminated.
         check("cuModuleGetFunction", unsafe {
             driver::cuModuleGetFunction(&mut raw, self.raw, name.as_ptr())
         })?;
@@ -165,7 +138,6 @@ impl Module {
 
 impl Drop for Module {
     fn drop(&mut self) {
-        // SAFETY: `raw` was loaded in `load` and is unloaded once.
         unsafe { driver::cuModuleUnload(self.raw) };
     }
 }
@@ -177,19 +149,12 @@ pub struct LaunchConfig {
     pub shared_mem_bytes: u32,
 }
 
-/// A kernel entry point, valid while its [`Module`] is loaded.
 pub struct Function<'m> {
     raw: CUfunction,
     _module: PhantomData<&'m Module>,
 }
 
 impl Function<'_> {
-    /// Enqueues the kernel on `stream`.
-    ///
-    /// # Safety
-    /// `params` must hold one pointer per kernel parameter, each pointing at a
-    /// value of exactly that parameter's type, and every device pointer passed
-    /// must stay valid until the kernel completes.
     pub unsafe fn launch(
         &self,
         stream: &Stream,
@@ -198,7 +163,6 @@ impl Function<'_> {
     ) -> Result<()> {
         let [gx, gy, gz] = config.grid;
         let [bx, by, bz] = config.block;
-        // SAFETY: upheld by the caller per the contract above.
         check("cuLaunchKernel", unsafe {
             driver::cuLaunchKernel(
                 self.raw,

@@ -8,7 +8,6 @@ use super::WeightArenas;
 use crate::error::{EngineError, Result};
 use crate::plan::Pool;
 
-/// Reads a scalar (`[]` or `[1]`) F32 tensor value from the checkpoint.
 pub(super) fn read_scalar_f32(model: &Model, name: &str) -> Result<Option<f32>> {
     let Some((info, bytes)) = model.weights.tensor(name) else {
         return Ok(None);
@@ -86,7 +85,6 @@ pub(super) fn upload_raw(
     Ok(region.device_ptr())
 }
 
-/// Uploads a BF16 `Qwen4MoeTextRMSNorm` weight shifted by `+1.0` (`output * (1.0 + weight)`).
 pub(super) fn upload_bf16_plus_one(
     model: &Model,
     arenas: &mut WeightArenas,
@@ -115,7 +113,6 @@ pub(super) fn upload_bf16_plus_one(
     Ok(region.device_ptr())
 }
 
-/// Uploads an F32 or BF16 1D vector as F32 (`A_log` and `dt_bias` in official HF Qwen4 are BF16).
 pub(super) fn upload_f32_or_bf16_as_f32(
     model: &Model,
     arenas: &mut WeightArenas,
@@ -152,7 +149,6 @@ pub(super) fn upload_f32_or_bf16_as_f32(
     }
 }
 
-/// Uploads a raw tensor accepting any of `allowed_shapes` with identical flat byte layout.
 pub(super) fn upload_raw_shape_any(
     model: &Model,
     arenas: &mut WeightArenas,
@@ -184,7 +180,6 @@ pub(super) fn upload_raw_shape_any(
     })
 }
 
-/// Concatenates two BF16 linear matrices `[a_rows, cols]` + `[b_rows, cols]` along rows.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn upload_concat_bf16_rows(
     model: &Model,
@@ -245,7 +240,6 @@ pub(super) fn upload_concat_bf16_rows(
     })
 }
 
-/// Splits a fused BF16 linear matrix `[q_rows + k_rows, cols]` along rows into `(q, k)`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn upload_split_bf16_rows(
     model: &Model,

@@ -173,7 +173,6 @@ fn load_routed_experts(
     Ok(out)
 }
 
-/// Uploads each fused tensor once and builds expert pointers from its physical expert stride.
 #[allow(clippy::too_many_arguments)]
 fn load_fused_routed_experts(
     model: &Model,

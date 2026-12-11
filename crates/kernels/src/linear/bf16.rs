@@ -1,7 +1,3 @@
-//! BF16 linear backend: NVRTC autotuned GEMV winners (when configured for the
-//! device and shape, F23), custom 4-token vectorized warp GEMV for small decode
-//! batches (`tokens <= 4`, M2), and `cuBLASLt` (`CUBLAS_COMPUTE_32F`) for prefill.
-
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -53,13 +49,11 @@ struct TunedVariant {
     module: Module,
 }
 
-/// BF16 linear backend combining NVRTC-tuned GEMV, custom decode GEMV, and cuBLASLt prefill GEMM.
 #[derive(Default)]
 pub struct Bf16CublasLt {
     cublas: OnceCell<CublasLt>,
     gemv_mod: OnceCell<Module>,
     splitk: OnceCell<SplitKScratch>,
-    /// Keyed by `(n, k)` for exact shape winners, plus `(0, k)` fallback per inner dim `k`.
     tuned: RefCell<HashMap<(u32, u32), TunedVariant>>,
 }
 
@@ -153,7 +147,6 @@ impl LinearBackend for Bf16CublasLt {
             weights.out_features as u32,
             weights.in_features as u32,
         );
-        // 1. Batch-1 tuned NVRTC kernel when an autotune winner exists for `(n, k)`.
         if tokens == 1 {
             let tuned_map = self.tuned.borrow();
             if let Some(variant) = tuned_map.get(&(n, k)) {
@@ -173,15 +166,11 @@ impl LinearBackend for Bf16CublasLt {
                     block: [variant.block_threads, 1, 1],
                     shared_mem_bytes: 0,
                 };
-                // SAFETY: caller provides device pointers sized to `weights` and `tokens`.
                 unsafe { func.launch(stream, cfg, &mut params)? };
                 return Ok(());
             }
         }
 
-        // 2. Single-launch cooperative small-M BF16 GEMM for narrow decode/verification
-        // projections (`M <= 16`, `N <= 512`, 16B-aligned K): uses BF16 Tensor-Core m16n8k16
-        // with self-zeroing split-K for `M in 5..=16`, and cooperative row GEMM for `M <= 4`.
         if (2..=SMALL_M_MAX_TOKENS).contains(&tokens)
             && n <= SMALL_M_MAX_N
             && k >= 64
@@ -217,7 +206,6 @@ impl LinearBackend for Bf16CublasLt {
                     block: [128, 1, 1],
                     shared_mem_bytes: 0,
                 };
-                // SAFETY: caller provides 16B-aligned BF16 buffers and scratch is zero-initialized.
                 unsafe { func.launch(stream, cfg, &mut params)? };
                 return Ok(());
             }
@@ -237,12 +225,10 @@ impl LinearBackend for Bf16CublasLt {
                 block: [block_threads, 1, 1],
                 shared_mem_bytes: 0,
             };
-            // SAFETY: caller provides 16B-aligned BF16 buffers sized to `weights` and `tokens`.
             unsafe { func.launch(stream, cfg, &mut params)? };
             return Ok(());
         }
 
-        // 3. Embedded 4-token register-reused warp GEMV for small decode batches.
         if tokens <= DECODE_GEMV_MAX_TOKENS
             && let Ok(module) = self.gemv_module()
         {
@@ -262,14 +248,11 @@ impl LinearBackend for Bf16CublasLt {
                 block: [GEMV_BLOCK_THREADS, 1, 1],
                 shared_mem_bytes: 0,
             };
-            // SAFETY: caller provides device pointers sized to `weights` and `tokens`.
             unsafe { func.launch(stream, cfg, &mut params)? };
             return Ok(());
         }
 
-        // 3. cuBLASLt tensor-core GEMM for prefill.
         let handle = self.cublas()?;
-        // SAFETY: caller provides device pointers sized to `weights` and `tokens`.
         unsafe {
             handle.gemm_bf16_tn(
                 stream,
@@ -340,7 +323,6 @@ impl LinearBackend for Bf16CublasLt {
                     block: [128, 1, 1],
                     shared_mem_bytes: 0,
                 };
-                // SAFETY: caller provides 16B-aligned BF16 buffers and scratch is zero-initialized.
                 unsafe { func.launch(stream, cfg, &mut params)? };
                 return Ok(());
             }
@@ -364,7 +346,6 @@ impl LinearBackend for Bf16CublasLt {
                 block: [block_threads, 1, 1],
                 shared_mem_bytes: 0,
             };
-            // SAFETY: caller provides 16B-aligned BF16 buffers sized to `w1`, `w2`, and `tokens`.
             unsafe { func.launch(stream, cfg, &mut params)? };
             return Ok(());
         }

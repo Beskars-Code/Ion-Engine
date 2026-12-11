@@ -1,10 +1,3 @@
-//! Tiered VRAM + pinned-host MoE expert slot cache (M3).
-//!
-//! Holds `resident_slots` fixed-size expert slots in VRAM backed by
-//! frequency + LRU eviction, prefetches missed experts on a dedicated copy
-//! stream overlapped with the shared expert, and falls back to zero-copy
-//! mapped pinned-host reads when the slot pool is thrashing.
-
 use std::collections::HashMap;
 
 use ion_hal::{
@@ -15,21 +8,14 @@ use ion_hal::{
 use crate::error::Result;
 
 pub(crate) const ALIGN: usize = 256;
-/// Maximum `topk_ids` entries logged per layer for deferred end-of-step promotion
-/// (`64` tokens x `8` active experts = `512` IDs = `2 KiB/layer`).
 const MAX_LOGGED_IDS_PER_LAYER: usize = 512;
-/// Caps async HtoD promotions per decode step so a cold burst cannot stall the next token.
 const MAX_PROMOTIONS_PER_STEP: usize = 32;
-/// Caps bulk async HtoD promotions from a prefill routing histogram so decode starts hot.
 const MAX_PREFILL_PROMOTIONS: usize = 256;
-/// Per-slot pinned staging buffer for async device pointer-table updates (F22).
-/// One update contains the device address and the new 64-bit pointer.
 const TABLE_STAGE_BYTES: usize = 64 * 1024;
 const UPDATE_BYTES: usize = 2 * size_of::<u64>();
 const MAX_ENTRY_BYTES: usize = 6 * UPDATE_BYTES;
 const MAX_REPLACEMENT_BYTES: usize = 2 * MAX_ENTRY_BYTES;
 
-/// Telemetry reported by `ion bench` for tiered expert caching.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ExpertCacheStats {
     pub resident_slots: u64,
@@ -53,7 +39,6 @@ impl ExpertCacheStats {
     }
 }
 
-/// Authoritative pinned-host backing regions for one routed expert.
 pub struct ColdExpert {
     pub gu_data: Region,
     pub gu_scales: Option<Region>,
@@ -75,8 +60,6 @@ impl ColdExpert {
     }
 }
 
-/// Per-layer mutable GPU pointer tables that `TieredExpertCache` updates on
-/// slot promotion or eviction.
 pub struct LayerExpertTables {
     pub gu_data_ptrs: Region,
     pub gu_scale_ptrs: Option<Region>,
@@ -111,15 +94,11 @@ struct TableStager {
 }
 
 impl TableStager {
-    /// Allocates two pinned staging buffers each sized to hold a full layer's
-    /// worst-case promotions (evicted and replacement pointers for six tables)
-    /// so a single `start_prefetch` batch never overflows or stalls mid-batch (F22).
     fn new(max_experts_per_layer: usize) -> Result<Self> {
         let cap = (max_experts_per_layer.max(1) * MAX_REPLACEMENT_BYTES)
             .max(TABLE_STAGE_BYTES)
             .div_ceil(ALIGN)
             * ALIGN;
-        // SAFETY: the build embeds the complete nvcc-compiled fatbin in this binary.
         let scatter = unsafe { Module::load_binary(ion_kernels::image("pointer_table")?)? };
         let mut arena = TieredHostOffload::new(2 * cap + 4 * ALIGN)?;
         let bufs = [arena.reserve(cap, ALIGN)?, arena.reserve(cap, ALIGN)?];
@@ -172,8 +151,6 @@ impl TableStager {
             block: [128, 1, 1],
             shared_mem_bytes: 0,
         };
-        // SAFETY: pinned pairs and their target tables outlive the stream. Within a
-        // batch, distinct victims and distinct non-resident candidates address disjoint cells.
         unsafe {
             self.scatter
                 .function(c"ion_scatter_pointer_table")?
@@ -214,7 +191,6 @@ impl TableStager {
             used += UPDATE_BYTES;
         }
         let dst = self.bufs[self.active].subregion(self.cursor, used)?;
-        // SAFETY: rotate waited for any previous scatter using this pinned buffer.
         unsafe {
             dst.write_host_mapped(&pairs[..used])?;
         }
@@ -223,13 +199,6 @@ impl TableStager {
     }
 }
 
-/// Fixed-size VRAM slot pool for routed experts across all MoE layers.
-///
-/// Supports zero-sync CUDA-Graphed decode: each layer asynchronously logs its
-/// routed `topk_ids` to pinned host memory (`record_layer_route_async`), reads
-/// resident experts from VRAM and rare cold misses via PCIe zero-copy without
-/// stalling the GPU, then runs one deferred promotion pass after the step's
-/// end-of-token sync (`process_logged_step`).
 pub struct TieredExpertCache {
     _vram_arena: DiscreteVramArena,
     stager: TableStager,
@@ -242,16 +211,11 @@ pub struct TieredExpertCache {
     slots: Vec<VramSlot>,
     layer_shape_group: Vec<usize>,
     shape_groups: usize,
-    /// `(layer_idx, expert_id) -> ColdExpert` in pinned mapped host memory.
     cold: Vec<Vec<ColdExpert>>,
-    /// Per-`(layer, expert)` miss count used for 2-hit admission filtering once warm.
     cold_seen: Vec<Vec<u16>>,
-    /// Per-layer device pointer tables updated when an expert moves between VRAM and host.
     tables: Vec<LayerExpertTables>,
-    /// Fast lookup of which VRAM slot currently holds `(layer_idx, expert_id)`.
     resident_map: HashMap<(usize, usize), usize>,
     copy_stream: Stream,
-    /// Staging-buffer completion event for the most recently published pointer batch.
     prefetch_ready: Option<usize>,
     compute_done: Event,
     has_compute_done: bool,
@@ -387,7 +351,6 @@ impl TieredExpertCache {
             },
         };
 
-        // Pre-warm slots round-robin across all layers so every layer starts evenly populated.
         for (slot_idx, (layer_idx, exp_id)) in initial_slots.into_iter().enumerate() {
             if cache.stager.remaining() < MAX_ENTRY_BYTES {
                 cache.stager.finish_batch(&cache.copy_stream)?;
@@ -433,10 +396,7 @@ impl TieredExpertCache {
         Ok(())
     }
 
-    /// Makes `compute_stream` wait on any async expert promotions queued after the
-    /// previous step before reading pointer tables or VRAM slots.
     pub fn wait_pending_prefetch(&mut self, compute_stream: &Stream) -> Result<()> {
-        // A failed promotion may have already staged a completed install or eviction.
         self.publish_table_updates()?;
         if let Some(ready) = self.prefetch_ready {
             compute_stream.wait_event(&self.stager.done[ready])?;
@@ -445,8 +405,6 @@ impl TieredExpertCache {
         Ok(())
     }
 
-    /// Zeroes the GPU prefill routing histogram on the first tiled prefill chunk
-    /// since the last flush so multi-chunk prefills accumulate exact expert counts.
     pub fn prepare_prefill_hist(&mut self, stream: &Stream) -> Result<()> {
         if !self.prefill_hist_active {
             self.prefill_hist.zero_async(stream)?;
@@ -463,8 +421,6 @@ impl TieredExpertCache {
         self.prefill_hist_active = false;
     }
 
-    /// Returns the GPU histogram slice `uint32_t[num_experts]` for `layer_idx` when
-    /// a tiled prefill histogram is active.
     pub fn prefill_hist_layer_ptr(&self, layer_idx: usize) -> Option<DevicePtr> {
         if self.prefill_hist_active && layer_idx < self.cold.len() {
             Some(
@@ -477,9 +433,6 @@ impl TieredExpertCache {
         }
     }
 
-    /// Reads the GPU prefill routing histogram and asynchronously DMA-promotes
-    /// the hottest missed experts into the coldest VRAM slots so decode starts
-    /// warm without polluting decode-scoped hit/miss telemetry.
     pub fn promote_from_prefill_hist(
         &mut self,
         compute_stream: &Stream,
@@ -559,8 +512,6 @@ impl TieredExpertCache {
         Ok(any_copy)
     }
 
-    /// Asynchronously copies `count_u32` routed expert IDs for `layer_idx` into
-    /// pinned host memory on `stream` without synchronizing. Safe inside CUDA Graphs.
     pub fn record_layer_route_async(
         &self,
         layer_idx: usize,
@@ -575,17 +526,12 @@ impl TieredExpertCache {
         let dst = self
             .route_log
             .subregion(layer_idx * self.route_stride_bytes, bytes)?;
-        // SAFETY: `route_log` is page-locked pinned host memory owned by `self`; host
-        // reads only after `stream` synchronizes at the end of the step.
         unsafe {
             dst.copy_from_region_async(topk_ids, bytes, stream)?;
         }
         Ok(())
     }
 
-    /// Processes all logged layer routes after `compute_stream` has synchronized,
-    /// updating hit/miss telemetry and kicking off one async promotion batch on
-    /// `copy_stream` for hot misses so the next step hits VRAM.
     pub fn process_logged_step(
         &mut self,
         ids_per_layer: usize,
@@ -603,7 +549,6 @@ impl TieredExpertCache {
             let src = self
                 .route_log
                 .subregion(layer_idx * self.route_stride_bytes, raw.len())?;
-            // SAFETY: caller synchronized `compute_stream` before invoking this method.
             unsafe {
                 src.read_host_mapped(&mut raw)?;
             }
@@ -624,7 +569,6 @@ impl TieredExpertCache {
                     self.stats.hits += 1;
                     self.stats.vram_expert_bytes += exp_bytes;
                 } else {
-                    // Already read directly via PCIe zero-copy during the step just executed.
                     self.stats.misses += 1;
                     self.stats.zero_copy_fallbacks += 1;
                     self.stats.pcie_bytes += exp_bytes;
@@ -640,7 +584,6 @@ impl TieredExpertCache {
         if misses_to_promote.is_empty() {
             return Ok(false);
         }
-        // Promote highest-frequency misses first, bounded by `MAX_PROMOTIONS_PER_STEP`.
         misses_to_promote.sort_unstable_by_key(|a| std::cmp::Reverse(a.2));
         let limit = misses_to_promote.len().min(MAX_PROMOTIONS_PER_STEP);
         let mut victims = self.pick_victims(step, limit);
@@ -650,8 +593,6 @@ impl TieredExpertCache {
             let Some(victim) = victims[self.layer_shape_group[layer_idx]].pop() else {
                 continue;
             };
-            // Protect genuinely hot slots (`frequency >= 2`) from one-hit wonders while
-            // still replacing cold or single-hit slots promptly to avoid repeated zero-copy reads.
             if self.slots[victim].frequency >= 2 && seen < 2 {
                 continue;
             }
@@ -678,8 +619,6 @@ impl TieredExpertCache {
         Ok(any_copy)
     }
 
-    /// Marks completion of routed expert GEMVs on `compute_stream` so future
-    /// evictions never overwrite a slot while kernels are still reading it.
     pub fn mark_layer_consumed(&mut self, compute_stream: &Stream) -> Result<()> {
         self.compute_done.record(compute_stream)?;
         self.has_compute_done = true;
@@ -696,7 +635,6 @@ impl TieredExpertCache {
         Ok(())
     }
 
-    /// A promoted expert can only replace a slot with the same component sizes.
     fn pick_victims(&self, current_step: u64, limit: usize) -> Vec<Vec<usize>> {
         let mut groups = vec![Vec::new(); self.shape_groups];
         for (idx, slot) in self.slots.iter().enumerate() {
@@ -723,7 +661,6 @@ impl TieredExpertCache {
         exp_id: usize,
         initial: bool,
     ) -> Result<()> {
-        // Point evicted occupant back to its pinned-host zero-copy address (async on copy_stream).
         if let Some((old_layer, old_exp)) = self.slots[slot_idx].occupant {
             let old_cold = &self.cold[old_layer][old_exp];
             self.stager.stage_entry(
@@ -742,8 +679,6 @@ impl TieredExpertCache {
 
         let cold = &self.cold[layer_idx][exp_id];
         let slot = &mut self.slots[slot_idx];
-        // SAFETY: `copy_stream` waited on `compute_done` before overwriting this slot,
-        // and both `cold` (pinned host) and `slot` (VRAM) live for the lifetime of `self`.
         unsafe {
             slot.gu_data.copy_from_region_async(
                 &cold.gu_data,

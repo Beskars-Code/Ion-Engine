@@ -1,5 +1,3 @@
-//! Gated DeltaNet kernel launchers.
-
 use std::ffi::c_void;
 
 use ion_hal::{DevicePtr, LaunchConfig, Stream};
@@ -7,7 +5,6 @@ use ion_hal::{DevicePtr, LaunchConfig, Stream};
 use super::{KernelOps, reduction_block};
 use crate::error::Result;
 
-/// Per-layer parameters copied by the CUDA driver at launch, in the same layout as CUDA.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct GdnCommitLayer {
@@ -66,18 +63,10 @@ pub struct GdnDecodeArgs {
 }
 
 impl KernelOps {
-    /// # Safety
-    /// All device pointers in `args` must remain live and properly sized until `stream` finishes.
     pub unsafe fn gdn_conv1d_silu(&self, stream: &Stream, args: GdnConvArgs) -> Result<()> {
         unsafe { self.launch_gdn_conv(stream, args, DevicePtr(0), 0, false) }
     }
 
-    /// Processes consecutive inputs for one slot, recording the post-token convolution tail.
-    ///
-    /// # Safety
-    /// In addition to the convolution buffers, each snapshot at `snapshots + t * stride`
-    /// must hold a disjoint, aligned tail of `qkv_dim * (conv_k - 1)` BF16 elements
-    /// and remain valid until the stream finishes.
     pub unsafe fn gdn_verify_conv(
         &self,
         stream: &Stream,
@@ -89,11 +78,6 @@ impl KernelOps {
         unsafe { self.launch_gdn_conv(stream, args, snapshots, snapshot_stride_bytes, false) }
     }
 
-    /// Computes tentative convolution outputs without touching the live tail.
-    ///
-    /// # Safety
-    /// The QKV inputs, convolution weights, live tail and output in `args` must
-    /// be valid for the specified dimensions and live until the stream finishes.
     pub unsafe fn gdn_conv_readonly(&self, stream: &Stream, args: GdnConvArgs) -> Result<()> {
         unsafe { self.launch_gdn_conv(stream, args, DevicePtr(0), 0, true) }
     }
@@ -154,20 +138,10 @@ impl KernelOps {
         Ok(())
     }
 
-    /// # Safety
-    /// All device pointers in `args` must remain live and properly sized until `stream` finishes.
     pub unsafe fn gdn_recurrence(&self, stream: &Stream, args: GdnRecurrenceArgs) -> Result<()> {
         unsafe { self.launch_gdn_recurrence(stream, args, None, false) }
     }
 
-    /// Applies one slot's verify block in one grid. The live state advances to
-    /// the final position. Each snapshot and each gated output is post-token.
-    ///
-    /// # Safety
-    /// Inputs and outputs must hold `tokens` contiguous rows as for `gdn_recurrence`.
-    /// Each snapshot at `snapshots + t * stride` must hold an aligned FP32
-    /// `[v_heads, head_dim, head_dim]` matrix disjoint from all other buffers.
-    /// All buffers must remain live until the stream finishes.
     pub unsafe fn gdn_verify_recurrence(
         &self,
         stream: &Stream,
@@ -186,12 +160,6 @@ impl KernelOps {
         }
     }
 
-    /// Leaves the FP32 state intact and records the per-head factors needed to
-    /// replay an accepted prefix of this verification block.
-    ///
-    /// # Safety
-    /// `args` must describe 128-dimensional GDN heads with valid inputs for every row.
-    /// `updates` must hold tokens * v_heads * 257 FP32 values and remain valid on the stream.
     pub unsafe fn gdn_verify_readonly128(
         &self,
         stream: &Stream,
@@ -203,11 +171,6 @@ impl KernelOps {
         unsafe { self.launch_gdn_recurrence(stream, args, Some((updates, stride)), true) }
     }
 
-    /// Commits the first `rows` saved updates to one layer of the active slot.
-    ///
-    /// # Safety
-    /// State is FP32 [heads,128,128], tail is BF16 [channels,kernel-1], and updates
-    /// and raw QKV hold at least `rows` verification records. All are disjoint.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn gdn_commit128(
         &self,
@@ -243,10 +206,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Commits verification records for independent layers in the same slot.
-    ///
-    /// # Safety
-    /// Each layer must meet `gdn_commit128`'s buffer contract, and the layers must be disjoint.
     pub unsafe fn gdn_commit_layers(
         &self,
         stream: &Stream,
@@ -276,10 +235,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Read-only tree causal conv1d + SiLU (`M <= 16`).
-    ///
-    /// # Safety
-    /// `conv_anc` points to `[16][3]` i32 entries; other pointers match `gdn_conv_readonly`.
     pub unsafe fn gdn_conv_readonly_tree(
         &self,
         stream: &Stream,
@@ -314,11 +269,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Immutable-state zero-checkpoint read-only GDN tree verification (`head_dim == 128`, `M <= 16`).
-    ///
-    /// # Safety
-    /// `gdn_parent` holds `MAX_TREE_NODES` topological parent indices (`gdn_parent[0] == -1`,
-    /// `0 <= gdn_parent[t] < t` for `t > 0`).
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn gdn_verify_readonly128_tree(
         &self,
@@ -389,10 +339,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Commits ONLY the accepted tree path (`path.nodes[0..path.len]`) across all GDN layers.
-    ///
-    /// # Safety
-    /// Same buffer contracts as `gdn_commit_layers` with `updates` and `raw` sized for the tree.
     pub unsafe fn gdn_commit_layers_tree(
         &self,
         stream: &Stream,
@@ -569,10 +515,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Single-token coalesced Gated DeltaNet decode step (M2).
-    ///
-    /// # Safety
-    /// All device pointers in `args` must remain live and properly sized until `stream` finishes.
     pub unsafe fn gdn_decode_step(&self, stream: &Stream, args: GdnDecodeArgs) -> Result<()> {
         let func = self.deltanet.function(c"ion_gdn_decode_step")?;
         let block = reduction_block(args.head_dim);

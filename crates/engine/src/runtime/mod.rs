@@ -1,5 +1,3 @@
-//! Concrete Qwen4-MoE GPU runtime behind the engine seams.
-
 mod dequant;
 mod dflash;
 pub(crate) use dflash::dflash_memory;

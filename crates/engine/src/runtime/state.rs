@@ -1,6 +1,3 @@
-//! Per-sequence hybrid runtime state (Gated DeltaNet recurrent matrices +
-//! shared GPU paged QSA KV/indexer pool, M0-M5 + F21).
-
 use ion_hal::{
     DevicePtr, DiscreteVramArena, Event, MemoryBackend, Region, Residency, Stream,
     TieredHostOffload, UnifiedCoherentArena,
@@ -12,23 +9,13 @@ use crate::error::{EngineError, Result};
 use crate::plan::{KvPrecision, MAX_SPECULATION_DEPTH, snapshot_slot_count};
 
 const ALIGN: usize = 256;
-/// Maximum extra prefix-snapshot KV pages per active batch slot (512 pages = 32K tokens).
-/// Keeps normal multi-turn prefix caching intact without multiplying 1M-context KV by 3x.
 const MAX_SNAPSHOT_KV_PAGES_PER_BATCH: usize = 512;
 
-/// Where QSA K/V tensors and scales live inside [`PagedKvPool`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KvResidency {
-    /// K/V + scales + indexer keys all live in discrete VRAM.
     Vram,
-    /// K/V + scales live in `DEVICEMAP` pinned host RAM (`TieredHostOffload`),
-    /// while compressed QSA indexer keys stay resident in discrete VRAM.
     PinnedHostWithVramIndexer,
-    /// Physical KV pages `0..hot_vram_blocks` across every QSA layer stay in discrete VRAM
-    /// (zero-stage GDDR7 fast path when active pages are all hot), while pages
-    /// `hot_vram_blocks..total_blocks` spill to pinned host RAM and all indexers stay in VRAM.
     HybridPagesWithVramIndexer { hot_vram_blocks: usize },
-    /// Unified coherent memory (DGX Spark / GB10).
     Unified,
 }
 
@@ -41,7 +28,6 @@ impl KvResidency {
     }
 }
 
-/// True when every QSA layer's compression group size cleanly divides `KV_PAGE_TOKENS` (`64`).
 pub fn config_supports_compressed_indexer(config: &ModelConfig) -> bool {
     let mut saw_qsa = false;
     for layer in &config.layers {
@@ -56,8 +42,6 @@ pub fn config_supports_compressed_indexer(config: &ModelConfig) -> bool {
     saw_qsa
 }
 
-/// Shared exact GPU state memory sizing used by both [`crate::HardwarePlanner`]
-/// and [`crate::Qwen4Runtime`] so planned capacities match runtime arenas byte-for-byte (F12).
 #[derive(Clone, Debug)]
 pub struct StateMemoryLayout {
     pub max_batch: usize,
@@ -95,8 +79,6 @@ impl StateMemoryLayout {
         let per_seq_slot_bytes = sequence_state_arena_bytes(config, pages_per_seq) as u64;
         let per_snapshot_bytes = recurrent_snapshot_arena_bytes(config) as u64;
         let snapshot_count = snapshot_slot_count(per_snapshot_bytes);
-        // Reserve full prefix snapshots up to 32K tokens per active sequence (at least 1 CoW tail
-        // page per active slot) without eagerly multiplying 1M-context pools by 3x.
         let snapshot_extra_pages = (snapshot_count.min(2) * pages_per_seq)
             .min(MAX_SNAPSHOT_KV_PAGES_PER_BATCH * max_batch)
             .max(max_batch);
@@ -142,7 +124,6 @@ impl StateMemoryLayout {
         }
     }
 
-    /// `(vram_bytes, host_pinned_bytes)` for the KV + indexer + MTP KV pools under `residency`.
     pub fn kv_bytes_for(&self, residency: KvResidency) -> (u64, u64) {
         let (device_bytes, pinned_bytes) = self.paged_kv.arena_bytes(residency);
         (
@@ -151,7 +132,6 @@ impl StateMemoryLayout {
         )
     }
 
-    /// Spend available VRAM above the all-host plan on hot VRAM KV pages shared across all QSA layers.
     pub fn hybrid_kv_residency(&self, extra_vram: u64) -> KvResidency {
         if self.paged_kv.layer_specs.is_empty() || extra_vram == 0 {
             return KvResidency::PinnedHostWithVramIndexer;
@@ -177,8 +157,6 @@ impl StateMemoryLayout {
         }
     }
 
-    /// Recurrent state bytes that live in VRAM (or unified memory when `unified == true`).
-    /// On discrete GPUs, idle prefix snapshots reside in pinned host RAM to save ~120 MiB VRAM.
     pub fn vram_recurrent_bytes(&self, unified: bool) -> u64 {
         let base = self
             .per_seq_slot_bytes
@@ -194,7 +172,6 @@ impl StateMemoryLayout {
         }
     }
 
-    /// Idle prefix snapshot bytes placed in pinned host RAM on discrete GPUs.
     pub fn host_snapshot_bytes(&self, unified: bool) -> u64 {
         if unified {
             0
@@ -205,31 +182,23 @@ impl StateMemoryLayout {
     }
 }
 
-/// Per-layer Gated DeltaNet recurrent buffers owned by a sequence or prefix snapshot.
 pub struct RecurrentLayerState {
     pub conv_tail: Region,
     pub rec_state: Region,
 }
 
-/// Shared physical GPU KV + indexer cache buffers for one QSA layer inside [`PagedKvPool`].
 pub struct PagedKvLayer {
     pub k_cache: Region,
     pub v_cache: Region,
     pub k_scales: Option<Region>,
     pub v_scales: Option<Region>,
-    /// Cold pinned-host backing regions for physical token slots `>= hot_vram_tokens`
-    /// in [`KvResidency::HybridPagesWithVramIndexer`].
     pub cold_k_cache: Option<Region>,
     pub cold_v_cache: Option<Region>,
     pub cold_k_scales: Option<Region>,
     pub cold_v_scales: Option<Region>,
-    /// Physical token boundary separating hot VRAM slots (`< hot_vram_tokens`) from
-    /// cold pinned-host slots (`>= hot_vram_tokens`). Pure single-tier layers use `u32::MAX`.
     pub hot_vram_tokens: u32,
     pub idx_k_cache: Region,
     pub kv_precision: KvPrecision,
-    /// When `> 0`, `idx_k_cache` stores 1 pre-compressed BF16 key per `compressed_block_size`
-    /// tokens (`KV_PAGE_TOKENS / compressed_block_size` groups per physical page).
     pub compressed_block_size: u32,
 }
 
@@ -301,20 +270,12 @@ impl StateArena {
     }
 }
 
-/// Shared physical GPU KV + indexer cache pool indexed by 64-token page IDs (F21).
-///
-/// Sequences map logical page `pos >> 6` through their per-slot `kv_block_table`
-/// into this pool, so shared prefixes reuse identical physical GPU pages copy-on-write
-/// with zero duplication and zero KV DtoD copies on full pages (and one fast tail-page
-/// copy for exact end-of-turn prefix hits).
 pub struct PagedKvPool {
     kv_arena: StateArena,
     pinned_kv_arena: Option<StateArena>,
     total_blocks: usize,
     hot_vram_blocks: usize,
-    /// Indexed by model `layer_idx` (`Some` for QSA layers, `None` for GDN layers).
     pub layers: Vec<Option<PagedKvLayer>>,
-    /// Per-layer `(kv_token_stride, scale_token_stride, idx_entry_stride)` matching `layers`.
     layer_strides: Vec<Option<(usize, usize, usize)>>,
 }
 
@@ -451,12 +412,10 @@ impl PagedKvPool {
         self.hot_vram_blocks
     }
 
-    /// Bytes occupied in VRAM (or unified memory on Spark). Excludes pinned host KV pages.
     pub fn vram_used_bytes(&self) -> usize {
         self.kv_arena.used_bytes()
     }
 
-    /// Bytes occupied by K/V pages in pinned host RAM.
     pub fn pinned_host_used_bytes(&self) -> usize {
         self.pinned_kv_arena
             .as_ref()
@@ -473,9 +432,6 @@ impl PagedKvPool {
             .expect("PagedKvPool::layer called on non-QSA layer")
     }
 
-    /// Copies the first `rem_tokens` (`< KV_PAGE_TOKENS`) KV + scale + indexer slots
-    /// from physical page `src_block` into freshly allocated `dst_block` for copy-on-write
-    /// exact end-of-turn prefix hits.
     pub fn copy_page_prefix(
         &self,
         src_block: usize,
@@ -527,7 +483,6 @@ impl PagedKvPool {
                 dst_block,
                 hot_blocks,
             );
-            // SAFETY: `src_block != dst_block` and both are in `0..total_blocks`.
             unsafe {
                 dst_k_reg.copy_range_from_region_async(
                     dst_kv_tok * kv_stride,
@@ -628,12 +583,6 @@ impl PagedKvPool {
     }
 }
 
-/// Dedicated single-QSA-layer KV + indexer pool for official `mtp.layers.0` (F20).
-///
-/// Gives each active sequence slot (`0..max_batch`) and each prefix snapshot slot
-/// (`max_batch..max_batch + snapshot_count`) its own contiguous `pages_per_seq`
-/// block range so per-sequence MTP context tracks prefill, decode, commits,
-/// rollbacks, and prefix snapshots with zero cross-sequence aliasing.
 pub struct MtpKvPool {
     arena: StateArena,
     pub layer: PagedKvLayer,
@@ -694,7 +643,6 @@ impl MtpKvPool {
             let raw: Vec<u8> = (base..base + pages_per_seq)
                 .flat_map(|b| (b as u32).to_le_bytes())
                 .collect();
-            // SAFETY: `table` is sized for `pages_per_seq * 4` bytes and initialized once.
             unsafe {
                 table.device_ptr().copy_from_host(&raw)?;
             }
@@ -764,8 +712,6 @@ impl MtpKvPool {
         let dst_tok = dst_idx * self.tokens_per_slot;
         let kv_bytes = count * self.kv_token_stride;
         let idx_bytes = count * self.idx_token_stride;
-        // SAFETY: source and destination ranges are disjoint slots within `self.arena`
-        // and stay live while `stream` executes.
         unsafe {
             self.layer
                 .k_cache
@@ -941,27 +887,17 @@ fn alloc_hybrid_paged_kv_layer(
     })
 }
 
-/// Active sequence state slot: GDN recurrent layers + GPU block table indexing
-/// into [`PagedKvPool`] + last hidden vector + token history.
 pub struct SequenceState {
     arena: StateArena,
-    /// Indexed by model `layer_idx` (`Some` for GDN layers, `None` for QSA layers).
     pub layers: Vec<Option<RecurrentLayerState>>,
-    /// Per-QSA-layer rolling tail (`(block_tokens - 1) * idx_head_dim` BF16) for incomplete
-    /// compressed indexer groups (`seq_len % block_tokens != 0`).
     pub qsa_idx_tails: Vec<Option<Region>>,
-    /// Device-resident `u32[max_pages]` mapping logical KV page -> physical page ID.
     pub kv_block_table: Region,
     kv_block_upload: PinnedU32Upload,
     pub max_pages: usize,
     pub kv_blocks: Vec<u32>,
-    /// Index of the first logical page backed by a cold pinned-host physical block
-    /// (`kv_blocks.len()` when every bound page lives in hot VRAM).
     first_cold_logical_page: usize,
-    /// Official Qwen4 PLE dilated short-conv rolling tail (`Some` when PLE enabled).
     pub ple_conv_tail: Option<Region>,
     pub last_hidden: Region,
-    /// Final residual stream `[B * H]` before `hyper_connection_mixer` for official MTP (F20).
     pub last_hidden_stream: Region,
     pub token_history: Vec<u32>,
 }
@@ -1027,8 +963,6 @@ impl Drop for PinnedU32Upload {
     }
 }
 
-/// Prefix snapshot slot holding ONLY Gated DeltaNet recurrent state + QSA indexer tails +
-/// PLE conv tail + `last_hidden` + `token_history` (QSA KV pages remain shared copy-on-write).
 pub struct RecurrentSnapshot {
     arena: StateArena,
     pub layers: Vec<Option<RecurrentLayerState>>,
@@ -1039,7 +973,6 @@ pub struct RecurrentSnapshot {
     pub token_history: Vec<u32>,
 }
 
-/// Per-GDN-layer backup slot inside [`SpeculativeRollbackRing`].
 pub struct GdnLayerBackup {
     pub layer_idx: usize,
     pub conv_tail: Region,
@@ -1048,7 +981,6 @@ pub struct GdnLayerBackup {
     pub conv_bf16_count: u32,
 }
 
-/// Per-layer DFlash verification inputs kept until target acceptance is known.
 pub struct GdnReplay {
     pub raw_qkv: Region,
     pub updates: Region,
@@ -1059,12 +991,10 @@ pub struct GdnReplay {
 
 fn replay_bytes(spec: &ion_model::state::RecurrentSpec, rows: usize) -> (usize, usize) {
     let raw = rows * spec.conv_channels as usize * 2;
-    // One key vector, one value delta vector, and one decay per head and position.
     let factors = 2 * spec.key_dim as usize + 1;
     (raw, rows * spec.heads as usize * factors * size_of::<f32>())
 }
 
-/// Per-QSA-layer retained BF16 tree K/V/idx_k rows (`MAX_TREE_NODES`) committed after tree acceptance.
 pub struct QsaTreeKv {
     pub k: Region,
     pub v: Region,
@@ -1074,18 +1004,13 @@ pub struct QsaTreeKv {
     pub idx_dim: u32,
 }
 
-/// Holds the PLE tail per verified row. DFlash retains GDN update factors for
-/// accepted-prefix replay (and `MAX_TREE_NODES` tree verification buffers when enabled).
 pub struct SpeculativeRollbackRing {
     arena: StateArena,
     pub steps: Vec<Vec<GdnLayerBackup>>,
-    /// Per-step QSA compressed-indexer tail backups `(layer_idx, tail)` for linear speculative rollback.
     pub qsa_idx_tails: Vec<Vec<(usize, Region)>>,
     pub replay: Vec<Option<GdnReplay>>,
     pub ple_conv_tails: Vec<Option<Region>>,
-    /// Per-layer BF16 K/V/idx_k rows retained during tree verification for post-accept KV commit.
     pub tree_qsa_kv: Vec<Option<QsaTreeKv>>,
-    /// Layer-0 PLE dilated conv inputs (`[MAX_TREE_NODES, B * H]` BF16) retained for post-accept tail commit.
     pub tree_ple_in: Option<Region>,
 }
 
@@ -1257,12 +1182,10 @@ impl SequenceState {
         self.kv_blocks.len() * KV_PAGE_TOKENS
     }
 
-    /// True when every KV page in `0..active_end_pos` resides in hot VRAM (zero PCIe staging).
     pub fn all_kv_hot(&self, active_end_pos: usize) -> bool {
         active_end_pos.div_ceil(KV_PAGE_TOKENS) <= self.first_cold_logical_page
     }
 
-    /// Uploads physical KV block IDs for this sequence into `kv_block_table`.
     pub fn set_kv_blocks(
         &mut self,
         blocks: &[u32],
@@ -1299,7 +1222,6 @@ impl SequenceState {
         Ok(())
     }
 
-    /// Resets recurrent state matrices, conv tails, and sequence history on `stream`.
     pub fn reset(&mut self, stream: &Stream) -> Result<()> {
         for layer in self.layers.iter().flatten() {
             layer.conv_tail.zero_async(stream)?;
@@ -1326,7 +1248,6 @@ impl RecurrentSnapshot {
         let mut arena = if unified {
             StateArena::new(capacity, true)?
         } else {
-            // Keep idle GDN prefix snapshots in pinned host RAM on discrete GPUs (~120 MiB VRAM saved).
             StateArena::new_pinned_host(capacity)?
         };
         let last_hidden = arena.reserve(config.hidden_size as usize * 2)?;
@@ -1369,12 +1290,9 @@ impl RecurrentSnapshot {
         }
     }
 
-    /// Captures ONLY GDN recurrent state + QSA indexer tails + PLE conv tail + `last_hidden` +
-    /// `token_history` from `src`. QSA KV pages remain in place inside [`PagedKvPool`].
     pub fn save_from(&mut self, src: &SequenceState, stream: &Stream) -> Result<()> {
         copy_recurrent_layers(&self.layers, &src.layers, stream)?;
         copy_optional_regions(&self.qsa_idx_tails, &src.qsa_idx_tails, stream)?;
-        // SAFETY: both arenas remain live on `stream`.
         unsafe {
             if let (Some(d), Some(s)) = (&self.ple_conv_tail, &src.ple_conv_tail) {
                 d.copy_from_region_async(s, s.bytes(), stream)?;
@@ -1395,9 +1313,6 @@ impl RecurrentSnapshot {
         Ok(())
     }
 
-    /// Restores ONLY GDN recurrent state + QSA indexer tails + PLE conv tail + `last_hidden` +
-    /// prefix `token_history` into `dst`. Caller binds shared physical QSA KV pages via
-    /// [`SequenceState::set_kv_blocks`].
     pub fn restore_into(
         &self,
         dst: &mut SequenceState,
@@ -1407,7 +1322,6 @@ impl RecurrentSnapshot {
         let copy_len = prefix_len.min(self.token_history.len());
         copy_recurrent_layers(&dst.layers, &self.layers, stream)?;
         copy_optional_regions(&dst.qsa_idx_tails, &self.qsa_idx_tails, stream)?;
-        // SAFETY: both arenas remain live on `stream`.
         unsafe {
             if let (Some(d), Some(s)) = (&dst.ple_conv_tail, &self.ple_conv_tail) {
                 d.copy_from_region_async(s, s.bytes(), stream)?;
@@ -1475,7 +1389,6 @@ fn copy_optional_regions(
 ) -> Result<()> {
     for (d_opt, s_opt) in dst.iter().zip(src.iter()) {
         if let (Some(d), Some(s)) = (d_opt, s_opt) {
-            // SAFETY: both arenas remain live while `stream` executes.
             unsafe {
                 d.copy_from_region_async(s, s.bytes(), stream)?;
             }
@@ -1527,7 +1440,6 @@ fn copy_recurrent_layers(
 ) -> Result<()> {
     for (d_opt, s_opt) in dst.iter().zip(src.iter()) {
         if let (Some(d), Some(s)) = (d_opt, s_opt) {
-            // SAFETY: both recurrent arenas remain live while `stream` executes.
             unsafe {
                 d.conv_tail
                     .copy_from_region_async(&s.conv_tail, s.conv_tail.bytes(), stream)?;
@@ -1598,7 +1510,6 @@ fn paged_kv_layer_split_bytes(
 struct PagedKvMemoryLayout {
     total_blocks: usize,
     kv_precision: KvPrecision,
-    /// `(kv_heads, head_dim)` per QSA layer for exact per-tier alignment math.
     layer_specs: Vec<(usize, usize)>,
     indexer_bytes: usize,
 }

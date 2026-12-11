@@ -16,8 +16,6 @@ pub(super) fn sampling_seed(params: &SamplingParams, draw: u64) -> u64 {
 }
 
 impl Qwen4Runtime {
-    /// Verifies deterministic proposals by drawing from each target row on the GPU.
-    /// Only draws up to the first mismatch (or the bonus row) advance the sequence RNG.
     pub(crate) fn verify_point_proposals(
         &mut self,
         id: SequenceId,
@@ -27,7 +25,6 @@ impl Qwen4Runtime {
         self.verify_sampled_rows(id, tokens, params, &[])
     }
 
-    /// Verify target rows against the actual conditional sparse draft distribution.
     pub(crate) fn verify_sparse_proposals(
         &mut self,
         id: SequenceId,
@@ -57,8 +54,6 @@ impl Qwen4Runtime {
             .slot_map
             .get(&id)
             .ok_or(EngineError::InvalidSequence(id.0))?;
-        // DFlash's multi-row BF16 head materializes the logits in the greedy verify graph.
-        // A quantized target head also writes the complete logits matrix.
         let base_pos = self.forward_verify_rows(slot, tokens, true)?;
         let first_draw = self.slot_draw_counters[slot].wrapping_add(1);
         let vocab = self.config.vocab_size;
@@ -72,8 +67,6 @@ impl Qwen4Runtime {
             top_p: params.top_p,
             seed: sampling_seed(params, first_draw),
         };
-        // All GDN projections have finished on this stream. Their temporary can
-        // now hold independent sampler rows, including the nonfinite-logit fallback.
         let workspace = &self.scratch.qkv_conv;
         let row_args = SampleArgs {
             scratch_probs: workspace.device_ptr(),

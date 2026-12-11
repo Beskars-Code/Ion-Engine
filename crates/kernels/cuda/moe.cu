@@ -1,4 +1,3 @@
-// MoE routing, vectorized decode GEMV, and grouped-token tiled prefill kernels.
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -11,8 +10,6 @@ __device__ __forceinline__ float sigmoid_f32(float x) {
     return 1.0f / (1.0f + expf(-x));
 }
 
-// One warp routes a token. Preserve both FP32 normalization sums in their original
-// order, including ties introduced when the normalized probabilities round.
 extern "C" __global__ void ion_moe_route_warp(
     const __nv_bfloat16* router_logits, uint32_t* topk_ids, float* topk_weights,
     uint32_t tokens, uint32_t num_experts, uint32_t topk
@@ -82,10 +79,6 @@ extern "C" __global__ void ion_moe_route_warp(
     }
 }
 
-// Opt-in adaptive router-threshold warp router (Stage 3b): preserves at least `min_experts`
-// top experts per token, drops tail slots whose probability is below `threshold * top1_prob`,
-// duplicates slot 0's ID into dropped slots (so deduplicated routed kernels skip loading them),
-// sets dropped weights to 0.0f, and renormalizes surviving weights to 1.0.
 extern "C" __global__ void ion_moe_route_warp_thresh(
     const __nv_bfloat16* router_logits, uint32_t* topk_ids, float* topk_weights,
     uint32_t tokens, uint32_t num_experts, uint32_t topk, float threshold, uint32_t min_experts
@@ -164,9 +157,6 @@ extern "C" __global__ void ion_moe_route_warp_thresh(
     }
 }
 
-// Softmax over `num_experts`, select `topk` highest probabilities (smaller id breaks ties),
-// and renormalize the selected weights to sum to 1.0.
-// Grid: tokens, Block: 1 thread per token (or 32 threads); single thread per token handles up to 256 experts cleanly.
 extern "C" __global__ void ion_moe_route_topk(
     const __nv_bfloat16* router_logits,
     uint32_t* topk_ids,
@@ -321,9 +311,6 @@ __device__ __forceinline__ float dot_bf16_vec(
     return warp_reduce_sum(acc);
 }
 
-// Device-side fused MoE Stage 1 (M2): gate_up GEMV + SwiGLU keyed by device pointer table.
-// Zero host sync, 100% CUDA Graph compatible, supports both VRAM and pinned-host experts.
-// Grid: (ceil(inter / 4), topk, tokens), Block: (128, 1, 1) -> 4 warps/block, 1 row/warp.
 extern "C" __global__ void ion_moe_grouped_gate_up_swiglu_bf16(
     const uint64_t* expert_gate_up_ptrs,
     const __nv_bfloat16* x_norm,
@@ -363,9 +350,6 @@ extern "C" __global__ void ion_moe_grouped_gate_up_swiglu_bf16(
     }
 }
 
-// Device-side fused MoE Stage 2 (M2): down GEMV + weighted sum over top-k experts + optional shared expert.
-// Zero atomicAdd, deterministic accumulation order, 100% CUDA Graph compatible.
-// Grid: (ceil(hidden / 4), tokens, 1), Block: (128, 1, 1) -> 4 warps/block, 1 hidden row/warp.
 extern "C" __global__ void ion_moe_grouped_down_accum_bf16(
     const uint64_t* expert_down_ptrs,
     const __nv_bfloat16* exp_act,
@@ -452,7 +436,6 @@ __device__ __forceinline__ float2 moe_fp4x2_to_float2(uint8_t packed) {
 #endif
 }
 
-// Vectorized quantized row dot product for routed experts (0=BF16, 1=FP8, 2=NVFP4, 3=AWQ).
 __device__ __forceinline__ float dot_expert_row(
     uint32_t format_tag,
     uint64_t data_addr,
@@ -471,7 +454,6 @@ __device__ __forceinline__ float dot_expert_row(
     }
     float acc = 0.0f;
     if (format_tag == 1u) {
-        // FP8 E4M3fn block-128: vectorized 16-byte (16 FP8 weights) loads.
         uint32_t scale_cols = (k + 127u) >> 7;
         const uint8_t* w_row =
             reinterpret_cast<const uint8_t*>(data_addr) + static_cast<uint64_t>(row) * k;
@@ -512,7 +494,6 @@ __device__ __forceinline__ float dot_expert_row(
             }
         }
     } else if (format_tag == 2u) {
-        // NVFP4 E2M1 + per-16 FP8 E4M3 scale + FP32 tensor scale: vectorized 8-byte (16 FP4) loads.
         uint32_t k_packed = (k + 1u) >> 1;
         uint32_t groups = (k + 15u) >> 4;
         const uint8_t* w_row =
@@ -558,7 +539,6 @@ __device__ __forceinline__ float dot_expert_row(
         }
         return warp_reduce_sum(acc) * tensor_scale;
     } else {
-        // AWQ INT4 group-128
         uint32_t k_words = (k + 7u) >> 3;
         uint32_t groups = (k + 127u) >> 7;
         const uint32_t* w_row =
@@ -588,10 +568,6 @@ __device__ __forceinline__ float dot_expert_row(
     return warp_reduce_sum(acc);
 }
 
-// Quantized MoE Stage 1 (M3): gate_up GEMV + SwiGLU for BF16/FP8/NVFP4/AWQ experts.
-// Uses 8 warps/block (256 threads) + shared-memory activation caching when `hidden <= 4096`.
-// `expert_tensor_scales` holds `[gate_scale, up_scale]` pairs (2 floats per expert).
-// Grid: (ceil(inter / 8), topk, tokens), Block: (256, 1, 1).
 extern "C" __global__ void ion_moe_grouped_gate_up_swiglu_quant(
     const uint64_t* expert_data_ptrs,
     const uint64_t* expert_scale_ptrs,
@@ -661,9 +637,6 @@ extern "C" __global__ void ion_moe_grouped_gate_up_swiglu_quant(
     }
 }
 
-// Quantized MoE Stage 2 (M3): down GEMV + weighted sum + optional shared expert.
-// Uses 8 warps/block (256 threads) + shared-memory activation caching when `topk * inter <= 8192`.
-// Grid: (ceil(hidden / 8), tokens, 1), Block: (256, 1, 1).
 extern "C" __global__ void ion_moe_grouped_down_accum_quant(
     const uint64_t* expert_data_ptrs,
     const uint64_t* expert_scale_ptrs,
@@ -739,12 +712,6 @@ extern "C" __global__ void ion_moe_grouped_down_accum_quant(
         out[out_idx] = __float2bfloat16(total);
     }
 }
-
-// -----------------------------------------------------------------------------
-// Grouped-token tiled MoE prefill / batched-verify kernels (up to 8 tokens/tile).
-// Buckets `(tok, k_slot)` routes by `expert_id` entirely on GPU (zero host sync),
-// then reads every expert weight matrix ONCE per tile of up to 8 tokens.
-// -----------------------------------------------------------------------------
 
 static constexpr uint32_t MOE_TILE_M = 8u;
 static constexpr uint32_t MOE_MAX_GROUP_EXPERTS = 512u;
@@ -873,8 +840,6 @@ __device__ __forceinline__ void moe_build_expert_tiles_impl(
     }
 }
 
-// Builds sorted route indices and tile descriptors (`expert_id`, `start`, `len <= 8`).
-// Grid: (1, 1, 1), Block: (256, 1, 1). Requires `num_experts <= 512`.
 extern "C" __global__ void ion_moe_build_expert_tiles(
     const uint32_t* topk_ids,
     uint32_t* sorted_routes,
@@ -892,9 +857,6 @@ extern "C" __global__ void ion_moe_build_expert_tiles(
     );
 }
 
-// Builds compacted per-expert tiles of up to 16 routes (`len in 1..=16`) for M=16 tree verify.
-// Packs all active routes contiguously so experts hit by <=8 tokens skip the second MMA pass.
-// Grid: (1, 1, 1), Block: (256, 1, 1). Requires `num_experts <= 512`.
 extern "C" __global__ void ion_moe_build_expert_tiles_m16(
     const uint32_t* topk_ids,
     uint32_t* sorted_routes,
@@ -912,7 +874,6 @@ extern "C" __global__ void ion_moe_build_expert_tiles_m16(
     );
 }
 
-// Multi-token dot product sharing one weight row read across `tile_len <= 8` activation rows.
 __device__ __forceinline__ void dot_expert_row_multi(
     uint32_t format_tag,
     uint64_t data_addr,
@@ -1103,8 +1064,6 @@ __device__ __forceinline__ void dot_expert_row_multi(
     }
 }
 
-// Grouped-token MoE Stage 1: gate_up + SwiGLU for up to 8 tokens sharing one expert.
-// Grid: (ceil(inter / 8), max_tiles, 1), Block: (256, 1, 1).
 extern "C" __global__ void ion_moe_tiled_gate_up_swiglu_quant(
     const uint64_t* expert_data_ptrs,
     const uint64_t* expert_scale_ptrs,
@@ -1167,8 +1126,6 @@ extern "C" __global__ void ion_moe_tiled_gate_up_swiglu_quant(
     }
 }
 
-// Grouped-token MoE Stage 2: down GEMV + weighted atomicAdd into FP32 `accum[tokens, hidden]`.
-// Grid: (ceil(hidden / 8), max_tiles, 1), Block: (256, 1, 1).
 extern "C" __global__ void ion_moe_tiled_down_accum_quant(
     const uint64_t* expert_data_ptrs,
     const uint64_t* expert_scale_ptrs,
@@ -1227,9 +1184,6 @@ extern "C" __global__ void ion_moe_tiled_down_accum_quant(
     }
 }
 
-// Short verify blocks have at most 64 routes. A warp discovers all uses of
-// its expert with two ballots. Only the first route launches useful row work,
-// so one set of packed weight/scale loads serves all tokens for that expert.
 template <bool GateUp, int K>
 __device__ __forceinline__ void verify_nvfp4_rows(
     const uint64_t* data_ptrs, const uint64_t* scale_ptrs, const float* tensor_scales,
@@ -1271,8 +1225,6 @@ __device__ __forceinline__ void verify_nvfp4_rows(
         if (lane == 0) output[size_t(leader) * output_dim + row] = value;
         return;
     }
-    // Invert the GEMV loops: decode each group of 16 weights once and
-    // contribute it to all matching routes before loading the next group.
     float a0[8] = {}, a1[8] = {};
     for (unsigned i = 0; i < rounds; ++i) {
         const uint2 w0 = packed[i * 32];
@@ -1354,8 +1306,6 @@ extern "C" __global__ void ion_moe_verify_nvfp4_down(
                                  route_count, topk, 2048);
 }
 
-// Apply route weights in exactly the single-token kernel's selected-rank
-// order, including its BF16 projection rounding before the FP32 accumulation.
 extern "C" __global__ void ion_moe_verify_nvfp4_finish(
     const __nv_bfloat16* down_rows, const float* weights, const __nv_bfloat16* shared,
     const __nv_bfloat16* gate_logits, __nv_bfloat16* output, uint32_t topk, uint32_t has_shared

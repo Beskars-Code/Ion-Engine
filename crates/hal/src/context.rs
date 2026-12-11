@@ -1,17 +1,13 @@
 use crate::error::{HalError, Result, check};
 use crate::ffi::driver::{self, CUcontext, CUdevice};
 
-/// The device's primary context, retained for the lifetime of this value and
-/// made current on the creating thread.
 pub struct Context {
     device: CUdevice,
     raw: CUcontext,
 }
 
 impl Context {
-    /// Initializes the driver and returns the number of visible CUDA devices.
     pub fn device_count() -> Result<usize> {
-        // SAFETY: plain driver calls writing into locals.
         unsafe {
             check("cuInit", driver::cuInit(0))?;
             let mut count = 0;
@@ -25,7 +21,6 @@ impl Context {
         if ordinal >= count {
             return Err(HalError::NoDevice { ordinal, count });
         }
-        // SAFETY: ordinal is in range; out-pointers are valid locals.
         unsafe {
             let mut device = 0;
             check(
@@ -43,23 +38,18 @@ impl Context {
         }
     }
 
-    /// Binds this context to the calling thread.
     pub fn make_current(&self) -> Result<()> {
-        // SAFETY: `raw` is a retained primary context.
         check("cuCtxSetCurrent", unsafe {
             driver::cuCtxSetCurrent(self.raw)
         })
     }
 
     pub fn synchronize(&self) -> Result<()> {
-        // SAFETY: no arguments; acts on the current context.
         check("cuCtxSynchronize", unsafe { driver::cuCtxSynchronize() })
     }
 
-    /// Free and total device memory in bytes, as the driver sees it now.
     pub fn memory_info(&self) -> Result<(usize, usize)> {
         let (mut free, mut total) = (0, 0);
-        // SAFETY: out-pointers are valid locals.
         check("cuMemGetInfo", unsafe {
             driver::cuMemGetInfo_v2(&mut free, &mut total)
         })?;
@@ -73,7 +63,6 @@ impl Context {
 
 impl Drop for Context {
     fn drop(&mut self) {
-        // SAFETY: balances the retain in `new`.
         unsafe { driver::cuDevicePrimaryCtxRelease_v2(self.device) };
     }
 }

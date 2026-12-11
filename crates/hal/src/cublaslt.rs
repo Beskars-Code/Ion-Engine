@@ -1,5 +1,3 @@
-//! Safe RAII wrapper around `cuBLASLt` for BF16 matrix multiplications.
-
 mod fp4;
 
 #[cfg(ion_cublaslt)]
@@ -29,7 +27,6 @@ const WORKSPACE_BYTES: usize = 32 << 20;
 #[cfg(ion_cublaslt)]
 type PlanKey = (usize, usize, usize, usize);
 
-/// Owns a `cuBLASLt` handle and a reusable scratch workspace in VRAM.
 pub struct CublasLt {
     #[cfg(ion_cublaslt)]
     handle: cublasLtHandle_t,
@@ -52,7 +49,6 @@ impl CublasLt {
             let mut arena = DiscreteVramArena::new(WORKSPACE_BYTES)?;
             let workspace = arena.reserve(WORKSPACE_BYTES, 256)?;
             let mut handle = std::ptr::null_mut();
-            // SAFETY: out-pointer is valid; requires an active CUDA context.
             check_cublas("cublasLtCreate", unsafe {
                 cublaslt::cublasLtCreate(&mut handle)
             })?;
@@ -71,13 +67,6 @@ impl CublasLt {
         }
     }
 
-    /// Computes row-major `Y[tokens, out_features] = X[tokens, in_features] @ W[out_features, in_features]^T`
-    /// in BF16 with FP32 accumulation on `stream`.
-    ///
-    /// # Safety
-    /// `w`, `x`, and `y` must point to valid device buffers of at least
-    /// `out_features * in_features * 2`, `tokens * in_features * 2`, and
-    /// `tokens * out_features * 2` bytes respectively, live until `stream` finishes.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn gemm_bf16_tn(
         &self,
@@ -89,15 +78,9 @@ impl CublasLt {
         x: DevicePtr,
         y: DevicePtr,
     ) -> Result<()> {
-        // SAFETY: forwarded directly with `alpha = 1.0`.
         unsafe { self.gemm_bf16_tn_scaled(stream, out_features, tokens, in_features, w, x, y, 1.0) }
     }
 
-    /// Computes row-major `Y[tokens, out_features] = alpha * (X[tokens, in_features] @ W[out_features, in_features]^T)`
-    /// in BF16 with FP32 accumulation on `stream`.
-    ///
-    /// # Safety
-    /// Same buffer lifetime and extent requirements as [`Self::gemm_bf16_tn`].
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn gemm_bf16_tn_scaled(
         &self,
@@ -126,12 +109,6 @@ impl CublasLt {
         }
     }
 
-    /// Computes `Y[:, col_slice] = alpha * (X @ W^T) + beta * Y[:, col_slice]`
-    /// where `Y` has row stride `ldy` BF16 elements (`ldy >= out_features`).
-    /// Enables row-chunked dequant GEMM and zero-copy LoRA / SVDQuant accumulation.
-    ///
-    /// # Safety
-    /// Caller guarantees valid device extents and lifetimes until `stream` completes.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn gemm_bf16_tn_ex(
         &self,
@@ -180,7 +157,6 @@ impl CublasLt {
                 (std::ptr::null_mut(), 0)
             };
 
-            // SAFETY: caller guarantees buffer extents and lifetimes; descriptors are valid.
             check_cublas("cublasLtMatmul", unsafe {
                 cublaslt::cublasLtMatmul(
                     self.handle,
@@ -209,15 +185,6 @@ impl CublasLt {
         }
     }
 
-    /// Attempts a native Tensor-Core FP8 E4M3 GEMM with FP32 accumulation (fast-accum
-    /// disabled for maximum numerical fidelity) and BF16 output:
-    /// `Y[:, :out_features] = alpha * ((scale_a * W) @ (scale_b * X)^T)^T + beta * Y`.
-    ///
-    /// Returns `Ok(true)` when a native FP8 kernel ran, or `Ok(false)` when cuBLASLt
-    /// reports no FP8 heuristic for the requested shape so callers can fall back cleanly.
-    ///
-    /// # Safety
-    /// All pointers must be 16-byte aligned and remain valid until `stream` completes.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn try_gemm_fp8_e4m3_tn_ex(
         &self,
@@ -278,7 +245,6 @@ impl CublasLt {
                 (std::ptr::null_mut(), 0)
             };
 
-            // SAFETY: caller guarantees aligned valid extents; descriptors and heuristic are valid.
             check_cublas("cublasLtMatmul(fp8)", unsafe {
                 cublaslt::cublasLtMatmul(
                     self.handle,
@@ -325,7 +291,6 @@ impl Drop for CublasLt {
         self.plans.get_mut().clear();
         self.fp8_plans.get_mut().clear();
         self.fp4_plans.get_mut().clear();
-        // SAFETY: `handle` came from cublasLtCreate and is destroyed once.
         unsafe { cublaslt::cublasLtDestroy(self.handle) };
     }
 }
@@ -349,10 +314,6 @@ impl MatmulPlan {
         in_features: usize,
         ldy: usize,
     ) -> Result<Self> {
-        // Column-major view of row-major matrices:
-        //   W_row[out, in]  == W_col[in, out]    -> op(A) = T -> [out, in]
-        //   X_row[tok, in]  == X_col[in, tok]    -> op(B) = N -> [in, tok]
-        //   Y_row[tok, out] == Y_col[out, tok]   -> C/D       -> [out, tok], ld = ldy
         let desc = MatmulDesc::new_tn()?;
         let a_layout = MatrixLayout::bf16_col(in_features as u64, out_features as u64)?;
         let b_layout = MatrixLayout::bf16_col(in_features as u64, tokens as u64)?;
@@ -362,7 +323,6 @@ impl MatmulPlan {
 
         let mut heuristic = cublaslt::cublasLtMatmulHeuristicResult_t::default();
         let mut returned = 0;
-        // SAFETY: all handles are valid and owned by RAII guards in this scope.
         let heuristic_ok = unsafe {
             cublaslt::cublasLtMatmulAlgoGetHeuristic(
                 handle,

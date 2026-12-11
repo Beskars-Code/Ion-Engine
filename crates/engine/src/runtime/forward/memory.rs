@@ -69,13 +69,10 @@ impl Qwen4Runtime {
             + self.decode_inputs.used_bytes()
     }
 
-    /// Modeled dense + LM head bytes read once per decode step (independent of batch size).
     pub fn decode_step_dense_bytes(&self) -> u64 {
         self.weights.dense_bytes_per_token
     }
 
-    /// Modeled routed expert bytes read per batch-1 step using average expert size and
-    /// configured `active_experts` per MoE layer.
     pub fn decode_step_modeled_expert_bytes(&self) -> u64 {
         let active_experts: u64 = self
             .config
@@ -88,7 +85,6 @@ impl Qwen4Runtime {
         active_experts * self.weights.routed_expert_bytes
     }
 
-    /// Modeled per-sequence recurrent + QSA KV/scales/indexer traffic for one decode step at `seq_len`.
     pub fn decode_step_state_bytes(&self, seq_len: u32) -> u64 {
         let mut total = 0u64;
         for (layer_idx, layer) in self.config.layers.iter().enumerate() {
@@ -152,8 +148,6 @@ impl Qwen4Runtime {
         total
     }
 
-    /// Modeled bytes read/written by one batch-1 decode step at `seq_len` cached tokens
-    /// (dense weights + average top-k routed experts + recurrent/KV/indexer state, F24).
     pub fn decode_step_bytes(&self, seq_len: u32) -> u64 {
         self.decode_step_dense_bytes()
             + self.decode_step_modeled_expert_bytes()

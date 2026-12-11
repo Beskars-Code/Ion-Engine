@@ -13,12 +13,10 @@ enum PrefillOutput {
 }
 
 impl Qwen4Runtime {
-    /// Runs a forward pass over `tokens` on slot 0, leaving logits in device memory.
     pub fn forward_tokens(&mut self, tokens: &[u32]) -> Result<()> {
         self.forward_tokens_slot(0, tokens, PrefillOutput::LastLogits)
     }
 
-    /// Runs a forward pass over `tokens` on the slot owned by `id`.
     pub fn forward_tokens_seq(&mut self, id: SequenceId, tokens: &[u32]) -> Result<()> {
         let slot = *self
             .slot_map
@@ -57,13 +55,11 @@ impl Qwen4Runtime {
         self.forward_prefill_chunk(slot, last, last_output, None, None)
     }
 
-    /// Prefills `prompt` on slot 0 and samples the first generated token.
     pub fn prefill_and_sample(&mut self, prompt: &[u32], params: &SamplingParams) -> Result<u32> {
         self.forward_tokens_slot(0, prompt, PrefillOutput::LastLogits)?;
         self.sample_next(params)
     }
 
-    /// Prefills `prompt` on `id`'s slot and samples the first generated token.
     pub fn prefill_and_sample_seq(
         &mut self,
         id: SequenceId,
@@ -154,7 +150,6 @@ impl Qwen4Runtime {
         self.upload_prefill_inputs(tokens)?;
         self.slots[slot].token_history.extend_from_slice(tokens);
 
-        // SAFETY: `tokens` were validated against `vocab_size` and `t <= scratch.max_tokens`.
         unsafe {
             self.ops.embed_gather(
                 &self.stream,
@@ -175,7 +170,6 @@ impl Qwen4Runtime {
             )?;
         }
 
-        // SAFETY: `embed` and `residual_stream` are sized for `t <= scratch.max_tokens`.
         unsafe {
             self.ops.expand_branches(
                 &self.stream,

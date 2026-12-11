@@ -6,16 +6,12 @@
 #include <math.h>
 #include <stdint.h>
 
-// The low seven bits of each tile scale encode unsigned E4M3; the high
-// bit selects the version-specific E2M1 palette for this row and group.
 static __device__ __forceinline__ float positive_scale(unsigned char value) {
     __nv_fp8_e4m3 scale;
     scale.__x = value;
     return static_cast<float>(scale);
 }
 
-// One warp computes a BF16-input projection row directly from the resident W3 bank.
-// The interleaved low bit in each of three planes reconstructs the fourth word.
 template <bool V2, unsigned K, unsigned OUT>
 __device__ __forceinline__ float w3_dot(const unsigned *bank, unsigned row,
                                         const __nv_bfloat16 *x) {
@@ -281,8 +277,6 @@ extern "C" __global__ void wns_down16(const unsigned long long *experts,
         out[route * 2048 + row] = __float2bfloat16_rn(sum);
 }
 
-// Stage B v3 (`version = 5`, `ION_W2_W3_NEURON_SPLIT_V3`) BF16 fallback kernels (`M < 8`).
-// Grid: (rows, 1, 1), Block: (256, 1, 1). Writes orthogonal Q_in * x to `y`.
 extern "C" __global__ void ion_hadamard_2048_bf16(const __nv_bfloat16 *__restrict__ x,
                                                   __nv_bfloat16 *__restrict__ y) {
     __shared__ float smem[2048];
@@ -296,8 +290,6 @@ extern "C" __global__ void ion_hadamard_2048_bf16(const __nv_bfloat16 *__restric
     }
 }
 
-// In-place chunk-local orthogonal Q_64 on `[rows, 512]` BF16 (0 SMEM, 0 CTA barriers).
-// Grid: (rows, 1, 1), Block: (256, 1, 1).
 extern "C" __global__ void ion_hadamard_64_bf16(__nv_bfloat16 *__restrict__ x) {
     const unsigned row = blockIdx.x, t = threadIdx.x, lane = t & 31u;
     __nv_bfloat162 *p = reinterpret_cast<__nv_bfloat162 *>(x + static_cast<size_t>(row) * 512u);

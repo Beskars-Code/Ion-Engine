@@ -1,7 +1,3 @@
-//! Hardware probing and host memory operations.
-//!
-//! Every placement decision upstream starts from a [`DeviceProfile`].
-
 mod bandwidth;
 mod host;
 mod profile;

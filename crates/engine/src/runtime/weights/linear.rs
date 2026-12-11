@@ -9,10 +9,6 @@ use super::{Nvfp4Parts, WeightArenas, nvfp4_tile};
 use crate::error::{EngineError, Result};
 use crate::plan::Pool;
 
-/// Resolves NVFP4 packed weights, FP8 E4M3 group-16 scales, and the multiplicative
-/// per-tensor scale for either `compressed-tensors` (`.weight_packed` +
-/// `.weight_global_scale`, inverted as `1.0 / global_scale`) or ModelOpt
-/// (`.weight` U8 + `.weight_scale_2`).
 fn resolve_nvfp4_parts<'a>(
     model: &'a Model,
     base: &str,
@@ -211,10 +207,6 @@ pub(super) fn upload_linear(
         };
     }
 
-    // AWQ INT4 checkpoints: supports both row-packed (`[out, ceil(in/8)]` I32 +
-    // `[out, groups]` F16 scales + U8 zeros) and standard AutoAWQ GEMM layout
-    // (`[in, ceil(out/8)]` I32 + `[groups, out]` F16 scales + `[groups, ceil(out/8)]`
-    // I32 packed zeros, repacked cleanly on load, F25).
     let qw_name = format!("{base}.qweight");
     let (qw_info, qw_bytes) = model
         .weights
@@ -249,7 +241,6 @@ pub(super) fn upload_linear(
 
     let (row_qw, row_sc, row_zp) =
         if qw_info.shape == [in_features as u64, out_words as u64] && zp_info.dtype == Dtype::I32 {
-            // Standard AutoAWQ GEMM layout: repack along row/K into our kernel's row-packed layout.
             check_shape_and_bytes(
                 &qw_name,
                 &qw_info.shape,
@@ -330,9 +321,6 @@ pub(super) fn upload_linear(
     Ok((w, data_reg, Some(scale_reg), Some(zp_reg)))
 }
 
-/// Uploads a `gate_up` projection whether stored fused (`{prefix}.gate_up_proj`)
-/// or split (`{prefix}.gate_proj` + `{prefix}.up_proj`, as in official
-/// Qwen4-35B-A3B FP8 and NVFP4 checkpoints, F18).
 pub(super) fn upload_gate_up_linear(
     model: &Model,
     arenas: &mut WeightArenas,
@@ -351,7 +339,6 @@ pub(super) fn upload_gate_up_linear(
         return upload_linear(model, arenas, pool, &fused_name, 2 * inter, in_features);
     }
 
-    // Split NVFP4 (`compressed-tensors` or ModelOpt) with independent gate/up tensor scales.
     let gate_base = format!("{prefix}.gate_proj");
     let up_base = format!("{prefix}.up_proj");
     if let Some(gate) = resolve_nvfp4_parts(model, &gate_base, inter, in_features)? {
@@ -533,10 +520,6 @@ pub(super) fn upload_gate_up_linear(
     }
 }
 
-/// Converts standard AutoAWQ GEMM tensors (`qweight [in, out/8]` I32 with
-/// AWQ nibble order `[0,2,4,6,1,3,5,7]`, `scales [groups, out]` F16,
-/// `qzeros [groups, out/8]` I32) into row-major `[out, in/8]` I32 + `[out, groups]`
-/// F16 scales + `[out, groups]` U8 zeros (F25).
 fn repack_autoawq_gemm(
     qw_bytes: &[u8],
     sc_bytes: &[u8],

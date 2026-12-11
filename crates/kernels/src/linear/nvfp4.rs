@@ -1,8 +1,3 @@
-//! Native Blackwell NVFP4 (E2M1 + per-16 FP8 E4M3 scale + FP32 tensor scale)
-//! linear backend (`Nvfp4Gemv`, M3):
-//! - `tokens == 1`: specialized 8-warp shared-memory decode GEMV (`ion_nvfp4_gemv_m1`)
-//! - `2..16` tokens: 4-token weight-reused warp GEMV (`ion_nvfp4_gemv`)
-
 use std::cell::OnceCell;
 use std::ffi::c_void;
 
@@ -16,8 +11,6 @@ use super::{
 use crate::error::Result;
 use crate::images;
 
-/// NVFP4 W4A4/W4A16 linear backend targeting Blackwell (`sm_120a`/`sm_121a`)
-/// with non-`a` fallback in the same fatbin.
 #[derive(Default)]
 pub struct Nvfp4Gemv {
     residual: Option<ResidualFp4>,
@@ -39,7 +32,6 @@ impl Nvfp4Gemv {
         }
     }
 
-    /// Prepare the target checkpoint's optional eight-row activation format before graph capture.
     pub fn with_residual_fp4(prefill: SharedDequantGemm) -> Result<Self> {
         Ok(Self {
             residual: Some(ResidualFp4::new()?),
@@ -48,8 +40,6 @@ impl Nvfp4Gemv {
         })
     }
 
-    /// Always use the weight-reused native GEMV, including for context batches.
-    /// This mode keeps the drafter's resident footprint independent of prompt length.
     pub fn without_dequant_workspace() -> Self {
         Self {
             direct_only: true,
@@ -265,7 +255,6 @@ impl LinearBackend for Nvfp4Gemv {
             weights.in_features as u32,
         );
 
-        // 1. Batch-1 decode: specialized 8-warp shared-memory kernel.
         if tokens == 1 {
             let func = module.function(if tiled {
                 c"ion_nvfp4_tile_gemv_m1"
@@ -288,7 +277,6 @@ impl LinearBackend for Nvfp4Gemv {
                 block: [256, 1, 1],
                 shared_mem_bytes,
             };
-            // SAFETY: caller provides device pointers sized for `weights` and `tokens`.
             unsafe { func.launch(stream, cfg, &mut params)? };
             return Ok(());
         }
@@ -346,9 +334,6 @@ impl LinearBackend for Nvfp4Gemv {
             };
             let deq = module.function(deq_name)?;
             let mut out_bf16_p = pg.bf16_buf.device_ptr().0;
-            // When one tensor scale covers the whole matrix, dequantize `fp4 * fp8_scale`
-            // losslessly into BF16 (4 mantissa bits fit exactly in BF16's 7) and apply
-            // full FP32 `tensor_scale` as cuBLASLt `alpha`.
             let uniform_scale = weights.tensor_scale == weights.tensor_scale_hi;
             let (mut deq_ts, mut deq_ts_hi, gemm_alpha) = if uniform_scale {
                 (1.0f32, 1.0f32, weights.tensor_scale)
@@ -364,7 +349,6 @@ impl LinearBackend for Nvfp4Gemv {
                 (&raw mut n).cast::<c_void>(),
                 (&raw mut k).cast::<c_void>(),
             ];
-            // SAFETY: `bf16_buf` holds at least `n * k * 2` bytes; all buffers stay live on `stream`.
             unsafe {
                 deq.launch(stream, cfg, &mut params)?;
                 pg.cublas.gemm_bf16_tn_scaled(
@@ -381,9 +365,6 @@ impl LinearBackend for Nvfp4Gemv {
             return Ok(());
         }
 
-        // 3. Small batches (2..16 tokens): 4-token weight-reused warp GEMV.
-        // Very wide output matrices stream beyond L2. A single token tile avoids
-        // rereading vocabulary weights during block drafting and verification.
         let wide_block = (7..=8).contains(&m) && n >= 65536;
         let (kernel, tile_rows) = if wide_block {
             (
@@ -416,9 +397,6 @@ impl LinearBackend for Nvfp4Gemv {
             (&raw mut n).cast::<c_void>(),
             (&raw mut k).cast::<c_void>(),
         ];
-        // Tensor cores amortize the weight read across 5..=16 rows down to N>=128, K>=512
-        // (covering QSA k/v_proj [512,2048], MoE shared.down [2048,512], and DFlash selector/kv).
-        // For M=9..=16 (e.g. M=16 speculative trees), `nvfp4_mma16` reads every weight ONCE!
         if (5..=16).contains(&m) && n >= 128 && n % 16 == 0 && k >= 512 && k % 32 == 0 {
             let use_m16 = m > 8;
             let fn_name = match (use_m16, weights.layout) {
@@ -459,7 +437,6 @@ impl LinearBackend for Nvfp4Gemv {
             block: [128, 1, 1],
             shared_mem_bytes: 0,
         };
-        // SAFETY: caller provides device pointers sized for `weights` and `tokens`.
         unsafe { func.launch(stream, cfg, &mut params)? };
         Ok(())
     }

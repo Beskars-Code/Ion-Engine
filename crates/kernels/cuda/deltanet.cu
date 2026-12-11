@@ -1,4 +1,3 @@
-// Gated DeltaNet kernels: causal depthwise conv1d + SiLU and gated delta recurrence (M0).
 
 #include <cuda_bf16.h>
 #include <math.h>
@@ -17,7 +16,6 @@ __device__ __forceinline__ float softplus_f32(float x) {
     return log1pf(expf(x));
 }
 
-// One thread per QKV channel processes all `tokens` steps in order, updating `conv_tail` in place.
 extern "C" __global__ void ion_gdn_conv1d_silu(
     const __nv_bfloat16* qkv_in,
     const __nv_bfloat16* conv_w,
@@ -161,8 +159,6 @@ extern "C" __global__ void ion_gdn_conv1d_silu_prefill(
     }
 }
 
-// A speculative tail is the concatenation of the live prefix tail and this layer's
-// retained projection rows. The final accepted length is still unknown here.
 extern "C" __global__ void ion_gdn_conv_readonly(
     const __nv_bfloat16* raw, const __nv_bfloat16* weight, const __nv_bfloat16* tail,
     __nv_bfloat16* out, uint32_t rows, uint32_t channels, uint32_t kernel
@@ -182,8 +178,6 @@ extern "C" __global__ void ion_gdn_conv_readonly(
     }
 }
 
-// One block per V head; blockDim.x == head_dim (power of two or general <= 256).
-// Shared memory layout: 4 * head_dim + blockDim.x floats.
 extern "C" __global__ void ion_gdn_recurrence(
     const __nv_bfloat16* qkv_conv,
     const __nv_bfloat16* z_raw,
@@ -232,7 +226,6 @@ extern "C" __global__ void ion_gdn_recurrence(
             s_v[tid] = __bfloat162float(step_qkv[2 * qk_dim + v_head * head_dim + tid]);
         }
 
-        // L2 norm for Q
         s_red[tid] = q_raw * q_raw;
         __syncthreads();
         for (uint32_t stride = blockDim.x / 2; stride > 0; stride >>= 1) {
@@ -242,7 +235,6 @@ extern "C" __global__ void ion_gdn_recurrence(
         float q_inv = (1.0f / sqrtf(s_red[0] + eps)) * q_scale;
         __syncthreads();
 
-        // L2 norm for K
         s_red[tid] = k_raw * k_raw;
         __syncthreads();
         for (uint32_t stride = blockDim.x / 2; stride > 0; stride >>= 1) {
@@ -266,8 +258,6 @@ extern "C" __global__ void ion_gdn_recurrence(
 
         float o_bf16_f32 = 0.0f;
         if (tid < head_dim) {
-            // Coalesced [k_dim (j), v_dim (tid)] layout: adjacent threads read/write
-            // contiguous 128-byte cache lines on every iteration of j.
             float v_pred = 0.0f;
             #pragma unroll 4
             for (uint32_t j = 0; j < head_dim; ++j) {
@@ -287,7 +277,6 @@ extern "C" __global__ void ion_gdn_recurrence(
             s_o[tid] = o_bf16_f32;
         }
 
-        // Gated RMSNorm on o_t
         s_red[tid] = (tid < head_dim) ? (o_bf16_f32 * o_bf16_f32) : 0.0f;
         __syncthreads();
         for (uint32_t stride = blockDim.x / 2; stride > 0; stride >>= 1) {
@@ -310,11 +299,6 @@ extern "C" __global__ void ion_gdn_recurrence(
     }
 }
 
-// Chunked (C=16) register-resident 8-way split-V GDN prefill recurrence (`head_dim == 128`).
-// Grid: (v_heads, 8, 1) -> 256 CTAs (4 CTAs/SM = single wave on RTX 5080); Block: (16, 8, 1).
-// Eliminates 12x per-token barriers by computing S_before @ [K, Q] and the 16-token state
-// update as parallel register-tiled matrix ops while resolving the 16x16 intra-chunk WY
-// recurrence purely in shared memory (zero division by alpha, full IEEE FP32).
 extern "C" __global__ void ion_gdn_recurrence_reg128(
     const __nv_bfloat16* __restrict__ qkv_conv,
     const __nv_bfloat16* __restrict__ ab_raw,
@@ -375,7 +359,6 @@ extern "C" __global__ void ion_gdn_recurrence_reg128(
     for (uint32_t t0 = 0u; t0 < tokens; t0 += 16u) {
         const uint32_t len = min(16u, tokens - t0);
 
-        // Stage 1: 4 warps cooperatively load & L2-normalize up to 16 tokens in parallel.
         for (uint32_t c = warp; c < len; c += 4u) {
             const __nv_bfloat16* step_qkv = qkv_conv + static_cast<size_t>(t0 + c) * qkv_stride;
             const __nv_bfloat16* q_src = step_qkv + qk_head * dim;
@@ -418,7 +401,6 @@ extern "C" __global__ void ion_gdn_recurrence_reg128(
         }
         __syncthreads();
 
-        // Stage 2: Parallel register-tiled S @ K and S @ Q across all tokens in chunk.
         float acc_k[16] = {};
         float acc_q[16] = {};
         if (len == 16u) {
@@ -466,7 +448,6 @@ extern "C" __global__ void ion_gdn_recurrence_reg128(
             __syncthreads();
         }
 
-        // Stage 3: Parallel lower-triangular 16x16 Gram matrices (k_a^T k_c, k_a^T q_c).
         for (uint32_t idx = warp; idx < len * len; idx += 4u) {
             const uint32_t c = idx / len;
             const uint32_t a = idx - c * len;
@@ -491,7 +472,6 @@ extern "C" __global__ void ion_gdn_recurrence_reg128(
         }
         __syncthreads();
 
-        // Stage 4: Intra-chunk scalar-vector WY recurrence (zero division, 1 half-warp).
         if (chunk == 0u) {
             for (uint32_t c = 0u; c < len; ++c) {
                 float p = s_alpha[c];
@@ -523,7 +503,6 @@ extern "C" __global__ void ion_gdn_recurrence_reg128(
         }
         __syncthreads();
 
-        // Stage 5: Single chunk-level parallel outer-product state update across all 128 threads.
         const float p_full = s_p_full;
         if (len == 16u) {
             #pragma unroll
@@ -556,8 +535,6 @@ extern "C" __global__ void ion_gdn_recurrence_reg128(
     }
 }
 
-// In-place head RMSNorm + SiLU/Sigmoid output gate for split-V GDN (`head_dim == 128`).
-// Grid: (tokens, v_heads, 1), Block: (128, 1, 1).
 extern "C" __global__ void ion_gdn_rms_gate128(
     const __nv_bfloat16* __restrict__ z_raw,
     const __nv_bfloat16* __restrict__ norm_w,
@@ -592,8 +569,6 @@ extern "C" __global__ void ion_gdn_rms_gate128(
     out[idx] = __float2bfloat16(norm_val * gate_val);
 }
 
-// One CTA owns a V head and one lane owns a complete column of [K,V] state.
-// Verify and decode use the same reduction tree, delta update and BF16 rounding.
 template <unsigned FixedDim, bool Verify, bool Replay = false>
 __device__ __forceinline__ void decode_position(
     const __nv_bfloat16* qkv_conv,
@@ -684,8 +659,6 @@ __device__ __forceinline__ void decode_position(
         for (uint32_t j = 0; j < head_dim; ++j) {
             const uint32_t idx = j * head_dim + tid;
             const float old = FixedDim ? column[j] : state_head[idx];
-            // Preserve the decode kernel's FP32 contraction order when the
-            // compiler can also reuse alpha * old from the prediction.
             const float s_new = fmaf(alpha, old, __fmul_rn(delta, s_k[j]));
             if constexpr (Verify && !Replay) snapshot[idx] = s_new;
             if constexpr (FixedDim) column[j] = s_new;
@@ -747,8 +720,6 @@ __device__ __forceinline__ void verify_positions(
 ) {
     const uint32_t dim = FixedDim ? FixedDim : dynamic_dim;
     const size_t head_offset = static_cast<size_t>(blockIdx.x) * dim * dim;
-    // For Qwen4's 128-dimensional heads, retain the evolving FP32 column in
-    // registers across positions. The dynamic path also supports smaller models.
     float column[FixedDim ? FixedDim : 1];
     if constexpr (FixedDim) {
         #pragma unroll
@@ -786,16 +757,11 @@ extern "C" __global__ void ion_gdn_verify(
     }
 }
 
-
-// 4x-parallel read-only GDN verification for 128-dim heads (`block = [128, 4, 1]`).
-// Splitting each 128-row state column across 4 threads (`col_s[32]` vs `column[128]`)
-// drops register pressure from 255 to ~60 regs/thread and increases state MLP and
-// inner-product parallelism 4x while recording the exact same FP32 replay updates.
 extern "C" __global__ void ion_gdn_verify_readonly128(
     const __nv_bfloat16* qkv_conv, const __nv_bfloat16* z_raw, const __nv_bfloat16* ab_raw,
     const float* a_log, const float* dt_bias, const __nv_bfloat16* norm_w,
     float* rec_state, __nv_bfloat16* out, uint32_t tokens, uint32_t qk_heads,
-    uint32_t v_heads, uint32_t /*dim*/, float eps, uint32_t sigmoid_gate,
+    uint32_t v_heads, uint32_t , float eps, uint32_t sigmoid_gate,
     uint8_t* updates, uint64_t update_stride
 ) {
     constexpr uint32_t dim = 128u;
@@ -928,9 +894,6 @@ extern "C" __global__ void ion_gdn_verify_readonly128(
     }
 }
 
-// Replay the exact FP32 update factors observed by read-only verification. Each
-// thread updates four consecutive value cells (`float4`, 16-byte coalesced) so
-// state read/write bandwidth approaches peak DRAM throughput.
 static __device__ __forceinline__ void commit_gdn_layer(float* state, __nv_bfloat16* tail,
     const float* updates, const __nv_bfloat16* raw, uint32_t rows, uint32_t heads,
     uint32_t channels, uint32_t kernel) {
@@ -985,10 +948,6 @@ extern "C" __global__ void ion_gdn_commit_layers(const __grid_constant__ GdnComm
                      layer.heads, layer.channels, layer.kernel);
 }
 
-// Read-only tree causal conv1d + SiLU (`M <= 16`, `kernel <= 4`).
-// `conv_anc[t * 3 + j]` gives the source node index >= 0 or negative offset into `tail`.
-// Broadcasts `conv_anc[48]` via shared memory and keeps conv weights + tail history in
-// registers (zero local-memory spills) across 128 CTAs filling all 84 SMs.
 extern "C" __global__ void ion_gdn_conv_readonly_tree(
     const __nv_bfloat16* __restrict__ raw,
     const __nv_bfloat16* __restrict__ weight,
@@ -1056,11 +1015,6 @@ extern "C" __global__ void ion_gdn_conv_readonly_tree(
     }
 }
 
-// Immutable-state zero-checkpoint GDN tree verification (`head_dim == 128`, `M <= 16`).
-// Grid: (v_heads, 8, 1) -> 256 CTAs (4 CTAs/SM = 1 wave on RTX 5080); Block: (16, 8, 1).
-// Reads `rec_state` ONCE into an immutable matmul `S_init @ [K_0..M-1, Q_0..M-1]` (zero
-// global checkpoint writes/reloads regardless of tree branching!), then resolves the exact
-// ancestor-path recurrence purely in shared memory and emits `updates` for tree commit.
 extern "C" __global__ __launch_bounds__(256, 3) void ion_gdn_verify_readonly128_tree(
     const __nv_bfloat16* __restrict__ qkv_conv,
     const __nv_bfloat16* __restrict__ ab_raw,
@@ -1312,8 +1266,6 @@ struct GdnAcceptedPath {
     uint32_t len;
 };
 
-// Replays ONLY the winning root-to-leaf accepted path into GDN state and conv tail,
-// using 128-bit `float4` state transactions (4x fewer memory transactions and CTAs).
 extern "C" __global__ void ion_gdn_commit_layers_tree(
     const __grid_constant__ GdnCommitBatch batch, GdnAcceptedPath path
 ) {

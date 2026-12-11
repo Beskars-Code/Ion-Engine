@@ -6,8 +6,6 @@
 #include <math.h>
 #include <stdint.h>
 
-// Activation packing and the PTX mma.sync.aligned.m16n8k64.row.col block-scale layout.
-// https://docs.nvidia.com/cuda/parallel-thread-execution/#warp-level-matrix-instructions-for-mma
 static __device__ __forceinline__ float positive_scale(unsigned char b) {
     __nv_fp8_e4m3 s;
     s.__x = b;
@@ -114,8 +112,6 @@ extern "C" __global__ void ion_pack_a4r(PACK_ARGS) {
     pack_impl<true>(x, values, scales, tensor, m, k);
 }
 
-// Fused orthogonal Q_in (H_2048 * D_in / sqrt(2048)) + 2-pass residual FP4 activation pack for K=2048.
-// Grid: (m, 1, 1), Block: (256, 1, 1). Uses 8 KiB shared memory and 0 extra launches.
 extern "C" __global__ void ion_pack_a4r_h2048(PACK_ARGS) {
     __shared__ float smem[2048];
     __shared__ float warp_max[8];
@@ -174,8 +170,6 @@ extern "C" __global__ void ion_pack_a4r_h2048(PACK_ARGS) {
     }
 }
 
-// For PTX scale_vec::4X, lane group*4 supplies row group of each scale matrix.
-// Lane group*4+1 supplies A row group+8. Each word contains four group16 scales.
 static __device__ __forceinline__ void dot(float (&sum)[4], unsigned a0, unsigned a1, unsigned a2,
                                            unsigned a3, unsigned b0, unsigned b1, unsigned sa,
                                            unsigned sb) {

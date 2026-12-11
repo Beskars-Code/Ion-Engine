@@ -1,4 +1,3 @@
-// Core BF16 elementwise, normalization, HyperConnections, and activation kernels (M0).
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -123,9 +122,6 @@ extern "C" __global__ void ion_hyperconn_mix(
     out[idx] = __float2bfloat16(acc);
 }
 
-// Fused HyperConnections branch mix + RMSNorm (M2): eliminates `x_mixed` DRAM round-trip.
-// Grid: (tokens, 1, 1), Block: power-of-two in 32..=256.
-// Shared memory: (branches + blockDim.x) * sizeof(float).
 extern "C" __global__ void ion_rmsnorm_hyperconn_in(
     const __nv_bfloat16* stream,
     const __nv_bfloat16* logits,
@@ -267,8 +263,6 @@ extern "C" __global__ void ion_swiglu(
     out[idx] = __float2bfloat16(silu_f32(g) * u);
 }
 
-// Grouped RMSNorm over `[tokens, groups, group_dim]` with weight `[groups, group_dim]` (F18).
-// Grid: (tokens, groups), Block: power-of-two in 32..=256.
 extern "C" __global__ void ion_grouped_rmsnorm(
     const __nv_bfloat16* x,
     const __nv_bfloat16* weight,
@@ -312,7 +306,6 @@ extern "C" __global__ void ion_silu_scale_inplace(__nv_bfloat16* x, uint32_t n, 
     x[idx] = __float2bfloat16(silu_f32(__bfloat162float(x[idx]) * scale));
 }
 
-// Official Qwen4MoeTextGatedResidual mix: mean_b(sigmoid(mix_up[t,b,h]) * h_norm[t,b,h]) (F18).
 extern "C" __global__ void ion_gated_residual_mix(
     const __nv_bfloat16* h_norm,
     const __nv_bfloat16* mix_up,
@@ -336,7 +329,6 @@ extern "C" __global__ void ion_gated_residual_mix(
     out[idx] = __float2bfloat16(acc / static_cast<float>(branches));
 }
 
-// Official Qwen4MoeTextGatedResidual write-back: stream[t,b,h] += y[t,h] * 2*sigmoid(inj[t,b]/B).
 extern "C" __global__ void ion_gated_residual_inject(
     __nv_bfloat16* stream,
     const __nv_bfloat16* y,
@@ -359,7 +351,6 @@ extern "C" __global__ void ion_gated_residual_inject(
     stream[idx] = __float2bfloat16(cur + beta * add);
 }
 
-// Splits official QSA interleaved `q_proj` output `[t, q_heads, 2, head_dim]` into `q` and `gate`.
 extern "C" __global__ void ion_split_q_gate(
     const __nv_bfloat16* qg,
     __nv_bfloat16* q_out,
@@ -389,9 +380,6 @@ extern "C" __global__ void ion_mul_sigmoid_inplace(
     x[idx] = __float2bfloat16(v);
 }
 
-// Official Qwen4MoeTextPLELayer gated value:
-// gate = dot(key_norm[t,b], query_norm[t,b]) / sqrt(H), signed sqrt, sigmoid(gate) * value[t,h].
-// Grid: (tokens, branches), Block: power-of-two in 32..=256.
 extern "C" __global__ void ion_ple_gated_value(
     const __nv_bfloat16* key_normed,
     const __nv_bfloat16* query_normed,
@@ -431,8 +419,6 @@ extern "C" __global__ void ion_ple_gated_value(
     }
 }
 
-// Dilated causal depthwise Conv1D + SiLU with rolling tail buffer `[state_len, channels]`,
-// where `state_len = (conv_k - 1) * dilation` (official Qwen4 PLE short conv, F17).
 extern "C" __global__ void ion_dilated_conv1d_silu(
     const __nv_bfloat16* x_in,
     const __nv_bfloat16* conv_w,
@@ -489,8 +475,6 @@ extern "C" __global__ void ion_dilated_conv1d_silu(
     }
 }
 
-// Read-only tree dilated causal Conv1D + SiLU for speculative trees (`M <= 16`).
-// `ple_anc[t * 4 + k]` gives node index >= 0 or negative lag into `conv_tail`.
 extern "C" __global__ void ion_dilated_conv1d_silu_tree(
     const __nv_bfloat16* x_in,
     const __nv_bfloat16* conv_w,
@@ -532,7 +516,6 @@ struct PleAcceptedPath {
     uint32_t len;
 };
 
-// Commits the winning accepted path into `conv_tail` after speculative tree verification.
 extern "C" __global__ void ion_dilated_conv1d_commit_tree(
     const __nv_bfloat16* x_in,
     __nv_bfloat16* conv_tail,
@@ -565,7 +548,6 @@ extern "C" __global__ void ion_dilated_conv1d_commit_tree(
     }
 }
 
-// Gathers `path.len` BF16 rows of width `row_elems` indexed by `path.nodes[0..path.len]`.
 extern "C" __global__ void ion_gather_rows_bf16(
     const __nv_bfloat16* src,
     __nv_bfloat16* dst,
@@ -580,7 +562,6 @@ extern "C" __global__ void ion_gather_rows_bf16(
         src[static_cast<uint64_t>(src_row) * row_elems + i];
 }
 
-// Broadcast-adds `vec [tokens, hidden]` into `dst [tokens, branches, hidden]` (official MTP, F20).
 extern "C" __global__ void ion_broadcast_add(
     __nv_bfloat16* dst,
     const __nv_bfloat16* vec,
@@ -597,8 +578,6 @@ extern "C" __global__ void ion_broadcast_add(
     dst[idx] = __float2bfloat16(v);
 }
 
-// Official Qwen4 HC normalizes four 2048-element rows per token. Vectorized
-// 128-bit (`uint4`) loads/stores and 8-warp shuffle reduction (2 barriers vs 5).
 extern "C" __global__ void ion_hc_norm2048(
     const __nv_bfloat16* input, const __nv_bfloat16* weights, __nv_bfloat16* output, float eps
 ) {
@@ -645,8 +624,6 @@ extern "C" __global__ void ion_hc_norm2048(
     reinterpret_cast<uint4*>(output + offset)[lane] = ov;
 }
 
-// Vectorized 4-branch, 2048-hidden gated residual inject (`uint4` loads/stores, single `expf`/CTA).
-// Grid: [tokens, 4, 1], Block: [256, 1, 1].
 extern "C" __global__ void ion_hc_inject2048(
     __nv_bfloat16* __restrict__ stream,
     const __nv_bfloat16* __restrict__ y,
@@ -679,9 +656,6 @@ extern "C" __global__ void ion_hc_inject2048(
     reinterpret_cast<uint4*>(stream + stream_off)[lane] = ov;
 }
 
-// Fused HyperConn residual inject + next sub-layer grouped RMSNorm (`branches == 4, hidden == 2048`):
-// updates `stream` in-place and produces BF16-parity RMSNormed `output` in a single pass.
-// Grid: [tokens, 4, 1], Block: [256, 1, 1].
 extern "C" __global__ void ion_hc_inject_norm2048(
     __nv_bfloat16* __restrict__ stream,
     const __nv_bfloat16* __restrict__ y,
@@ -750,9 +724,6 @@ extern "C" __global__ void ion_hc_inject_norm2048(
     reinterpret_cast<uint4*>(output + stream_off)[lane] = ov;
 }
 
-// Compute all four branch gates for 16 hidden features and eight tokens per `blockIdx.y` tile.
-// Grid: [128, rows / 8, 1] (`rows` = 8 or 16). Four warps independently multiply a (16,256)
-// weight tile by eight rank-256 inputs. The branch mix consumes their BF16-rounded outputs in shared memory.
 extern "C" __global__ void ion_hc_upmix8(
     const __nv_bfloat16* weights, const __nv_bfloat16* input,
     const __nv_bfloat16* normalized, __nv_bfloat16* output
@@ -804,9 +775,6 @@ extern "C" __global__ void ion_hc_upmix8(
     output[row * 2048u + feature] = __float2bfloat16(sum * 0.25f);
 }
 
-// Single-wave 16-row branch gate projection + residual mix (`rows == 16`, `gridY = 1`):
-// reads the `[4, 2048, 256]` BF16 up-projection weights ONCE across all 16 tree nodes.
-// Grid: [128, 1, 1], Block: [128, 1, 1].
 extern "C" __global__ void ion_hc_upmix16(
     const __nv_bfloat16* weights, const __nv_bfloat16* input,
     const __nv_bfloat16* normalized, __nv_bfloat16* output
@@ -887,10 +855,6 @@ static __device__ __forceinline__ unsigned hc_fp8_pair(unsigned fp8) {
 #endif
 }
 
-// Single-wave FP8 Block-128 HyperConnections branch-gate projection + residual mix (`M = 16`):
-// reads half the weight bytes (167.8 MB/step vs 335.5 MB/step BF16) via 64-bit `uint2` weight
-// loads and 128-bit `uint4` input loads with hardware FP8->BF16 conversion (zero SMEM LUT).
-// Grid: [128, 1, 1], Block: [128, 1, 1].
 extern "C" __global__ void ion_hc_upmix16_fp8(
     const uint8_t* __restrict__ weights,
     const float* __restrict__ scales,
@@ -994,8 +958,6 @@ extern "C" __global__ void ion_hc_upmix16_fp8(
     }
 }
 
-// 8-row FP8 Block-128 HyperConnections branch-gate projection + residual mix (`M = 8`).
-// Grid: [128, 1, 1], Block: [128, 1, 1].
 extern "C" __global__ void ion_hc_upmix8_fp8(
     const uint8_t* __restrict__ weights,
     const float* __restrict__ scales,

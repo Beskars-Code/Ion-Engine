@@ -156,7 +156,6 @@ impl Qwen4Runtime {
         }
 
         if let Some(LayerPleWeights::LegacyProj(ple_proj)) = &self.weights.layers[layer_idx].ple {
-            // SAFETY: `ple_gathered` is ready (waited on `ple_ready` prior to this layer).
             unsafe {
                 self.linear.forward(
                     &self.stream,
@@ -269,7 +268,6 @@ impl Qwen4Runtime {
         )?;
 
         if let Some(sink) = capture {
-            // SAFETY: `residual_stream` and `x_mixed` are sized for `t <= scratch.max_tokens`.
             unsafe {
                 self.ops.branch_mean(
                     &self.stream,

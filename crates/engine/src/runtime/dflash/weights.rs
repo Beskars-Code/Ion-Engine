@@ -9,7 +9,6 @@ use super::{BLOCK, HIDDEN, INTER, KV, LAYERS, MAX_POSITION, RANK, TAPS, VOCAB, W
 use crate::error::{EngineError, Result};
 use crate::runtime::weights::nvfp4_tile;
 
-/// Check every checkpoint setting that the specialized GPU block relies on.
 pub(super) fn checkpoint(spec: &str) -> Result<(WeightIndex, WeightFormat)> {
     let dir = ModelDir::resolve(spec)?;
     let config = dir.read_config()?;
@@ -84,8 +83,6 @@ pub(super) fn checkpoint(spec: &str) -> Result<(WeightIndex, WeightFormat)> {
     Ok((WeightIndex::open(&dir)?, format))
 }
 
-/// Matrix data and optional per-16 group scales in the device slab. A packed
-/// projection has a single FP32 multiplier, also shared by its KV suffix.
 #[derive(Clone, Copy)]
 pub(super) struct Matrix {
     data: usize,

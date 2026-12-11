@@ -1,7 +1,6 @@
 #include "pack_a4.cuh"
 #include "w3_tiles.cuh"
 
-// Map a verified source token to its selected route for this expert.
 static __device__ __forceinline__ int route_for(unsigned token, unsigned low, unsigned high) {
     unsigned bits = ((token < 4 ? low : high) >> ((token & 3) * 8)) & 255;
     return bits ? int(token * 8 + __ffs(bits) - 1) : -1;
@@ -36,8 +35,6 @@ static __device__ __forceinline__ void routed(const unsigned long long *data, co
         return;
     unsigned grp = lane / 4, part = lane % 4, row0 = blockIdx.x * 16 + grp, row1 = row0 + 8;
     auto *w = reinterpret_cast<const unsigned *>(data[expert]);
-    // Gate and up are separate compressed projection blobs. Each is a bank
-    // of 384-byte tiles followed by its 16-byte scale/palette tiles.
     constexpr unsigned per = GateUp ? 512 : 2048;
     constexpr unsigned tiles_per = (per / 16) * chunks;
     unsigned side = blockIdx.x / (per / 16);
@@ -92,9 +89,6 @@ static __device__ __forceinline__ void routed(const unsigned long long *data, co
         }
     }
 }
-// 16-token tree routed expert kernel: reads each active W3 expert ONCE across all 16 tree
-// nodes (128 routes) using a 128-bit route ballot, amortizing expert bandwidth across sibling
-// branches that share experts.
 template <bool GateUp, bool V2>
 static __device__ __forceinline__ void routed_m16(const unsigned long long *__restrict__ data,
                                                   const unsigned *__restrict__ x,
@@ -236,8 +230,6 @@ static __device__ __forceinline__ void routed_m16(const unsigned long long *__re
     }
 }
 
-// 2-bit signed E2M1 routed expert kernels (ION_W2_E2M1_G64, 272 bytes / 16x64 tile:
-// 2 data planes of 32 u32s + 16 scale/palette bytes = 68 u32s per tile, 32% less bandwidth than W3).
 template <bool GateUp>
 static __device__ __forceinline__ void routed_w2(const unsigned long long *data, const unsigned *x,
                                                  const unsigned *xs, const float *xt,
@@ -462,10 +454,6 @@ extern "C" __global__ void tc_down_w2(ARGS) { routed_w2<false>(data, x, xs, xt, 
 extern "C" __global__ void tc_gate_w2_m16(ARGS) { routed_w2_m16<true>(data, x, xs, xt, ids, result); }
 extern "C" __global__ void tc_down_w2_m16(ARGS) { routed_w2_m16<false>(data, x, xs, xt, ids, result); }
 
-// Expert-grouped FP4 Tensor-Core prefill for W3 v1 (`Mode=0`), W3 v2 (`Mode=1`), and W2 (`Mode=2`).
-// Consumes `moe_build_expert_tiles` output (`<= 8` routes per tile, all targeting the same expert)
-// so each active expert weight matrix is read ONCE per 8-route tile instead of once per token.
-// Grid: (N / 16, max_tiles, 1), Block: (128, 1, 1), Shared: 16 * 128 bytes.
 template <bool GateUp, int Mode>
 static __device__ __forceinline__ void routed_tiled(
     const unsigned long long *data,
@@ -613,8 +601,6 @@ extern "C" __global__ void tc_down_w2_tiled(TILED_ARGS) {
                            tile_count, out_bf16, num_tokens, num_routes);
 }
 
-// Compacted M=16 verify kernel for uniform W3/W3v2/W2 experts: early-exits inactive CTAs via
-// `*tile_count` and packs routes contiguously so experts hit by <=8 tokens run ONE MMA pass.
 template <bool GateUp, int Mode>
 static __device__ __forceinline__ void routed_m16_compact(
     const unsigned long long *__restrict__ data,
@@ -799,11 +785,6 @@ extern "C" __global__ void tc_down_w2_m16_compact(COMPACT_M16_ARGS) {
                                  tile_lens, tile_count, result);
 }
 
-// Per-expert neuron-sorted W2/W3 mixed-precision routed kernels (`ION_W2_W3_NEURON_SPLIT`).
-// `splits[expert]` in `0..=8` gives the number of 64-neuron W3 v2 chunks; remaining `8 - s`
-// chunks are W2. In `gate_up`, each CTA owns 16 rows (`rt = blockIdx.x & 31`), so the entire CTA
-// is uniformly W3 (`rt < 4*s`) or W2 (`rt >= 4*s`). In `down`, each warp iterates K-chunks
-// `j in 0..7` uniformly across all 32 lanes (`j < s` -> W3 v2, `j >= s` -> W2). Zero divergence.
 template <bool GateUp, bool V3 = false>
 static __device__ __forceinline__ void routed_ns(const unsigned long long *__restrict__ data,
                                                  const unsigned char *__restrict__ splits,
@@ -1484,8 +1465,6 @@ extern "C" __global__ void tc_down_ns_v3_m16_compact(NS_V3_COMPACT_M16_ARGS) {
     routed_ns_m16_compact<false, true>(data, splits, bank_scales, x, xs, xt, sorted_routes,
                                        tile_experts, tile_starts, tile_lens, tile_count, result);
 }
-// Fused SwiGLU + optional chunk-local Q_64 + 2-pass FP4 residual activation pack for `[m, 512]`.
-// Grid: (m, 1, 1), Block: (256, 1, 1) -> each warp owns one complete 64-neuron chunk (zero SMEM).
 template <bool Hadamard64>
 static __device__ __forceinline__ void swiglu_pack_a4r_impl(const __nv_bfloat16 *z,
                                                             unsigned *values, unsigned char *scales,
@@ -1496,7 +1475,6 @@ static __device__ __forceinline__ void swiglu_pack_a4r_impl(const __nv_bfloat16 
     const __nv_bfloat16 *z_row = z + (size_t)row * 1024u;
     float g0 = __bfloat162float(z_row[col]), u0 = __bfloat162float(z_row[col + 512u]);
     float g1 = __bfloat162float(z_row[col + 1u]), u1 = __bfloat162float(z_row[col + 513u]);
-    // Round to BF16 to match exact `tc_swiglu` + `ion_pack_a4r` numerical parity.
     float2 v = make_float2(
         __bfloat162float(__float2bfloat16_rn((g0 / (1.0f + expf(-g0))) * u0)),
         __bfloat162float(__float2bfloat16_rn((g1 / (1.0f + expf(-g1))) * u1)));

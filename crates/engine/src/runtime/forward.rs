@@ -1,7 +1,3 @@
-//! Qwen4-MoE GPU forward pass, fused M2 kernels, native M3 FP8/NVFP4/AWQ
-//! dispatch, quantized QSA KV cache, tiered MoE expert slot cache, CUDA Graph
-//! capture/replay, async PLE overlap, and GPU token sampling.
-
 mod batched_decode;
 mod capture;
 mod decode;
@@ -55,9 +51,6 @@ const PLE_ALIGN: usize = 256;
 const MAX_VERIFY_TOKENS: usize = 64;
 const _: () = assert!(MAX_VERIFY_TOKENS * size_of::<u32>() <= PLE_ALIGN);
 
-/// Pinned host staging for non-blocking async HtoD of decode and verify inputs
-/// (`token_id`, `decode_pos`, and `TreeVerifyMeta`) prior to `cuGraphLaunch`,
-/// plus a pinned DtoH readout slot for tree-verify results.
 struct DecodeInputStaging {
     arena: TieredHostOffload,
     tok_pinned: Region,
@@ -96,8 +89,6 @@ impl DecodeInputStaging {
         dst: &mut [u8],
         stream: &Stream,
     ) -> Result<()> {
-        // SAFETY: `verify_result_pinned` is page-locked and exclusively owned by `self`;
-        // `stream.synchronize()` completes the DMA before copying out.
         unsafe {
             self.verify_result_pinned
                 .copy_from_region_async(src, dst.len(), stream)?;
@@ -121,7 +112,6 @@ impl DecodeInputStaging {
             self.upload_done.synchronize()?;
             self.in_flight = false;
         }
-        // SAFETY: `upload_done` completed so no DMA reads `tok_pinned` or `pos_pinned`.
         unsafe {
             self.tok_pinned.write_host_mapped(token_bytes)?;
             self.pos_pinned.write_host_mapped(&pos.to_le_bytes())?;
@@ -150,7 +140,6 @@ impl DecodeInputStaging {
             self.upload_done.synchronize()?;
             self.in_flight = false;
         }
-        // SAFETY: `upload_done` completed so no DMA reads the staging slots.
         unsafe {
             self.tok_pinned.write_host_mapped(token_bytes)?;
             self.pos_pinned.write_host_mapped(&pos.to_le_bytes())?;
@@ -172,7 +161,6 @@ impl DecodeInputStaging {
     }
 }
 
-/// Captured CUDA Graph(s) for steady-state batch-1 decode.
 enum CapturedDecodeGraph {
     Single(CudaGraph),
     SplitPle {
@@ -194,7 +182,6 @@ pub(super) struct VerifyTreeTailKey {
 
 #[derive(Default)]
 struct DecodeGraphCache {
-    /// Indexed by `usize::from(kv_staged)`: `[0]` = all-hot VRAM KV, `[1]` = staged cold KV.
     greedy: [Option<CapturedDecodeGraph>; 2],
     logits: [Option<CapturedDecodeGraph>; 2],
     verify: [Option<CudaGraph>; 2],
@@ -216,7 +203,6 @@ impl DecodeGraphCache {
     }
 }
 
-/// A single captured layer activation or logit tensor for golden-logit verification.
 #[derive(Clone, Debug)]
 pub struct CapturedTensor {
     pub name: String,
@@ -224,31 +210,22 @@ pub struct CapturedTensor {
     pub data_f32: Vec<f32>,
 }
 
-/// Opt-in MoE expert routing policy seam (default: [`RoutingPolicy::ExactTopK`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum RoutingPolicy {
-    /// Exact stock model top-k routing.
     #[default]
     ExactTopK,
-    /// Keeps at least `min_experts` top slots and drops tail slots whose router probability
-    /// falls below `threshold * top1_prob`, skipping their expert weight loads.
-    AdaptiveThreshold { threshold: f32, min_experts: u32 },
+    AdaptiveThreshold {
+        threshold: f32,
+        min_experts: u32,
+    },
 }
 
-/// Output of one batched speculative target verification forward pass (M5).
 pub struct SpeculativeVerifyResult {
-    /// Target greedy argmax tokens for each verified position `0..N` (always populated).
     pub argmax_tokens: Vec<u32>,
-    /// Full FP32 logits `[N, vocab_size]` when stochastic rejection sampling is active.
     pub logits_f32: Option<Vec<f32>>,
-    /// Sequence token history length before verification started (`P`).
     pub base_pos: usize,
 }
 
-/// Owns loaded weights, CUDA kernel modules, quantized `LinearBackend`s,
-/// scratch buffers, async PLE copy ring, tiered expert cache, captured decode
-/// graphs, multi-sequence hybrid state slots, GPU prefix snapshot slots, and
-/// optional speculative GDN rollback ring.
 pub struct Qwen4Runtime {
     dflash: Option<DflashTarget>,
     model: Model,
@@ -260,18 +237,13 @@ pub struct Qwen4Runtime {
     linear: LinearDispatcher,
     stream: Stream,
     scratch: ForwardScratch,
-    /// Shared physical GPU KV + indexer cache pool indexed by 64-token page IDs (F21).
     kv_pool: PagedKvPool,
-    /// Persistent per-sequence + per-snapshot single-layer KV pool for official `mtp.layers.0` (F20).
     mtp_kv_pool: Option<MtpKvPool>,
     pages_per_seq: usize,
-    /// Per-slot GDN recurrent state + GPU KV block table (`0..max_batch`). Slot 0 backs single-sequence helpers.
     slots: Vec<SequenceState>,
     slot_map: HashMap<SequenceId, usize>,
     free_slots: Vec<usize>,
-    /// Reusable GPU GDN recurrent snapshot slots for M4 prefix caching (KV pages stay shared in `kv_pool`).
     snapshots: Vec<RecurrentSnapshot>,
-    /// Per-step GDN snapshot ring for M5 speculative verification rollback.
     spec_ring: Option<SpeculativeRollbackRing>,
     ple_ring: Option<PleAsyncRing>,
     prefill_inputs: [PinnedU32Upload; 2],
@@ -316,8 +288,6 @@ impl Qwen4Runtime {
         let linear = LinearDispatcher::new(config.dense_fp4_residual_m8)?;
         let stream = Stream::new()?;
         let scratch_tokens = DEFAULT_SCRATCH_CHUNK.max(max_batch).min(max_context);
-        // Prefill projects its final row. Decode and public block verification
-        // can each require multiple output rows.
         let logits_rows = max_batch.max(MAX_VERIFY_TOKENS).min(scratch_tokens);
         let stage_kv_precision = plan
             .kv_residency
@@ -331,7 +301,6 @@ impl Qwen4Runtime {
             stage_kv_precision,
         )?;
 
-        // Use the exact same shared state layout calculation as `HardwarePlanner` (F12).
         let has_official_mtp = matches!(weights.mtp, Some(MtpWeights::Official(_)));
         let state_mem = StateMemoryLayout::compute(
             &config,
@@ -368,7 +337,6 @@ impl Qwen4Runtime {
             plan.kv_residency,
             state_mem.compressed_indexer,
         )?;
-        // Default disjoint physical page mapping per slot for standalone callers.
         for (slot_idx, slot) in slots.iter_mut().enumerate() {
             let start = slot_idx * pages_per_seq;
             let default_blocks: Vec<u32> =
@@ -406,7 +374,6 @@ impl Qwen4Runtime {
         };
 
         let ple_ring = if weights.unified_ple.is_some() {
-            // DGX Spark unified memory runs GPU-side `ion_ple_gather_gpu` directly.
             None
         } else {
             match ple_info {
@@ -455,7 +422,6 @@ impl Qwen4Runtime {
         })
     }
 
-    /// Configures the opt-in MoE [`RoutingPolicy`] seam (clears captured CUDA Graphs on change).
     pub fn set_routing_policy(&mut self, policy: RoutingPolicy) {
         if self.routing_policy != policy {
             self.routing_policy = policy;
@@ -463,12 +429,10 @@ impl Qwen4Runtime {
         }
     }
 
-    /// Configures the opt-in speculative [`crate::speculative::AcceptancePolicy`] seam.
     pub fn set_acceptance_policy(&mut self, policy: crate::speculative::AcceptancePolicy) {
         self.acceptance_policy = policy;
     }
 
-    /// Marks the host PLE mmap as preloaded so hot decode skips redundant `PrefetchVirtualMemory`.
     pub fn set_ple_preloaded(&mut self, preloaded: bool) {
         if let Some(ring) = &mut self.ple_ring
             && let PleSource::Official(official) = &mut ring.source
@@ -481,9 +445,6 @@ impl Qwen4Runtime {
         self.slots.len()
     }
 
-    /// Applies cached per-GPU autotuner winners to the linear backends and
-    /// clears any previously captured decode graphs so subsequent decode runs
-    /// execute the tuned NVRTC kernels (F23).
     pub fn configure_autotune(
         &mut self,
         device: &ion_hal::DeviceProfile,
@@ -563,9 +524,6 @@ impl Qwen4Runtime {
         Ok(())
     }
 
-    /// Allocates a hybrid state slot for `id`, resetting its recurrent state
-    /// and binding default disjoint physical KV pages until `set_sequence_kv_blocks`
-    /// overrides them with shared paged blocks.
     pub fn allocate_sequence(&mut self, id: SequenceId) -> Result<usize> {
         if let Some(&slot) = self.slot_map.get(&id) {
             return Ok(slot);
@@ -591,8 +549,6 @@ impl Qwen4Runtime {
         Ok(slot)
     }
 
-    /// Binds the physical paged KV block table assigned by `PagedHybridCache`
-    /// onto the GPU slot owned by `id` (F21).
     pub fn set_sequence_kv_blocks(&mut self, id: SequenceId, blocks: &[KvBlockId]) -> Result<()> {
         let Some(&slot) = self.slot_map.get(&id) else {
             return Err(EngineError::InvalidSequence(id.0));
@@ -606,8 +562,6 @@ impl Qwen4Runtime {
         )
     }
 
-    /// Copies the first `rem_tokens` (`< KV_PAGE_TOKENS`) KV slots from `src` to `dst`
-    /// on the compute stream for copy-on-write exact end-of-turn prefix hits.
     pub fn copy_kv_tail_page(
         &mut self,
         src: KvBlockId,
@@ -618,21 +572,17 @@ impl Qwen4Runtime {
             .copy_page_prefix(src.0 as usize, dst.0 as usize, rem_tokens, &self.stream)
     }
 
-    /// Returns the exact token history committed in GPU KV + GDN + MTP state for `id`.
     pub fn committed_tokens(&self, id: SequenceId) -> Option<&[u32]> {
         let &slot = self.slot_map.get(&id)?;
         Some(self.slots[slot].token_history.as_slice())
     }
 
-    /// Releases the state slot held by `id`.
     pub fn release_sequence(&mut self, id: SequenceId) {
         if let Some(slot) = self.slot_map.remove(&id) {
             self.free_slots.push(slot);
         }
     }
 
-    /// Saves ONLY the GDN recurrent GPU state of `id` into snapshot slot `snap_id`
-    /// (QSA KV pages remain shared copy-on-write in `kv_pool`, F21).
     pub fn save_prefix_snapshot(&mut self, id: SequenceId, snap_id: StateSnapshotId) -> Result<()> {
         let Some(&slot) = self.slot_map.get(&id) else {
             return Err(EngineError::InvalidSequence(id.0));
@@ -657,9 +607,6 @@ impl Qwen4Runtime {
         Ok(())
     }
 
-    /// Restores ONLY the GDN recurrent GPU state for `id` from cached snapshot `snap_id`,
-    /// advancing the sequence directly to `prefix_len` without recomputing prefill or
-    /// duplicating QSA KV pages (F21).
     pub fn restore_prefix_snapshot(
         &mut self,
         id: SequenceId,

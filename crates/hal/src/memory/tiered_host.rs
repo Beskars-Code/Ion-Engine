@@ -7,10 +7,6 @@ use super::{Allocation, DevicePtr, MemoryBackend, Region, Residency};
 use crate::error::{Result, check};
 use crate::ffi::driver::{self, CUdeviceptr};
 
-/// Page-locked host RAM mapped into the GPU address space. Holds what does
-/// not fit in VRAM on a discrete GPU: cold MoE experts awaiting promotion and
-/// staging rows gathered from the `mmap`ed PLE table. Kernels may read it in
-/// place over PCIe or copy it into VRAM asynchronously.
 pub struct TieredHostOffload {
     alloc: Arc<Allocation>,
     host: NonNull<u8>,
@@ -22,7 +18,6 @@ impl TieredHostOffload {
     pub fn new(capacity: usize) -> Result<Self> {
         let mut host: *mut c_void = std::ptr::null_mut();
         let mut device = 0;
-        // SAFETY: out-pointers are valid locals; requires a current context.
         unsafe {
             check(
                 "cuMemHostAlloc",
@@ -68,7 +63,6 @@ impl MemoryBackend for TieredHostOffload {
         Ok(Region::new(
             Arc::clone(&self.alloc),
             DevicePtr(self.device).offset(offset),
-            // SAFETY: offset + bytes is within the slab per BumpCursor.
             Some(unsafe { self.host.add(offset) }),
             bytes,
             Residency::PinnedHostMapped,

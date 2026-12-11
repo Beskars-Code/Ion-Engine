@@ -1,16 +1,3 @@
-//! Compiles every `cuda/*.cu` file to a fatbin with nvcc and embeds the images.
-//!
-//! Targets default to Blackwell SASS for `sm_120` (RTX 50xx) and `sm_121`
-//! (GB10) plus `compute_121` PTX, which the driver JIT-compiles on newer GPUs.
-//! Override with `ION_CUDA_ARCHS="86;89;90;120;121"`; PTX is emitted for the
-//! highest listed arch.
-//!
-//! When nvcc is missing or cannot compile (no host compiler, partial toolkit),
-//! the crate still builds with no embedded images and the reason is reported
-//! at runtime by `ion info`. Set `NVCC` to pick a compiler and `NVCC_CCBIN` to
-//! override the host compiler directory (on Windows, MSVC's `Hostx64\x64` is
-//! otherwise discovered via `vswhere.exe` when `cl.exe` is not on `PATH`).
-
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
@@ -119,8 +106,6 @@ fn compile_all(
             name.as_str(),
             "w3_fp4" | "dense_a4" | "fp4_prefill" | "moe_prefill"
         ) {
-            // Block-scaled MMA is architecture-specific. Never emit a generic
-            // PTX image for it; portable BF16 implementations remain available.
             if !archs.iter().any(|a| matches!(a, 120 | 121)) {
                 continue;
             }
@@ -130,8 +115,6 @@ fn compile_all(
         } else {
             for arch in archs {
                 command.arg(format!("-gencode=arch=compute_{arch},code=sm_{arch}"));
-                // Blackwell arch-specific SASS (`sm_120a`/`sm_121a`) for FP4/FP8 block-scaled
-                // instructions, alongside the forward-compatible non-`a` fallback in the same fatbin.
                 if matches!(
                     name.as_str(),
                     "quant_linear" | "quant_media" | "moe" | "qsa"

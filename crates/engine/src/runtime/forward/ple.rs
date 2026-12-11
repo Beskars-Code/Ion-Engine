@@ -25,8 +25,6 @@ pub(super) enum PleSource {
     Official(OfficialPleLookup),
 }
 
-/// Double-buffered pinned-host staging ring + dedicated copy stream that overlaps
-/// PLE row transfers with layers 0..ple_layer.
 pub(super) struct PleAsyncRing {
     pub(super) source: PleSource,
     pub(super) row_dim: usize,
@@ -169,7 +167,6 @@ pub(super) fn run_official_ple_single(
     let h = config.hidden_size;
     let b = config.hyper_branches;
     let bh = b * h;
-    // SAFETY: PLE scratch buffers and `conv_tail` stay live on `stream`.
     unsafe {
         linear.forward(
             stream,
@@ -286,7 +283,6 @@ pub(super) fn run_official_ple_batch(
     let h = config.hidden_size;
     let b = config.hyper_branches;
     let bh = b * h;
-    // SAFETY: batched PLE scratch buffers and per-slot `ple_conv_tail` stay live on `stream`.
     unsafe {
         linear.forward(
             stream,
@@ -421,7 +417,6 @@ impl Qwen4Runtime {
             self.scratch
                 .ple_triples
                 .write_from_host_on_stream(&triples, &self.stream)?;
-            // SAFETY: `unified_ple` lives in `UnifiedCoherentArena` and `ple_gathered` holds `t * row_dim`.
             unsafe {
                 self.ops.ple_gather_gpu(
                     &self.stream,
@@ -519,7 +514,6 @@ impl Qwen4Runtime {
             self.scratch
                 .ple_triples
                 .write_from_host_on_stream(&triples, &self.stream)?;
-            // SAFETY: `unified_ple` lives in `UnifiedCoherentArena` and `ple_gathered` holds `t * row_dim`.
             unsafe {
                 self.ops.ple_gather_gpu(
                     &self.stream,
@@ -600,13 +594,10 @@ impl Qwen4Runtime {
             ring.slot_in_flight[slot] = false;
         }
         let copy_bytes = self.scratch.host_ple_bf16.len();
-        // SAFETY: `slot_copy_done[slot]` has completed so no DMA reads `ring.slots[slot]`.
         unsafe {
             ring.slots[slot].write_host_mapped(&self.scratch.host_ple_bf16)?;
         }
         if on_main_stream {
-            // Same-stream H2D avoids the ~250 us Windows WDDM cross-stream event barrier
-            // for small decode/tree PLE batches (<= 64 KiB takes ~1.3 us on PCIe 5.0).
             unsafe {
                 self.scratch.ple_gathered.copy_from_region_async(
                     &ring.slots[slot],
@@ -621,8 +612,6 @@ impl Qwen4Runtime {
         if ring.has_consumed {
             ring.copy_stream.wait_event(&ring.ple_consumed)?;
         }
-        // SAFETY: `ple_consumed` protects `scratch.ple_gathered` and `slot_copy_done[slot]`
-        // protects `ring.slots[slot]` until `copy_stream` finishes this transfer.
         unsafe {
             self.scratch.ple_gathered.copy_from_region_async(
                 &ring.slots[slot],

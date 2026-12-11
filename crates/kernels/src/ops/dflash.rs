@@ -1,5 +1,3 @@
-//! Native BF16 operations for the Qwen4 DFlash2 eight-token draft block.
-
 use std::ffi::c_void;
 
 use ion_hal::{DevicePtr, LaunchConfig, Stream};
@@ -7,8 +5,6 @@ use ion_hal::{DevicePtr, LaunchConfig, Stream};
 use super::KernelOps;
 use crate::Result;
 
-// The CUDA driver copies these argument values during launch. Take addresses
-// of the underlying CUdeviceptr integers, not of their Rust wrappers.
 macro_rules! launch {
     ($ops:expr, $stream:expr, $name:expr, $grid:expr, $threads:expr, $($arg:expr),+ $(,)?) => {{
         let function = $ops.dflash.function($name)?;
@@ -22,9 +18,6 @@ macro_rules! launch {
     }};
 }
 
-/// A by-value launch argument or a scalar read on the device when a graph replays.
-/// For a device argument, the caller of the unsafe launch must provide a live,
-/// aligned u32 containing a valid token ID or absolute position on its stream.
 #[derive(Clone, Copy)]
 pub struct DflashScalar(u32, u64);
 
@@ -40,7 +33,6 @@ impl From<DevicePtr> for DflashScalar {
     }
 }
 
-/// Stream-ordered parameter block uploaded before the fused DFlash2 tree-verify graph.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DflashTreeParams {
@@ -59,8 +51,6 @@ pub struct DflashTreeParams {
 const _: () = assert!(size_of::<DflashTreeParams>() == 72);
 
 impl KernelOps {
-    /// # Safety
-    /// `dst` must be an 8-byte aligned 72-byte writable device buffer live on `stream`.
     pub unsafe fn dflash_set_tree_params(
         &self,
         stream: &Stream,
@@ -78,8 +68,6 @@ impl KernelOps {
         )
     }
 
-    /// # Safety
-    /// `params` must be an 8-byte aligned 32-byte buffer shared with the selector.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn dflash_proposal_params(
         &self,
@@ -105,8 +93,6 @@ impl KernelOps {
             draws
         )
     }
-    /// # Safety
-    /// `params` must hold two writable u32 values until the stream finishes.
     pub unsafe fn dflash_set_params(
         &self,
         stream: &Stream,
@@ -126,11 +112,6 @@ impl KernelOps {
         )
     }
 
-    /// Copies one target layer's hidden states into the draft input features.
-    ///
-    /// # Safety
-    /// `x` and `taps` must cover disjoint BF16 buffers with shapes
-    /// `[rows,hidden]` and `[rows,5,hidden]` until the stream finishes.
     pub unsafe fn dflash_copy_tap(
         &self,
         stream: &Stream,
@@ -157,12 +138,6 @@ impl KernelOps {
         )
     }
 
-    /// Embeds the anchor followed by seven DFlash2 mask tokens.
-    ///
-    /// # Safety
-    /// `embedding` must contain 2048 BF16 values per vocabulary id, including
-    /// `anchor` and mask id 248077. `out` must hold eight disjoint output rows.
-    /// These buffers must remain live until `stream` completes.
     pub unsafe fn dflash_embed(
         &self,
         stream: &Stream,
@@ -184,11 +159,6 @@ impl KernelOps {
         )
     }
 
-    /// Applies one side of the grouped causal two-tap dynamic convolution.
-    ///
-    /// # Safety
-    /// The distinct BF16 buffers `x`, `coeffs`, `base` and `out` must hold
-    /// `[8,2048]`, `[8,2,2,128]`, `[2,2,2048]` and `[8,2048]` until completion.
     pub unsafe fn dflash_conv(
         &self,
         stream: &Stream,
@@ -213,11 +183,6 @@ impl KernelOps {
         )
     }
 
-    /// Commits projected context K/V at absolute positions starting at `pos`.
-    ///
-    /// # Safety
-    /// `kv` must hold `[rows,512]` packed BF16 K/V, `k_norm` 128 BF16 values,
-    /// and each disjoint cache `[2048,2,128]` BF16 elements until completion.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn dflash_ctx_store(
         &self,
@@ -251,11 +216,6 @@ impl KernelOps {
         )
     }
 
-    /// Normalizes and rotates the query and key heads of the draft block in place.
-    ///
-    /// # Safety
-    /// `qkv` must hold `[8,2560]` packed BF16 Q/K/V. Each weight vector must
-    /// hold 128 BF16 elements. All three buffers must remain live on `stream`.
     pub unsafe fn dflash_qk_rope(
         &self,
         stream: &Stream,
@@ -279,13 +239,6 @@ impl KernelOps {
         )
     }
 
-    /// Causal grouped attention over the context ring and the draft block
-    /// (GQA-8 shared + 16-way split-KV using caller-supplied `partial` scratch >= 1,064,960 B).
-    ///
-    /// # Safety
-    /// The BF16 buffers must hold packed, already rotated `qkv[8,2560]`,
-    /// two committed K/V caches of `[2048,2,128]` and disjoint `out[8,2048]`
-    /// until completion. `partial` must hold at least `8 * 16 * 16 * 130` f32s.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn dflash_attn(
         &self,
@@ -322,13 +275,6 @@ impl KernelOps {
         )
     }
 
-    /// Extracts the 16 highest-scoring token IDs and logits for each draft row.
-    ///
-    /// # Safety
-    /// `logits` holds seven contiguous BF16 rows of `vocab` elements. Outputs
-    /// hold 7 * 16 u32 IDs and f32 scores. Each tile scratch buffer must hold
-    /// 7 * ceil(vocab / 1024) * 16 elements of its corresponding output type.
-    /// All buffers must be distinct and live until completion.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn dflash_top16(
         &self,
@@ -367,12 +313,6 @@ impl KernelOps {
         )
     }
 
-    /// Builds a dynamic 16-node best-first speculative tree over DFlash2's top-16
-    /// unary scores and bigram selector inside the draft graph.
-    ///
-    /// # Safety
-    /// Same buffer contracts as `dflash_select`; `out_tokens` and `out_parents` hold
-    /// 16 u32 / i32 entries each and stay live until completion.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn dflash_select_tree(
         &self,
@@ -407,11 +347,6 @@ impl KernelOps {
         )
     }
 
-    /// Zero-sync fused DFlash2 tree selector + SAM branch merge + DFS ordering + target
-    /// `TreeVerifyMeta` / `token_ids` / `decode_pos` / `sample_seed` writer.
-    ///
-    /// # Safety
-    /// `tree_params` holds a live `DflashTreeParams`; all output/target buffers stay live on `stream`.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn dflash_select_tree_verify(
         &self,
@@ -450,13 +385,6 @@ impl KernelOps {
         )
     }
 
-    /// Walks the learned predecessor/successor selector, seeded by the anchor.
-    ///
-    /// # Safety
-    /// IDs and unary scores are `[7,16]` u32 and f32. `h_proj` is `[7,256]`
-    /// BF16. Each codebook contains 256 BF16 values for every referenced token.
-    /// The distinct output holds eight u32 IDs including the anchor. All buffers
-    /// must remain live until completion.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn dflash_select(
         &self,
@@ -484,12 +412,6 @@ impl KernelOps {
         }
     }
 
-    /// Selects a conditional path. With a positive temperature in the device
-    /// parameters, also writes seven realized 16-candidate probability rows.
-    ///
-    /// # Safety
-    /// Same tensor contracts as `dflash_select`; the optional additional pointers
-    /// must hold a live 32-byte parameter block and seven writable `SparseProposal` rows.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn dflash_select_path(
         &self,

@@ -1,8 +1,3 @@
-//! Speculative decoding behind [`DecodeStrategy`] (M5): drafts candidate tokens
-//! from [`DraftSource`] (native MTP head, prompt n-gram lookup, or a small draft
-//! model), verifies them in one batched target pass, and rolls back rejected
-//! Gated DeltaNet recurrent states on GPU via `ion_gdn_rollback`.
-
 mod sam;
 mod sources;
 mod tree;
@@ -27,7 +22,6 @@ use crate::runtime::{
 };
 use crate::scheduler::{GenerationRequest, SamplingParams, ScheduledBatch, SequenceId};
 
-/// Speculative decoding telemetry reported by `ion bench` and `DecodeStrategy`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SpeculativeStats {
     pub steps: u64,
@@ -36,8 +30,6 @@ pub struct SpeculativeStats {
     pub emitted_tokens: u64,
 }
 
-/// A draft source can return linear tokens, sparse conditional distributions, a dynamic tree,
-/// or a zero-sync fused DFlash2 tree request handled directly on the runtime stream.
 pub enum DraftBlock {
     Tokens(Vec<DraftToken>),
     Sparse(Vec<SparseProposal>),
@@ -49,7 +41,6 @@ pub enum DraftBlock {
 }
 
 impl SpeculativeStats {
-    /// Mean accepted draft tokens per verification step (excluding the guaranteed bonus/correction token).
     pub fn mean_accepted_per_step(&self) -> f64 {
         if self.steps == 0 {
             0.0
@@ -58,7 +49,6 @@ impl SpeculativeStats {
         }
     }
 
-    /// Mean total tokens emitted per verification step (`1 + mean_accepted_per_step`).
     pub fn mean_tokens_per_step(&self) -> f64 {
         if self.steps == 0 {
             0.0
@@ -67,7 +57,6 @@ impl SpeculativeStats {
         }
     }
 
-    /// Fraction of drafted tokens accepted by target verification.
     pub fn acceptance_rate(&self) -> f64 {
         if self.drafted_tokens == 0 {
             0.0
@@ -87,8 +76,6 @@ struct ActiveSequence {
     draw_counter: u64,
 }
 
-/// Speculative decode strategy plugging cleanly into [`crate::decode::strategy_for`]
-/// whenever `plan.speculation_depth > 0`.
 pub struct SpeculativeMtpDecode {
     depth: usize,
     runtime: Qwen4Runtime,
@@ -241,7 +228,6 @@ impl DecodeStrategy for SpeculativeMtpDecode {
             return Ok(StepOutput { tokens });
         }
 
-        // Concurrent multi-sequence decode batches are already compute-rich; use batched decode.
         if batch.decode.len() > 1 {
             let mut decode_reqs = Vec::with_capacity(batch.decode.len());
             for &id in &batch.decode {
@@ -263,7 +249,6 @@ impl DecodeStrategy for SpeculativeMtpDecode {
             return Ok(StepOutput { tokens });
         }
 
-        // Single-sequence speculative decode step: draft -> batched verify -> exact accept/rollback.
         let id = batch.decode[0];
         let (last_token, sampling, draft_cap) = {
             let seq = self
@@ -343,7 +328,6 @@ impl DecodeStrategy for SpeculativeMtpDecode {
         }
         let m = verify_tokens.len() - 1;
         if m == 0 {
-            // No drafts available or only 1 token left: run a single standard decode step.
             let res = self.runtime.decode_batch(&[(id, last_token, sampling)])?;
             if let Some(&(_, next)) = res.first() {
                 if let Some(seq) = self.sequences.get_mut(&id) {
@@ -461,8 +445,6 @@ impl DecodeStrategy for SpeculativeMtpDecode {
     }
 }
 
-/// Lossless greedy speculative verification: 100% token-identical to standard
-/// greedy autoregressive decode.
 fn verify_greedy(drafts: &[DraftToken], target_argmax: &[u32]) -> (usize, Vec<u32>) {
     let m = drafts.len();
     let mut accepted = 0usize;
@@ -483,14 +465,8 @@ fn verify_greedy(drafts: &[DraftToken], target_argmax: &[u32]) -> (usize, Vec<u3
     (accepted, emitted)
 }
 
-/// Distinct RNG domain tag so verification draws never alias MTP draft draws (F6).
 const VERIFY_RNG_DOMAIN: u64 = 0xA076_1D64_78BD_642F;
 
-/// Exact lossless stochastic rejection sampling (Leviathan et al. / Chen et al.):
-/// accepts draft `d_i` with probability `min(1, p_target(d_i) / p_draft(d_i))`
-/// and draws from the normalized residual `max(0, p_target - p_draft)` on first rejection.
-/// When `draft.probs` is `None` (deterministic one-hot proposal `q(d_i) = 1`),
-/// rejection zeroes `residual[d_i]` so the emitted distribution equals `p_target` exactly.
 fn verify_stochastic(
     drafts: &[DraftToken],
     logits_f32: &[f32],
@@ -541,8 +517,6 @@ fn verify_stochastic(
                     }
                 }
                 None => {
-                    // Deterministic one-hot proposal `q(d_i) = 1`: `max(0, p_target - q)`
-                    // zeroes `d_i` and renormalizes the remaining mass (`1 - p_target(d_i)`).
                     let mut res = p_target.clone();
                     if tok_idx < res.len() {
                         res[tok_idx] = 0.0;

@@ -11,10 +11,6 @@ use crate::error::{EngineError, Result};
 use crate::scheduler::SequenceId;
 
 impl Qwen4Runtime {
-    /// Applies the CUDA speculative tree-attention visibility mask (`ion_tree_attention_mask`).
-    ///
-    /// # Safety
-    /// `scores` must point to a live `[heads, parent_idx.len(), parent_idx.len()]` FP32 buffer.
     pub unsafe fn apply_tree_attention_mask(
         &self,
         scores: DevicePtr,
@@ -58,10 +54,6 @@ impl Qwen4Runtime {
         Ok(())
     }
 
-    /// Runs one batched target verification pass over `tokens = [last_token, d_0, ..., d_{k-1}]`
-    /// on `id`'s slot (M5). Every dense, MoE, and LM-head weight is read once across all
-    /// `tokens.len()` candidates. The rollback ring retains GDN update factors or
-    /// snapshots so the accepted prefix can be committed without another model forward.
     pub fn verify_speculative_tokens(
         &mut self,
         id: SequenceId,
@@ -153,9 +145,6 @@ impl Qwen4Runtime {
             self.stream.wait_event(&ring.ple_ready)?;
         }
 
-        // The ring has one row per configured proposal plus the anchor. Warm
-        // this fixed shape before capture. Replays read the position and page
-        // table on device; shorter proposals at request boundaries stay eager.
         let full_dflash_block = self.dflash.is_some()
             && slot == 0
             && greedy_only
@@ -201,7 +190,6 @@ impl Qwen4Runtime {
         let n_u32 = n as u32;
         let h = self.config.hidden_size;
         let br = self.config.hyper_branches;
-        // SAFETY: `n <= scratch.max_tokens` and all token ids were validated.
         unsafe {
             self.ops.embed_gather(
                 &self.stream,
@@ -235,7 +223,6 @@ impl Qwen4Runtime {
         )?;
         let greedy_bf16 = greedy_only && self.weights.lm_head.format == WeightFormat::Bf16;
         let tiled_head = greedy_bf16 && n > 1 && h % 8 == 0;
-        // SAFETY: head buffers hold `n <= scratch.max_tokens` rows and are aligned.
         unsafe {
             if tiled_head {
                 self.ops.lm_head_verify(
@@ -258,8 +245,6 @@ impl Qwen4Runtime {
             }
         }
 
-        // Compute all N target argmax tokens asynchronously into `scratch.sampled_token[0..N]`
-        // and read them back in ONE host sync (zero per-row round trips).
         let vocab = self.config.vocab_size;
         let fused_bf16 = greedy_bf16 && !tiled_head;
         let blocks = vocab.div_ceil(8).min(LM_ARGMAX_BLOCKS as u32).max(1);
@@ -284,7 +269,6 @@ impl Qwen4Runtime {
         }
         for row_idx in 0..n {
             let out_tok_ptr = self.scratch.sampled_token.device_ptr().offset(row_idx * 4);
-            // SAFETY: final_norm holds a hidden vector per row, output holds n u32s.
             unsafe {
                 self.ops.lm_head_argmax(
                     &self.stream,
@@ -308,9 +292,6 @@ impl Qwen4Runtime {
         Ok(())
     }
 
-    /// Commits the accepted prefix (`0..=accepted_idx`) after `verify_speculative_tokens`:
-    /// saves `final_norm[accepted_idx]` into `last_hidden` for the next MTP draft, and
-    /// updates the recurrent state and restores any speculative tail past that prefix.
     pub fn commit_speculative_prefix(
         &mut self,
         id: SequenceId,
@@ -353,8 +334,6 @@ impl Qwen4Runtime {
                     })
                 })
                 .collect();
-            // Each layer owns disjoint state. The prefix fits all saved verification
-            // records and this stream orders their reuse by the next verification.
             unsafe {
                 self.ops
                     .gdn_commit_layers(&self.stream, &layers, rows as u32)?
@@ -368,13 +347,11 @@ impl Qwen4Runtime {
             self.commit_dflash(slot, keep_history_len - count, 0, count)?;
         }
         if self.weights.mtp.is_some() && accepted_idx < self.last_logits_rows {
-            // Prepare official MTP KV sync BEFORE overwriting `last_hidden_stream` (F20).
             if self.mtp_kv_pool.is_some() {
                 let base_pos = keep_history_len.saturating_sub(accepted_idx + 1);
                 if keep_history_len <= self.slots[slot].token_history.len() {
                     let accepted_tokens =
                         self.slots[slot].token_history[base_pos..keep_history_len].to_vec();
-                    // SAFETY: `ple_conv_out` holds `max_tokens` rows and `residual_stream` holds `last_logits_rows`.
                     unsafe {
                         if base_pos > 0 {
                             self.scratch
@@ -411,7 +388,6 @@ impl Qwen4Runtime {
                     }
                 }
             }
-            // SAFETY: `scratch.final_norm` / `residual_stream` hold `last_logits_rows` rows.
             unsafe {
                 self.slots[slot]
                     .last_hidden
@@ -450,7 +426,6 @@ impl Qwen4Runtime {
                 if let Some(step_backups) = ring.steps.get(accepted_idx) {
                     for backup in step_backups {
                         if let Some(rec) = &self.slots[slot].layers[backup.layer_idx] {
-                            // SAFETY: live slot buffers and backup ring buffers are disjoint and identically sized.
                             unsafe {
                                 self.ops.gdn_rollback(
                                     &self.stream,
@@ -470,7 +445,6 @@ impl Qwen4Runtime {
                 if let Some(Some(ple_backup)) = ring.ple_conv_tails.get(accepted_idx)
                     && let Some(ple_dst) = &self.slots[slot].ple_conv_tail
                 {
-                    // SAFETY: live PLE conv tail and rollback backup are disjoint and identically sized.
                     unsafe {
                         ple_dst.device_ptr().copy_from_device_async(
                             ple_backup.device_ptr(),
@@ -482,7 +456,6 @@ impl Qwen4Runtime {
                 if let Some(idx_backups) = ring.qsa_idx_tails.get(accepted_idx) {
                     for (layer_idx, backup) in idx_backups {
                         if let Some(dst) = &self.slots[slot].qsa_idx_tails[*layer_idx] {
-                            // SAFETY: live QSA indexer tail and rollback backup are disjoint.
                             unsafe {
                                 dst.device_ptr().copy_from_device_async(
                                     backup.device_ptr(),

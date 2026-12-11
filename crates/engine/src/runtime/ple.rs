@@ -1,5 +1,3 @@
-//! Host-side BF16 conversion and zero-copy PLE / Engram n-gram row gathering.
-
 use ion_hal::{DevicePtr, DiscreteVramArena, MemoryBackend, ReadOnlyHostMapping, Region};
 use ion_kernels::KernelOps;
 use ion_model::{Dtype, Model};
@@ -11,7 +9,6 @@ pub fn bf16_to_f32(bits: u16) -> f32 {
     f32::from_bits(u32::from(bits) << 16)
 }
 
-/// IEEE round-to-nearest-even conversion from FP32 to BF16.
 pub fn f32_to_bf16(value: f32) -> u16 {
     let bits = value.to_bits();
     if (bits & 0x7FFF_FFFF) > 0x7F80_0000 {
@@ -36,7 +33,6 @@ fn splitmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-/// Deterministic n-gram row index matching `scripts/reference_dump.py`.
 pub fn ple_row_id(t0: u32, t1: u32, t2: u32, row_idx: u32, num_entries: u64) -> usize {
     let h = splitmix64(u64::from(t0));
     let h = splitmix64(h ^ u64::from(t1).wrapping_add(0x517C_C1B7_2722_0A95));
@@ -45,8 +41,6 @@ pub fn ple_row_id(t0: u32, t1: u32, t2: u32, row_idx: u32, num_entries: u64) -> 
     (h % num_entries) as usize
 }
 
-/// Gathers and averages `rows_per_token` rows per token directly from the
-/// memory-mapped BF16 PLE table into `out_bf16_bytes`.
 #[allow(clippy::too_many_arguments)]
 pub fn gather_ple_rows(
     table_bytes: &[u8],
@@ -85,9 +79,6 @@ pub fn gather_ple_rows(
     }
 }
 
-/// Gathers and averages `rows_per_token` rows directly from a memory-mapped
-/// FP8 E4M3fn PLE table (with optional block-128 FP32 `scale_inv`) into
-/// `out_bf16_bytes`.
 #[allow(clippy::too_many_arguments)]
 pub fn gather_ple_rows_fp8(
     table_bytes: &[u8],
@@ -135,7 +126,6 @@ pub fn gather_ple_rows_fp8(
     }
 }
 
-/// Appends one token's gathered PLE BF16 row (from BF16 or FP8 mmap table) into `out_bf16_bytes`.
 #[allow(clippy::too_many_arguments)]
 pub fn append_ple_row_for_token(
     table_bytes: &[u8],
@@ -188,8 +178,6 @@ pub fn append_ple_row_for_token(
     }
 }
 
-/// Zero-copy mmap descriptor for official HuggingFace sharded Qwen4 PLE n-gram
-/// embeddings (`layers.{i}.ple.ple_embedding.ngram_embedding.shard_0..N-1.weight`, F17).
 #[derive(Clone, Debug)]
 pub struct OfficialPleLookup {
     shard_names: Vec<String>,
@@ -337,8 +325,6 @@ impl OfficialPleLookup {
         })
     }
 
-    /// Discovers official sharded PLE metadata under `{prefix}layers.{layer}.ple.ple_embedding.*`.
-    /// Returns `Ok(None)` when the checkpoint uses the legacy single-tensor `engram.table.weight`.
     pub fn discover(
         model: &Model,
         prefix: &str,
@@ -414,8 +400,6 @@ impl OfficialPleLookup {
             shard_row_starts,
             total_rows,
             head_dim,
-            // Every host PLE lookup uses the same checkpoint scale. Cache the
-            // exact BF16 result for each FP8 code before accepting requests.
             fp8_to_bf16: is_fp8.then(|| {
                 Box::new(std::array::from_fn(|code| {
                     f32_to_bf16(fp8_e4m3fn_to_f32(code as u8) * weight_scale)
@@ -439,8 +423,6 @@ impl OfficialPleLookup {
         self.head_offsets.len() * self.head_dim
     }
 
-    /// Gathers one token's official hashed n-gram PLE vector (`[embed_dim]` BF16) directly
-    /// from mmap'd shard files with zero VRAM allocation (matching `Qwen4MoeTextNGramEmbedding`).
     pub fn append_row_for_token(
         &self,
         model: &Model,
@@ -453,9 +435,6 @@ impl OfficialPleLookup {
         });
     }
 
-    /// Batched zero-HashMap-per-head tree PLE gather: resolves shard slices once,
-    /// prefetches all mapped pages in one OS advisory call on Windows, and expands
-    /// all `tree_tokens.len()` rows into `out_bf16_bytes` in a single allocation.
     pub(crate) fn append_tree_rows(
         &self,
         model: &Model,
@@ -625,7 +604,6 @@ impl OfficialPleLookup {
                 hit_eos = prev == self.eos_token_id;
                 prev
             };
-            // Each wider n-gram extends the preceding hash by one token.
             mixed ^= i64::from(token).wrapping_mul(multiplier);
 
             let start_head = (shift - 1) * self.heads_per_ngram;

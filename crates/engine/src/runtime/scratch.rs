@@ -1,5 +1,3 @@
-//! Pre-allocated device activation workspace sized for up to `max_tokens` per forward pass.
-
 use ion_hal::{DiscreteVramArena, MemoryBackend, Region};
 use ion_model::{FfnSpec, MixerSpec, ModelConfig};
 
@@ -12,8 +10,6 @@ pub const QSA_INDEX_CHUNK: usize = 32;
 pub const QSA_STAGE_ROWS: usize = 16;
 pub const LM_ARGMAX_BLOCKS: usize = 128;
 
-/// Reusable VRAM staging buffer for coalescing selected sparse KV blocks from
-/// `DEVICEMAP` pinned host RAM before FlashDecoding / sparse attention.
 pub struct QsaKvStage {
     arena: DiscreteVramArena,
     pub k: Region,
@@ -242,14 +238,12 @@ pub struct ForwardScratch {
     pub hc_normed: Region,
     pub hc_mix_up: Region,
 
-    // Gated DeltaNet
     pub qkv: Region,
     pub qkv_conv: Region,
     pub z_raw: Region,
     pub ab_raw: Region,
     pub gdn_out: Region,
 
-    // QSA
     pub q: Region,
     pub q_gate_raw: Region,
     pub q_gate: Region,
@@ -265,7 +259,6 @@ pub struct ForwardScratch {
     pub qsa_split_o: Region,
     pub attn_out: Region,
 
-    // PLE + mixer output
     pub ple_gathered: Region,
     pub ple_delta: Region,
     pub ple_val: Region,
@@ -273,7 +266,6 @@ pub struct ForwardScratch {
     pub ple_conv_out: Region,
     pub mixer_out: Region,
 
-    // MoE
     pub router_logits: Region,
     pub topk_ids: Region,
     pub topk_weights: Region,
@@ -290,7 +282,6 @@ pub struct ForwardScratch {
     pub moe_tile_lens: Region,
     pub moe_tile_count: Region,
 
-    // Head + sampling
     pub final_norm: Region,
     pub logits: Region,
     pub lm_argmax_val: Region,
@@ -299,7 +290,6 @@ pub struct ForwardScratch {
     pub sampled_token: Region,
     pub sample_seed: Region,
 
-    // M5 speculative MTP + unified GPU PLE gather
     pub mtp_combined: Region,
     pub mtp_hidden: Region,
     pub mtp_normed: Region,
@@ -309,9 +299,7 @@ pub struct ForwardScratch {
     pub tree_parents: Region,
     pub tree_meta: Region,
 
-    // Reusable host staging buffer for PLE gathering
     pub host_ple_bf16: Vec<u8>,
-    // Optional VRAM staging buffer when QSA K/V pages live in pinned host RAM
     pub qsa_kv_stage: Option<QsaKvStage>,
 }
 
@@ -330,71 +318,71 @@ impl ForwardScratch {
             .w3_routed_residual_verify()
             .map_or(0, |res| ion_kernels::ops::w3_workspace_bytes(t, res));
         let sizes = [
-            t * 4,                                                                  // 0: token_ids
-            4,                                                                      // 1: decode_pos
-            t * d.h * 2,                                                            // 2: embed
-            t * d.b * d.h * 2,                                 // 3: residual_stream
-            t * d.h * 2,                                       // 4: x_mixed
-            t * d.h * 2,                                       // 5: x_norm
-            t * d.r * 2,                                       // 6: hc_hid
-            t * d.b * 2,                                       // 7: hc_logits
-            t * d.max_qkv * 2,                                 // 8: qkv
-            t * d.max_qkv * 2,                                 // 9: qkv_conv
-            t * d.max_v * 2,                                   // 10: z_raw
-            t * 2 * d.max_v_heads * 2,                         // 11: ab_raw
-            t * d.max_v * 2,                                   // 12: gdn_out
-            t * d.max_q * 2,                                   // 13: q
-            t * d.max_kv * 2,                                  // 14: k
-            t * d.max_kv * 2,                                  // 15: v
-            t * d.max_idx_q * 2,                               // 16: idx_q
-            t * d.max_idx_k * 2,                               // 17: idx_k
-            t.min(QSA_INDEX_CHUNK) * d.max_num_blocks * 4, // 18: block_scores (sub-chunked in prefill)
-            t * (d.max_topk_blocks + 1) * 4, // 19: sel_blocks (+1 for official tail group)
-            t * 4,                           // 20: sel_counts
-            t.min(16) * d.max_q_heads * QSA_DECODE_SPLITS * 4, // 21: qsa_split_m
-            t.min(16) * d.max_q_heads * QSA_DECODE_SPLITS * 4, // 22: qsa_split_l
-            t.min(16) * d.max_q_heads * QSA_DECODE_SPLITS * d.max_qsa_head_dim * 4, // 23: qsa_split_o
-            t * d.max_q * 2,                                                        // 24: attn_out
-            t * d.ple_dim * 2,                               // 25: ple_gathered
-            t * d.h * 2,                                     // 26: ple_delta
-            t * d.h * 2,                                     // 27: mixer_out
-            t * d.max_experts * 2,                           // 28: router_logits
-            t * d.max_topk_experts * 4,                      // 29: topk_ids
-            t * d.max_topk_experts * 4,                      // 30: topk_weights
-            t * d.max_topk_experts * d.max_expert_inter * 2, // 31: exp_act
-            t * 2 * d.max_shared_inter * 2,                  // 32: shared_gu
-            t * d.max_shared_inter * 2,                      // 33: shared_act
-            t * d.h * 2,                                     // 34: shared_out
-            t * 2,                                           // 35: shared_gate
-            t * d.h * 2,                                     // 36: ffn_out
-            t * d.h * 2,                                     // 37: final_norm
-            (logits_rows.max(1) * d.vocab * 2).max(w3_workspace), // 38: logits
-            16 * LM_ARGMAX_BLOCKS * 4,                       // 39: lm_argmax_val
-            16 * LM_ARGMAX_BLOCKS * 4,                       // 40: lm_argmax_idx
-            d.vocab * 4,                                     // 41: sample_probs
-            64 * 4,                                          // 42: sampled_token (up to 64 tokens)
-            2 * d.h * 2,                                     // 43: mtp_combined
-            d.h * 2,                                         // 44: mtp_hidden
-            d.h * 2,                                         // 45: mtp_normed
-            t * 3 * 4,                                       // 46: ple_triples
-            64 * 4,                                          // 47: tree_parents
-            t * d.b * d.h * 2,                               // 48: hc_normed
-            t * d.b * d.h * 2,                               // 49: hc_mix_up
-            t * 2 * d.max_q * 2,                             // 50: q_gate_raw
-            t * d.max_q * 2,                                 // 51: q_gate
-            t * d.h * 2,                                     // 52: ple_val
-            t * d.b * d.h * 2,                               // 53: ple_conv_in
-            t * d.b * d.h * 2,                               // 54: ple_conv_out
-            d.b * d.h * 2,                                   // 55: mtp_stream
-            d.b * d.h * 2,                                   // 56: mtp_stream_norm
-            t * d.h * 4,                // 57: moe_accum (FP32 for tiled MoE prefill)
-            t * d.max_topk_experts * 4, // 58: moe_sorted_routes
-            t * d.max_topk_experts * 4, // 59: moe_tile_experts
-            t * d.max_topk_experts * 4, // 60: moe_tile_starts
-            t * d.max_topk_experts * 4, // 61: moe_tile_lens
-            4,                          // 62: moe_tile_count
-            size_of::<ion_kernels::ops::TreeVerifyMeta>(), // 63: tree_meta
-            8,                          // 64: sample_seed
+            t * 4,
+            4,
+            t * d.h * 2,
+            t * d.b * d.h * 2,
+            t * d.h * 2,
+            t * d.h * 2,
+            t * d.r * 2,
+            t * d.b * 2,
+            t * d.max_qkv * 2,
+            t * d.max_qkv * 2,
+            t * d.max_v * 2,
+            t * 2 * d.max_v_heads * 2,
+            t * d.max_v * 2,
+            t * d.max_q * 2,
+            t * d.max_kv * 2,
+            t * d.max_kv * 2,
+            t * d.max_idx_q * 2,
+            t * d.max_idx_k * 2,
+            t.min(QSA_INDEX_CHUNK) * d.max_num_blocks * 4,
+            t * (d.max_topk_blocks + 1) * 4,
+            t * 4,
+            t.min(16) * d.max_q_heads * QSA_DECODE_SPLITS * 4,
+            t.min(16) * d.max_q_heads * QSA_DECODE_SPLITS * 4,
+            t.min(16) * d.max_q_heads * QSA_DECODE_SPLITS * d.max_qsa_head_dim * 4,
+            t * d.max_q * 2,
+            t * d.ple_dim * 2,
+            t * d.h * 2,
+            t * d.h * 2,
+            t * d.max_experts * 2,
+            t * d.max_topk_experts * 4,
+            t * d.max_topk_experts * 4,
+            t * d.max_topk_experts * d.max_expert_inter * 2,
+            t * 2 * d.max_shared_inter * 2,
+            t * d.max_shared_inter * 2,
+            t * d.h * 2,
+            t * 2,
+            t * d.h * 2,
+            t * d.h * 2,
+            (logits_rows.max(1) * d.vocab * 2).max(w3_workspace),
+            16 * LM_ARGMAX_BLOCKS * 4,
+            16 * LM_ARGMAX_BLOCKS * 4,
+            d.vocab * 4,
+            64 * 4,
+            2 * d.h * 2,
+            d.h * 2,
+            d.h * 2,
+            t * 3 * 4,
+            64 * 4,
+            t * d.b * d.h * 2,
+            t * d.b * d.h * 2,
+            t * 2 * d.max_q * 2,
+            t * d.max_q * 2,
+            t * d.h * 2,
+            t * d.b * d.h * 2,
+            t * d.b * d.h * 2,
+            d.b * d.h * 2,
+            d.b * d.h * 2,
+            t * d.h * 4,
+            t * d.max_topk_experts * 4,
+            t * d.max_topk_experts * 4,
+            t * d.max_topk_experts * 4,
+            t * d.max_topk_experts * 4,
+            4,
+            size_of::<ion_kernels::ops::TreeVerifyMeta>(),
+            8,
         ];
         let capacity: usize = sizes
             .iter()

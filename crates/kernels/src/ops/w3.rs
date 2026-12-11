@@ -1,6 +1,3 @@
-//! W3 E2M1 G64 routed projections. Gate and up are consecutive tiled banks in
-//! each expert record. Scale bytes reside inside those banks, including when
-//! the expert table points into mapped host memory instead of resident VRAM.
 use super::{KernelOps, MoeBuildTilesArgs, MoeGroupedDownQuantArgs, MoeGroupedGateUpQuantArgs};
 use crate::error::{KernelError, Result};
 use crate::images;
@@ -14,8 +11,8 @@ const HIDDEN: usize = 2048;
 const INTER: usize = 512;
 
 fn packed_layout(rows: usize) -> (usize, usize, usize) {
-    let packed_values = rows * TOPK * INTER; // Two FP4 passes.
-    let packed_scales = packed_values / 8; // One byte per 16 values per pass.
+    let packed_values = rows * TOPK * INTER;
+    let packed_scales = packed_values / 8;
     let row_scales = rows * TOPK * 4;
     (packed_values, packed_scales, row_scales)
 }
@@ -41,7 +38,6 @@ pub(super) struct W3Kernels {
     prefill: Option<Module>,
 }
 
-/// Pre-built compacted per-expert tiles (`len <= 16`) for M=16 W2/W3 verification.
 #[derive(Clone, Copy)]
 pub struct W3CompactTiles {
     pub sorted_routes: DevicePtr,
@@ -52,7 +48,6 @@ pub struct W3CompactTiles {
 }
 
 impl KernelOps {
-    /// Load only when a W3 checkpoint has passed format and shape validation.
     pub fn enable_w3(&mut self, residual_verify: bool) -> Result<()> {
         self.w3 = Some(W3Kernels {
             bf16: images::load_embedded("w3_bf16")?,
@@ -70,7 +65,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Returns true when the Blackwell FP4 Tensor-Core W2/W3 module is loaded.
     pub fn has_w3_fp4(&self) -> bool {
         self.w3.as_ref().is_some_and(|k| k.fp4.is_some())
     }
@@ -193,20 +187,11 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Maximum tokens per sub-batch for `w3_moe_tiled` that fit inside `workspace_bytes`.
     pub fn w3_tiled_max_tokens(workspace_bytes: usize) -> usize {
-        // Per token: shared BF16 projection buffer `[8, 2048]` (32,768 B, reused by gate_up and
-        // deterministic down) + down-packed a4r `[8, 512]` (4,640 B).
         let per_tok = TOPK * HIDDEN * 2 + TOPK * INTER + TOPK * (INTER / 8) + TOPK * 4;
         (workspace_bytes.saturating_sub(256) / per_tok).min(256)
     }
 
-    /// Expert-grouped Blackwell FP4 Tensor-Core prefill for W2/W3 routed experts with
-    /// deterministic per-route down outputs and fused shared-expert epilogue (zero `atomicAdd`).
-    ///
-    /// # Safety
-    /// Tile buffers must come from `moe_build_expert_tiles` on the exact `down.tokens * 8` routes
-    /// of this sub-batch, and `workspace` must hold at least `down.tokens * 37_408 + 256` bytes.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn w3_moe_tiled(
         &self,
@@ -451,13 +436,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Runs the routed projections and their shared-expert epilogue.
-    ///
-    /// # Safety
-    /// The pointer contracts are those of the grouped MoE launchers. Each
-    /// expert table must resolve to a live W3 record. Each router row contains
-    /// eight distinct valid IDs. Workspace must be disjoint from those tables
-    /// and all activation arguments until the ordered stream completes.
     pub unsafe fn w3_moe(
         &self,
         stream: &Stream,
@@ -500,8 +478,6 @@ impl KernelOps {
             return Ok(());
         }
 
-        // A bounded temporary also covers long prefills. All offsets except
-        // the reusable local exp_act/down_rows buffers advance with the token.
         let gate_name = match gate.format_tag {
             66 => c"w2_gate16",
             65 => c"w3_gate16_v2",
@@ -525,8 +501,6 @@ impl KernelOps {
                     let bank_scales = gate.expert_tensor_scales.ok_or(KernelError::InvalidW3(
                         "neuron-split v3 gate_up requires bank scales table",
                     ))?;
-                    // `temp` holds `rows * 8 * 2048 * 2` B and is unused until `down`;
-                    // place `x_rot` (`rows * 2048 * 2` B) at `temp` with zero extra scratch.
                     pointers(
                         &kernels.bf16,
                         stream,
@@ -630,11 +604,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Compacted M=16 Blackwell FP4 Tensor-Core W2/W3 MoE verification using pre-built
-    /// `ion_moe_build_expert_tiles_m16` descriptors (`len in 1..=16`).
-    ///
-    /// # Safety
-    /// `tiles` must come from `moe_build_expert_tiles_m16` on `gate.topk_ids` for `16 * 8 = 128` routes.
     pub unsafe fn w3_moe_compact_m16(
         &self,
         stream: &Stream,
@@ -720,8 +689,6 @@ unsafe fn project_residual_block(
     let rows = gate.tokens as usize;
     let is_m16 = rows == MAX_FAST_ROWS;
     let (packed_values, packed_scales, _) = packed_layout(rows);
-    // Gate/up and down reuse the projection buffer. Packed activations start
-    // after the larger `[rows*8, 2048]` down result and never overlap a matrix output.
     let values = temp.offset(rows * TOPK * HIDDEN * 2);
     let scales = values.offset(packed_values);
     let row_scales = scales.offset(packed_scales);

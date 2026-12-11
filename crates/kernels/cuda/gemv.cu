@@ -1,4 +1,3 @@
-// High-bandwidth vectorized BF16 decode GEMV and fused LM-head argmax kernels (M2).
 
 #include <cuda_bf16.h>
 #include <stdint.h>
@@ -11,9 +10,6 @@ __device__ __forceinline__ float warp_reduce_sum(float val) {
     return val;
 }
 
-// Vectorized 128-bit (`uint4`) warp GEMV/small-M GEMM: y[m, n] = x[m, k] @ W[n, k]^T.
-// Processes up to 4 tokens per warp, reading each weight row from DRAM once.
-// Grid: (ceil(n / warps_per_block), ceil(m / 4), 1), Block: (warps_per_block * 32, 1, 1).
 extern "C" __global__ void ion_bf16_gemv(
     const __nv_bfloat16* w,
     const __nv_bfloat16* x,
@@ -111,8 +107,6 @@ extern "C" __global__ void ion_bf16_gemv(
     }
 }
 
-// Verify up to eight positions per weight read. The packed pair FMA and warp
-// reduction match the single-token greedy head, including BF16 rounding.
 extern "C" __global__ void ion_lm_head_verify(
     const __nv_bfloat16* w, const __nv_bfloat16* input, __nv_bfloat16* logits,
     uint32_t rows, uint32_t vocab, uint32_t hidden
@@ -159,9 +153,6 @@ extern "C" __global__ void ion_lm_head_verify(
     }
 }
 
-// Fused LM-head GEMV + block argmax Stage 1 (M2): eliminates full-vocab logits DRAM round-trip
-// during greedy batch-1 decode.
-// Grid: (num_blocks, 1, 1), Block: (128, 1, 1) -> 4 warps/block, grid-striding over vocab rows.
 extern "C" __global__ void ion_lm_head_argmax_stage1(
     const __nv_bfloat16* w,
     const __nv_bfloat16* x,
@@ -256,7 +247,6 @@ extern "C" __global__ void ion_lm_head_argmax_stage1(
     }
 }
 
-// Cooperative small-M BF16 GEMM row core (`M <= 16`, `K % 8 == 0`, 16B-aligned W & X).
 template<uint32_t TileM>
 static __device__ __forceinline__ void bf16_gemm_small_m_row(
     const __nv_bfloat16* __restrict__ w,
@@ -343,10 +333,6 @@ static __device__ __forceinline__ void bf16_gemm_small_m_row(
     }
 }
 
-// Single-launch cooperative small-M BF16 GEMM (`M <= 16`, `N <= 512`, `K % 8 == 0`):
-// eliminates cuBLASLt split-K launch + `splitKreduce_kernel` overhead on narrow
-// decode/verification projections across all models and GPUs without workspace or atomics.
-// Grid: (n, ceil(m / 8), 1), Block: (128, 256, or 512, 1, 1).
 extern "C" __global__ void ion_bf16_gemm_small_m(
     const __nv_bfloat16* __restrict__ w,
     const __nv_bfloat16* __restrict__ x,
@@ -361,10 +347,6 @@ extern "C" __global__ void ion_bf16_gemm_small_m(
     bf16_gemm_small_m_row<8u>(w, x, y, row, tok0, m, n, k);
 }
 
-// Single-wave BF16 Tensor-Core GEMM (`M in 5..=16`, `K % 16 == 0`, 16B-aligned W & X)
-// with lock-free self-zeroing split-K so narrow matrices (`hc_down` N=256, `router` N=256,
-// `in_proj_ab` N=64) saturate all 84 RTX 5080 SMs in one CUDA-Graph-safe launch.
-// Grid: (n_tiles, split_k, 1), Block: (128, 1, 1) (4 warps/CTA).
 static __device__ __forceinline__ void bf16_mma16_tile(
     const __nv_bfloat16* __restrict__ w,
     const __nv_bfloat16* __restrict__ x,
@@ -439,10 +421,6 @@ static __device__ __forceinline__ void bf16_mma16_tile(
     d3 += s_part[1][3][lane] + s_part[2][3][lane] + s_part[3][3][lane];
 
     if (split_k > 1u) {
-        // Deterministic lock-free split-K: each split writes one coalesced 128-bit `float4`
-        // per lane into its dedicated slot (zero float atomicAdd contention and zero buffer
-        // zeroing), fences to L2, increments the tile arrival counter with GPU acq_rel
-        // semantics, and the last CTA sums splits in exact 0..split_k-1 order via `__ldcg`.
         float4* tile_base = reinterpret_cast<float4*>(splitk_buf)
             + static_cast<size_t>(blockIdx.x) * 512u;
         asm volatile("st.global.cg.v4.f32 [%0], {%1, %2, %3, %4};"
@@ -519,10 +497,6 @@ extern "C" __global__ void ion_bf16_mma16(
     bf16_mma16_tile(w, x, y, row0, m, n, k, split_k, splitk_buf, splitk_cnt);
 }
 
-// Co-launched pair of small-M BF16 projections sharing input `x`: executes narrow
-// projections (e.g. `hc_block_inject` N=4 or `shared.gate` N=1) concurrently in the
-// same wave as their wider sibling (`hc_in_down` or `moe.router`), hiding tail launches.
-// Grid: (n1 + n2, ceil(m / 8), 1).
 extern "C" __global__ void ion_bf16_gemm_small_m_pair(
     const __nv_bfloat16* __restrict__ w1,
     __nv_bfloat16* __restrict__ y1,
@@ -544,8 +518,6 @@ extern "C" __global__ void ion_bf16_gemm_small_m_pair(
     }
 }
 
-// Tensor-core co-launched pair (`M in 5..=16`, `K % 16 == 0`, self-zeroing split-K).
-// Grid: (ceil(n1 / 8) + ceil(n2 / 8), split_k, 1), Block: (128, 1, 1).
 extern "C" __global__ void ion_bf16_mma16_pair(
     const __nv_bfloat16* __restrict__ w1,
     __nv_bfloat16* __restrict__ y1,
@@ -571,7 +543,6 @@ extern "C" __global__ void ion_bf16_mma16_pair(
     }
 }
 
-// One partial per (row, vocabulary tile), using the same ID tie-break as sampling.
 extern "C" __global__ void ion_logits_argmax_tiles(
     const __nv_bfloat16* logits, float* values, uint32_t* ids, uint32_t vocab
 ) {
@@ -603,8 +574,6 @@ extern "C" __global__ void ion_logits_argmax_tiles(
     }
 }
 
-// Stage 2: reduces `num_blocks` partial argmax candidates to one token id.
-// Grid: (1, 1, 1), Block: (256, 1, 1).
 extern "C" __global__ void ion_lm_head_argmax_stage2(
     const float* partial_val,
     const uint32_t* partial_idx,

@@ -13,8 +13,6 @@ pub(super) enum GraphState {
 }
 
 impl GraphState {
-    /// Warm the exact library shape on its first real input. Capture on the next
-    /// call and replay immediately, so every input executes exactly once.
     pub fn execute(
         &self,
         stream: &Stream,
@@ -40,8 +38,6 @@ impl GraphState {
     }
 }
 
-/// The target tables are supplied by the caller. All other graph addresses
-/// belong to this drafter and are stable until it drops.
 #[derive(PartialEq, Eq)]
 struct TargetBinding {
     embedding: DevicePtr,

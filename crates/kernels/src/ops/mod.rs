@@ -1,5 +1,3 @@
-//! Typed launch wrappers over the embedded CUDA kernel modules.
-
 mod deltanet;
 mod dflash;
 mod diffusion;
@@ -51,7 +49,6 @@ use ion_hal::{DevicePtr, DiscreteVramArena, Event, MemoryBackend, Module, Region
 
 const SAGE_MAX_REDUCTION_CHUNKS: usize = 16;
 
-/// Reusable scratch buffers for Blackwell/Ada FP8 SageAttention (`head_dim = 128`).
 pub(crate) struct SageScratch {
     _arena: DiscreteVramArena,
     pub(crate) k_fp8: Region,
@@ -140,8 +137,6 @@ impl Drop for SageScratch {
     }
 }
 
-/// Loaded CUDA modules for the forward-pass kernels. Requires an active CUDA
-/// context for construction and every launch.
 pub struct KernelOps {
     pub(crate) elementwise: Module,
     pub(crate) deltanet: Module,
@@ -185,7 +180,6 @@ impl KernelOps {
         })
     }
 
-    /// Synchronizes `stream` and releases transient attention scratch VRAM between stages.
     pub fn release_scratch(&self, stream: &Stream) -> Result<()> {
         let mut guard = self.sage_scratch.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(scratch) = guard.as_mut() {

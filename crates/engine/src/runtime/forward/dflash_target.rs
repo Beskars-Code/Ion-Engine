@@ -11,8 +11,6 @@ use super::ple::PleSource;
 use crate::error::{EngineError, Result};
 use crate::scheduler::{SamplingParams, SequenceId};
 
-// The five training taps follow the output of layers 19, 23, 27, 31, 35.
-// Qwen4 reduces its four residual branches on entry to the following layer.
 const TAP_ROW_BYTES: usize = TAPS.len() * 2048 * 2;
 
 pub(super) struct DflashTarget {
@@ -30,12 +28,10 @@ impl DflashTarget {
 }
 
 impl Qwen4Runtime {
-    /// Attaches a trained block drafter to a freshly loaded Qwen4-35B-A3B target.
     pub fn enable_dflash(&mut self, checkpoint: &Path) -> Result<()> {
         self.enable_dflash_with_sampling(checkpoint, false)
     }
 
-    /// Enables optional temperature-conditioned lattice proposals for sampled requests.
     pub fn enable_dflash_with_sampling(
         &mut self,
         checkpoint: &Path,
@@ -145,7 +141,6 @@ impl Qwen4Runtime {
         let Some(df) = &mut self.dflash else {
             return Ok(Vec::new());
         };
-        // Both models and the target embedding/head live on this runtime's stream.
         unsafe {
             df.model.draft(
                 slot,
@@ -171,8 +166,6 @@ impl Qwen4Runtime {
         let Some(df) = &mut self.dflash else {
             return Ok(Vec::new());
         };
-        // The target verifier advances this counter only for emitted positions.
-        // Computing unused proposal rows does not consume any target randomness.
         let sample = ProposalSampling {
             temperature: sampling.temperature,
             seed: sampling.seed.unwrap_or(0x9E37_79B9_7F4A_7C15),
@@ -195,7 +188,6 @@ impl Qwen4Runtime {
         if let Some(df) = &self.dflash
             && let Some(tap) = TAPS.iter().position(|&index| index + 1 == layer)
         {
-            // x_norm holds the mixed layer input for all rows. taps is sized with scratch.
             unsafe {
                 self.ops.dflash_copy_tap(
                     &self.stream,
@@ -221,7 +213,6 @@ impl Qwen4Runtime {
             let taps = df
                 .taps
                 .subregion(row * TAP_ROW_BYTES, rows * TAP_ROW_BYTES)?;
-            // Verification writes all tentative taps, but only accepted rows become draft KV.
             unsafe {
                 df.model
                     .commit(slot, position, taps.device_ptr(), rows, &self.stream)?;
@@ -230,9 +221,6 @@ impl Qwen4Runtime {
         Ok(())
     }
 
-    /// Runs a forward pass over `tokens` on slot 0 (with DFlash2 enabled so
-    /// `df.taps` is populated at layers 20, 24, 28, 32, and 36) and invokes
-    /// `sink` after each chunk with `(taps_bf16_bytes, final_norm_bf16_bytes)`.
     pub fn forward_capture_dflash_taps(
         &mut self,
         tokens: &[u32],

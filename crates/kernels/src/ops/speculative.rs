@@ -1,6 +1,3 @@
-//! Speculative decoding (tree mask, GDN rollback, MTP combine) and unified
-//! GPU-side PLE gather kernel launchers (M5).
-
 use std::ffi::c_void;
 
 use ion_hal::{DevicePtr, LaunchConfig, Stream};
@@ -11,8 +8,6 @@ use crate::error::Result;
 pub const MAX_TREE_NODES: usize = 16;
 pub const MAX_TREE_CHECKPOINTS: usize = 8;
 
-/// Fixed-size device metadata uploaded once per speculative tree step so every dynamic
-/// `M <= 16` tree shape replays through a single captured CUDA Graph.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TreeVerifyMeta {
@@ -25,7 +20,6 @@ pub struct TreeVerifyMeta {
     pub ple_anc: [[i32; 4]; MAX_TREE_NODES],
 }
 
-/// Winning root-to-leaf accepted path passed by value to tree commit kernels (`<= 8` nodes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TreeAcceptedPath {
@@ -115,11 +109,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Applies a draft-tree visibility mask to `scores[heads, tree_size, tree_size]`.
-    ///
-    /// # Safety
-    /// `scores` must hold `heads * tree_size * tree_size` FP32 elements and
-    /// `parent_idx` must hold `tree_size` INT32 elements until `stream` finishes.
     pub unsafe fn tree_attention_mask(&self, stream: &Stream, args: TreeMaskArgs) -> Result<()> {
         if args.tree_size == 0 || args.heads == 0 {
             return Ok(());
@@ -142,12 +131,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Copies one Gated DeltaNet layer's `rec_state` (FP32) and `conv_tail`
-    /// (BF16) between live state and a speculative snapshot buffer on GPU.
-    ///
-    /// # Safety
-    /// Source and destination device pointers must be valid, non-overlapping,
-    /// and sized for `rec_f32_count * 4` and `conv_bf16_count * 2` bytes.
     pub unsafe fn gdn_rollback(&self, stream: &Stream, args: GdnRollbackArgs) -> Result<()> {
         let func = self.speculative.function(c"ion_gdn_rollback")?;
         let (mut dst_rec, mut src_rec) = (args.dst_rec_state.0, args.src_rec_state.0);
@@ -171,11 +154,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Fused dual-RMSNorm + concatenation for the Qwen4 MTP head.
-    ///
-    /// # Safety
-    /// `embed`, `hidden_state`, `embed_norm_w`, and `hidden_norm_w` must hold
-    /// `hidden` BF16 elements, and `out` must hold `2 * hidden` BF16 elements.
     pub unsafe fn mtp_combine(&self, stream: &Stream, args: MtpCombineArgs) -> Result<()> {
         let func = self.speculative.function(c"ion_mtp_combine")?;
         let (mut embed, mut hidden_state, mut embed_norm_w, mut hidden_norm_w, mut out) = (
@@ -204,12 +182,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Gathers and averages PLE rows directly on GPU from a unified-memory
-    /// table (`Pool::Unified` on DGX Spark / GB10).
-    ///
-    /// # Safety
-    /// `table`, optional `scale_inv` (`0` for null), `triples` (`tokens * 3`
-    /// u32), and `out` (`tokens * row_dim` BF16) must stay live on `stream`.
     pub unsafe fn ple_gather_gpu(&self, stream: &Stream, args: PleGatherGpuArgs) -> Result<()> {
         if args.tokens == 0 || args.row_dim == 0 {
             return Ok(());

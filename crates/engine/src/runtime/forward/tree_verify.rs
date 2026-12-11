@@ -1,11 +1,3 @@
-//! Lossless dynamic `M <= 16` speculative tree verification and commit (Stage 2b).
-//!
-//! Verifies all nodes of a DFS-ordered [`DraftTree`] in ONE captured `M = 16` CUDA Graph
-//! (sharing weight-bandwidth-bound dense, `lm_head`, and `W3` routed-expert reads across
-//! all 16 tree nodes with zero KV cache pollution/rollback), then commits ONLY the
-//! winning root-to-leaf accepted path into GDN recurrent state, paged QSA KV cache,
-//! PLE dilated conv tail, and DFlash2 context KV.
-
 use std::mem::{offset_of, size_of};
 
 use ion_hal::{GraphCapture, Region};
@@ -37,8 +29,6 @@ use crate::scheduler::{SamplingParams, SequenceId};
 use crate::speculative::DraftTree;
 
 impl Qwen4Runtime {
-    /// Returns true when the loaded target + drafter + rollback ring support lossless
-    /// dynamic `M <= 16` tree verification.
     pub(crate) fn tree_verify_enabled(&self) -> bool {
         if self.dflash.is_none() || self.weights.mtp.is_some() {
             return false;
@@ -247,12 +237,6 @@ impl Qwen4Runtime {
         )
     }
 
-    /// Verifies a DFS-ordered [`DraftTree`] (`<= 16` nodes) in one batched target pass,
-    /// selects the exact lossless accepted path (greedy argmax or depth-seeded GPU
-    /// sampling bit-for-bit identical to standard autoregressive decode), and commits
-    /// ONLY the winning path's recurrent, paged KV, PLE, and DFlash2 state.
-    ///
-    /// Returns `(committed_tokens, emitted_tokens)` where `committed_tokens.len() == emitted_tokens.len()`.
     pub(crate) fn verify_tree(
         &mut self,
         id: SequenceId,
@@ -303,7 +287,6 @@ impl Qwen4Runtime {
         };
 
         let token_bytes: Vec<u8> = tree.tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
-        // SAFETY: `TreeVerifyMeta` is `#[repr(C)]` of `u32`/`i32` arrays with no padding.
         let meta_bytes = unsafe {
             std::slice::from_raw_parts((&raw const meta).cast::<u8>(), size_of::<TreeVerifyMeta>())
         };
@@ -551,7 +534,6 @@ impl Qwen4Runtime {
             self.scratch
                 .ple_triples
                 .write_from_host_on_stream(&triples, &self.stream)?;
-            // SAFETY: `unified_ple` lives in `UnifiedCoherentArena` and `ple_gathered` holds `n * row_dim`.
             unsafe {
                 self.ops.ple_gather_gpu(
                     &self.stream,
@@ -659,7 +641,6 @@ impl Qwen4Runtime {
         };
 
         if do_stem {
-            // SAFETY: `n <= MAX_TREE_NODES <= scratch.max_tokens` and token IDs were validated.
             unsafe {
                 self.ops.embed_gather(
                     &self.stream,
@@ -683,7 +664,6 @@ impl Qwen4Runtime {
         let range_end = layer_range.end;
         let mut mixer_hc_normed = false;
         for layer_idx in layer_range {
-            // 1. Official PLE with read-only tree dilated short-conv.
             if let Some(LayerPleWeights::Official {
                 key_proj,
                 value_proj,
@@ -705,7 +685,6 @@ impl Qwen4Runtime {
                     .ple_conv_tail
                     .as_ref()
                     .expect("PLE conv tail allocated when PLE enabled");
-                // SAFETY: tree PLE scratch and `tree_ple_in` hold `n <= 16` rows.
                 unsafe {
                     self.linear.forward(
                         &self.stream,
@@ -798,7 +777,6 @@ impl Qwen4Runtime {
                 }
             }
 
-            // 2. Mixer HyperConnection input + DFlash2 target taps capture.
             if mixer_hc_normed {
                 run_hyperconn_in_from_normed(
                     &self.ops,
@@ -822,7 +800,6 @@ impl Qwen4Runtime {
             }
             self.capture_dflash(layer_idx, n)?;
 
-            // 3. Tree-aware GDN or QSA mixer (both strictly read-only on committed state).
             match (
                 &self.config.layers[layer_idx].mixer,
                 &self.weights.layers[layer_idx].mixer,
@@ -845,7 +822,6 @@ impl Qwen4Runtime {
                         .as_ref()
                         .expect("GDN layer state");
                     let raw_qkv = replay.raw_qkv.device_ptr();
-                    // SAFETY: tree buffers hold `MAX_TREE_NODES` rows and stay live until commit.
                     unsafe {
                         self.linear.forward_pair(
                             &self.stream,
@@ -930,7 +906,6 @@ impl Qwen4Runtime {
                     } else {
                         self.scratch.q.device_ptr()
                     };
-                    // SAFETY: tree_kv buffers hold `MAX_TREE_NODES` rows; paged KV is read-only here.
                     unsafe {
                         self.linear.forward_triple(
                             &self.stream,
@@ -1184,7 +1159,6 @@ impl Qwen4Runtime {
 
             if let Some(LayerPleWeights::LegacyProj(ple_proj)) = &self.weights.layers[layer_idx].ple
             {
-                // SAFETY: `ple_gathered` holds `n` rows and `mixer_out` holds `[n, h]`.
                 unsafe {
                     self.linear.forward(
                         &self.stream,
@@ -1291,7 +1265,6 @@ impl Qwen4Runtime {
         )?;
 
         let vocab = self.config.vocab_size;
-        // SAFETY: `final_norm` and `logits` hold `n <= MAX_TREE_NODES` rows.
         unsafe {
             if self.weights.lm_head.format == WeightFormat::Bf16 && n > 1 && h % 8 == 0 {
                 self.ops.lm_head_verify(
@@ -1391,7 +1364,6 @@ impl Qwen4Runtime {
         let bh = self.config.hyper_branches * self.config.hidden_size;
 
         if let Some(ring) = &self.spec_ring {
-            // 1. Commit accepted path into all GDN recurrent states + conv tails.
             let gdn_layers: Vec<GdnCommitLayer> = ring
                 .replay
                 .iter()
@@ -1412,14 +1384,12 @@ impl Qwen4Runtime {
                 })
                 .collect();
             if !gdn_layers.is_empty() {
-                // SAFETY: each GDN layer state is disjoint and `replay` holds the tree's updates.
                 unsafe {
                     self.ops
                         .gdn_commit_layers_tree(&self.stream, &gdn_layers, path)?;
                 }
             }
 
-            // 2. Append ONLY accepted path K/V/idx_k rows into the paged QSA KV pool.
             let mut quant_layers = Vec::new();
             let mut compress_layers = Vec::new();
             for (layer_idx, tree_kv) in ring.tree_qsa_kv.iter().enumerate() {
@@ -1434,7 +1404,6 @@ impl Qwen4Runtime {
                 let append_idx_dim = if use_compressed { 0 } else { tree_kv.idx_dim };
                 let (cold_k, cold_v, cold_ks, cold_vs, hot_vram_tokens) = kv_layer.cold_ptrs();
                 if kv_mode == 0 {
-                    // SAFETY: `tree_kv` holds the tree's rotated K, V, and idx_k rows on `self.stream`.
                     unsafe {
                         self.ops.kv_cache_append_tree(
                             &self.stream,
@@ -1515,7 +1484,6 @@ impl Qwen4Runtime {
                 }
             }
             if !quant_layers.is_empty() {
-                // SAFETY: each QSA layer targets disjoint KV buffers and `tree_kv` stays live on `self.stream`.
                 unsafe {
                     self.ops.kv_cache_append_quant_layers_tree(
                         &self.stream,
@@ -1527,7 +1495,6 @@ impl Qwen4Runtime {
                 }
             }
             if !compress_layers.is_empty() {
-                // SAFETY: each QSA layer targets disjoint compressed indexer buffers on `self.stream`.
                 unsafe {
                     self.ops.qsa_compress_idx_k_layers_tree(
                         &self.stream,
@@ -1541,7 +1508,6 @@ impl Qwen4Runtime {
                 }
             }
 
-            // 3. Commit accepted path into the official PLE dilated conv tail.
             if let Some(ple_in) = &ring.tree_ple_in
                 && let Some(tail) = &self.slots[slot].ple_conv_tail
                 && let Some((conv_kernel, dilation)) =
@@ -1555,7 +1521,6 @@ impl Qwen4Runtime {
                     })
             {
                 let state_len = conv_kernel.saturating_sub(1) * dilation;
-                // SAFETY: `tree_ple_in` holds the tree's pre-conv rows and `tail` holds `[state_len, bh]`.
                 unsafe {
                     self.ops.dilated_conv1d_commit_tree(
                         &self.stream,
@@ -1569,7 +1534,6 @@ impl Qwen4Runtime {
             }
         }
 
-        // 4. Gather and commit accepted target hidden taps into DFlash2 context KV.
         self.commit_dflash_tree(slot, base_pos, path)?;
         Ok(())
     }
@@ -1582,8 +1546,6 @@ fn valid_dflash_tree(ids: &[u32; 16], parents: &[i32; 16]) -> Result<DraftTree> 
     })
 }
 
-/// Fills `out` with up to `max_len` chronological tokens ending at `tree.tokens[node]`
-/// by walking up `tree.parents` and then pulling from committed `prefix`.
 fn fill_branch_suffix(
     prefix: &[u32],
     tree: &DraftTree,

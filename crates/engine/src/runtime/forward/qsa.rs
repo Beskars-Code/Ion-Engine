@@ -64,7 +64,6 @@ pub(super) fn run_qsa_mixer(
         .as_ref()
         .filter(|_| kv_layer.needs_staging(all_hot));
 
-    // SAFETY: QSA caches and scratch buffers are sized for `max_context` and `t <= scratch.max_tokens`.
     unsafe {
         let q_dst = if w.has_q_gate {
             scratch.q_gate_raw.device_ptr()
@@ -205,7 +204,6 @@ pub(super) fn run_qsa_mixer(
             let ikn = w.idx_k_norm.expect("checked above");
             let tail_ptr = qsa_idx_tail.expect("checked above");
             if let Some((ring, layer_idx)) = spec_idx_tail_backups {
-                // Step token-by-token so linear speculative rollback restores exact QSA tails.
                 let idx_row_bytes = indexer.head_dim as usize * 2;
                 for r in 0..t {
                     ops.qsa_compress_idx_k(

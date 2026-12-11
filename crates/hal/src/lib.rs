@@ -1,9 +1,4 @@
-//! Hardware abstraction layer: the only crate that talks to the CUDA driver.
-//!
-//! Everything above this crate sees safe owners ([`Context`], [`Stream`],
-//! [`CudaGraph`], [`MemoryBackend`]) and a probed [`DeviceProfile`]. The raw
-//! `extern "C"` declarations live in [`ffi`] and are hand-written: no CUDA
-//! wrapper crates.
+#![allow(clippy::missing_safety_doc)]
 
 mod context;
 mod cublaslt;

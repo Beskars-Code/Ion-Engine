@@ -1,8 +1,3 @@
-//! CUDA Driver API declarations (subset of `cuda.h`).
-//!
-//! Symbol names follow the exported ABI, so versioned entry points keep their
-//! `_v2` suffix (`cuMemAlloc_v2`), exactly as `cuda.h` maps them.
-
 use std::ffi::{c_char, c_int, c_uint, c_void};
 
 pub type CUresult = c_int;
@@ -18,7 +13,6 @@ pub type CUfunction = *mut c_void;
 
 pub const CUDA_SUCCESS: CUresult = 0;
 
-/// `CUdevice_attribute` values used by [`crate::DeviceProfile`].
 pub mod attr {
     use std::ffi::c_int;
     pub const MULTIPROCESSOR_COUNT: c_int = 16;

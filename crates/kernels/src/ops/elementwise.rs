@@ -1,5 +1,3 @@
-//! Elementwise, RMSNorm, HyperConnections, and activation kernel launchers.
-
 use std::ffi::c_void;
 
 use ion_hal::{DevicePtr, LaunchConfig, Stream};
@@ -88,10 +86,6 @@ pub struct DilatedConvArgs {
 }
 
 impl KernelOps {
-    /// # Safety
-    /// All [`DevicePtr`] arguments must refer to live device allocations sized
-    /// for `tokens` and `hidden` until `stream` finishes, and every token id in
-    /// `token_ids` must be in bounds of `table`.
     pub unsafe fn embed_gather(
         &self,
         stream: &Stream,
@@ -121,8 +115,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// # Safety
-    /// `x` and `residual_stream` must remain live and properly sized until `stream` finishes.
     pub unsafe fn expand_branches(
         &self,
         stream: &Stream,
@@ -152,8 +144,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// # Safety
-    /// All device pointers in `args` must remain live and sized for `rows * dim` until `stream` finishes.
     pub unsafe fn rmsnorm(&self, stream: &Stream, args: RmsNormArgs) -> Result<()> {
         let block = reduction_block(args.dim);
         let func = self.elementwise.function(c"ion_rmsnorm")?;
@@ -176,8 +166,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// # Safety
-    /// `x` must point to at least `n` live BF16 values until `stream` finishes.
     pub unsafe fn silu_inplace(&self, stream: &Stream, x: DevicePtr, n: u32) -> Result<()> {
         let func = self.elementwise.function(c"ion_silu_inplace")?;
         let (mut x_p, mut n) = (x.0, n);
@@ -194,8 +182,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// # Safety
-    /// All device pointers in `args` must remain live and properly sized until `stream` finishes.
     pub unsafe fn hyperconn_mix(&self, stream: &Stream, args: HyperConnMixArgs) -> Result<()> {
         let total = args.tokens * args.hidden;
         let func = self.elementwise.function(c"ion_hyperconn_mix")?;
@@ -218,10 +204,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Fused HyperConnections branch mix + RMSNorm (M2).
-    ///
-    /// # Safety
-    /// All device pointers in `args` must remain live and properly sized until `stream` finishes.
     pub unsafe fn rmsnorm_hyperconn_in(
         &self,
         stream: &Stream,
@@ -256,8 +238,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// # Safety
-    /// All device pointers in `args` must remain live and properly sized until `stream` finishes.
     pub unsafe fn hyperconn_add(&self, stream: &Stream, args: HyperConnAddArgs) -> Result<()> {
         let total = args.tokens * args.branches * args.hidden;
         let func = self.elementwise.function(c"ion_hyperconn_add")?;
@@ -280,8 +260,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// # Safety
-    /// `residual_stream` and `out` must remain live and properly sized until `stream` finishes.
     pub unsafe fn branch_mean(
         &self,
         stream: &Stream,
@@ -311,8 +289,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// # Safety
-    /// `a` and `b` must point to at least `n` live BF16 values until `stream` finishes.
     pub unsafe fn add_inplace(
         &self,
         stream: &Stream,
@@ -336,8 +312,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// # Safety
-    /// `gate_up` and `out` must remain live and properly sized until `stream` finishes.
     pub unsafe fn swiglu(
         &self,
         stream: &Stream,
@@ -365,8 +339,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// # Safety
-    /// All device pointers in `args` must remain live and properly sized until `stream` finishes.
     pub unsafe fn grouped_rmsnorm(&self, stream: &Stream, args: GroupedRmsNormArgs) -> Result<()> {
         if args.groups == 4 && args.group_dim == 2048 && matches!(args.tokens, 8 | 16) {
             let config = LaunchConfig {
@@ -411,12 +383,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Projects `rows` (8 or 16) rank-256 rows to four branch gates and mixes the normalized residual.
-    ///
-    /// # Safety
-    /// All pointers must be aligned to four bytes and live on the stream. The BF16
-    /// weights, input, normalized residual and output span `[8192,256]`, `[rows,256]`,
-    /// `[rows,4,2048]` and `[rows,2048]`, respectively.
     pub unsafe fn hc_upmix8_rows(
         &self,
         stream: &Stream,
@@ -453,12 +419,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Projects 8 or 16 rank-256 rows through FP8 Block-128 branch-gate weights and mixes
-    /// the normalized residual in one wave (2x lower HyperConn DRAM bandwidth).
-    ///
-    /// # Safety
-    /// `weights` holds `[8192, 256]` FP8 E4M3, `scales` holds `[64, 2]` FP32, and the BF16
-    /// input/normalized/output buffers span `[rows, 256]`, `[rows, 4, 2048]`, and `[rows, 2048]`.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn hc_upmix_fp8_rows(
         &self,
@@ -497,10 +457,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Projects eight rank-256 rows to four branch gates and mixes the normalized residual.
-    ///
-    /// # Safety
-    /// Same requirements as `hc_upmix8_rows` for `rows = 8`.
     pub unsafe fn hc_upmix8(
         &self,
         stream: &Stream,
@@ -512,10 +468,6 @@ impl KernelOps {
         unsafe { self.hc_upmix8_rows(stream, weights, input, normalized, output, 8) }
     }
 
-    /// Read-only tree dilated causal Conv1D + SiLU (`M <= 16`).
-    ///
-    /// # Safety
-    /// `ple_anc` must point to `[16][4]` i32 entries; other pointers match `dilated_conv1d_silu`.
     pub unsafe fn dilated_conv1d_silu_tree(
         &self,
         stream: &Stream,
@@ -552,10 +504,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Commits the accepted tree path into the PLE dilated conv tail.
-    ///
-    /// # Safety
-    /// `x_in` holds the tree's `ple_conv_in` rows and `conv_tail` holds `[state_len, channels]` BF16.
     pub unsafe fn dilated_conv1d_commit_tree(
         &self,
         stream: &Stream,
@@ -588,10 +536,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Gathers `path.len` BF16 rows of width `row_elems` indexed by `path.nodes`.
-    ///
-    /// # Safety
-    /// `src` and `dst` must be non-overlapping and live until `stream` completes.
     pub unsafe fn gather_rows_bf16(
         &self,
         stream: &Stream,
@@ -620,8 +564,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// # Safety
-    /// `x` must point to at least `n` live BF16 values until `stream` finishes.
     pub unsafe fn silu_scale_inplace(
         &self,
         stream: &Stream,
@@ -645,8 +587,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// # Safety
-    /// All device pointers in `args` must remain live and properly sized until `stream` finishes.
     pub unsafe fn gated_residual_mix(
         &self,
         stream: &Stream,
@@ -673,8 +613,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// # Safety
-    /// All device pointers in `args` must remain live and properly sized until `stream` finishes.
     pub unsafe fn gated_residual_inject(
         &self,
         stream: &Stream,
@@ -717,11 +655,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Fused 4-branch, 2048-hidden gated residual inject + next grouped RMSNorm.
-    ///
-    /// # Safety
-    /// All pointers must be 16-byte aligned and sized for `[tokens, 4, 2048]` (`stream`, `output`),
-    /// `[tokens, 2048]` (`y`), `[tokens, 4]` (`inject_logits`), and `[4, 2048]` (`norm_weight`).
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn hc_inject_norm2048(
         &self,
@@ -759,8 +692,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// # Safety
-    /// All device pointers must remain live and properly sized until `stream` finishes.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn split_q_gate(
         &self,
@@ -793,8 +724,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// # Safety
-    /// `x` and `gate` must point to at least `n` live BF16 values until `stream` finishes.
     pub unsafe fn mul_sigmoid_inplace(
         &self,
         stream: &Stream,
@@ -818,8 +747,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// # Safety
-    /// All device pointers in `args` must remain live and properly sized until `stream` finishes.
     pub unsafe fn ple_gated_value(&self, stream: &Stream, args: PleGatedValueArgs) -> Result<()> {
         let block = reduction_block(args.hidden);
         let func = self.elementwise.function(c"ion_ple_gated_value")?;
@@ -848,8 +775,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// # Safety
-    /// All device pointers in `args` must remain live and properly sized until `stream` finishes.
     pub unsafe fn dilated_conv1d_silu(&self, stream: &Stream, args: DilatedConvArgs) -> Result<()> {
         let func = self.elementwise.function(c"ion_dilated_conv1d_silu")?;
         let (mut x_p, mut w_p, mut tail_p, mut out_p) =
@@ -875,8 +800,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// # Safety
-    /// `dst` and `vec` must remain live and properly sized until `stream` finishes.
     pub unsafe fn broadcast_add(
         &self,
         stream: &Stream,

@@ -1,9 +1,3 @@
-//! Host-side FP8 E4M3fn scalar decoding (used by host-side FP8 PLE mmap gathering).
-
-/// Decodes one OCP / PyTorch `float8_e4m3fn` byte to FP32.
-///
-/// Format: 1 sign bit, 4 exponent bits (bias 7), 3 mantissa bits, no infinities;
-/// `0x7F` and `0xFF` are NaN, max finite magnitude is `448.0`.
 #[inline]
 pub fn fp8_e4m3fn_to_f32(bits: u8) -> f32 {
     let sign = (bits >> 7) & 1;
