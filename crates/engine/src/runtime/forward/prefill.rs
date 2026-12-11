@@ -4,7 +4,7 @@ use ion_hal::{CudaGraph, GraphCapture};
 use ion_model::MixerSpec;
 
 use super::super::dflash::{Dflash, WINDOW};
-use super::capture::{MoeCaptureCallback, capture_bf16};
+use super::capture::{CalibrationCapture, capture_bf16, capture_dense_input};
 use super::hyperconn::run_final_norm_rows;
 use super::{CapturedTensor, Qwen4Runtime};
 
@@ -159,7 +159,7 @@ impl Qwen4Runtime {
         slot: usize,
         tokens: &[u32],
         capture: Option<&mut Vec<CapturedTensor>>,
-        moe_capture: Option<MoeCaptureCallback<'_>>,
+        calibration: Option<&mut CalibrationCapture<'_>>,
     ) -> Result<()> {
         let output = if capture.is_some() {
             PrefillOutput::AllLogits
@@ -175,7 +175,7 @@ impl Qwen4Runtime {
                 replay_layers: false,
             },
             capture,
-            moe_capture,
+            calibration,
         )
     }
 
@@ -196,7 +196,7 @@ impl Qwen4Runtime {
         rows: usize,
         start_pos: usize,
         capture: &mut Option<&mut Vec<CapturedTensor>>,
-        moe_capture: &mut Option<MoeCaptureCallback<'_>>,
+        calibration: &mut Option<&mut CalibrationCapture<'_>>,
     ) -> Result<()> {
         let all_hot = self.slots[slot].all_kv_hot(start_pos + rows);
         for layer in layers {
@@ -214,10 +214,7 @@ impl Qwen4Runtime {
                 all_hot,
                 self.expert_cache.as_ref(),
                 capture.as_deref_mut(),
-                match moe_capture.as_mut() {
-                    Some(f) => Some(&mut **f),
-                    None => None,
-                },
+                calibration.as_deref_mut(),
             )?;
             if is_ple_layer && let Some(ring) = &mut self.ple_ring {
                 ring.ple_consumed.record(&self.stream)?;
@@ -298,7 +295,7 @@ impl Qwen4Runtime {
         tokens: &[u32],
         chunk: PrefillChunk,
         mut capture: Option<&mut Vec<CapturedTensor>>,
-        mut moe_capture: Option<MoeCaptureCallback<'_>>,
+        mut calibration: Option<&mut CalibrationCapture<'_>>,
     ) -> Result<()> {
         let PrefillChunk {
             output,
@@ -358,7 +355,7 @@ impl Qwen4Runtime {
         if let Some(draft) = &mut self.dflash {
             draft.prefill_skip = draft_skip;
         }
-        let layers_result = if replay_layers {
+        let layers_result = if replay_layers && capture.is_none() && calibration.is_none() {
             self.record_prefill_graphs(t, start_pos)
         } else {
             self.record_prefill_layers(
@@ -367,7 +364,7 @@ impl Qwen4Runtime {
                 t,
                 start_pos,
                 &mut capture,
-                &mut moe_capture,
+                &mut calibration,
             )
         };
         if let Some(draft) = &mut self.dflash {
@@ -396,15 +393,23 @@ impl Qwen4Runtime {
                 t - norm_rows..t,
             )?;
         }
-        if let Some(sink) = moe_capture {
-            let fn_bytes_len = t * h as usize * 2;
-            let mut fn_buf = vec![0u8; fn_bytes_len];
-            self.scratch
-                .final_norm
-                .subregion(0, fn_bytes_len)?
-                .read_to_host_on_stream(&mut fn_buf, &self.stream)?;
-            self.stream.synchronize()?;
-            sink(self.config.layers.len(), &fn_buf, &[], &[])?;
+        match calibration {
+            Some(CalibrationCapture::Moe(sink)) => {
+                let mut fn_buf = vec![0u8; t * h as usize * 2];
+                self.scratch
+                    .final_norm
+                    .read_to_host_on_stream(&mut fn_buf, &self.stream)?;
+                sink(self.config.layers.len(), &fn_buf, &[], &[])?;
+            }
+            Some(CalibrationCapture::Dense(sink)) => capture_dense_input(
+                &self.stream,
+                &self.scratch.final_norm,
+                "lm_head",
+                t,
+                h as usize,
+                sink,
+            )?,
+            None => {}
         }
         if let Some(sink) = capture.as_deref_mut() {
             capture_bf16(

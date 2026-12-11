@@ -1,6 +1,6 @@
 use std::slice::{from_raw_parts, from_raw_parts_mut};
 
-use super::{SCALE_COUNT, Scales, WIDTH, Weights};
+use super::{SCALE_COUNT, Scales, WIDTH};
 
 const W2: [Palette<2>; 2] = [
     Palette::new([1.0, 3.0], [0, 1], 2, 0.49),
@@ -10,6 +10,13 @@ const W3: [Palette<4>; 2] = [
     Palette::new([0.5, 1.5, 3.0, 6.0], [0, 1, 2, 3], 4, 0.44),
     Palette::new([0.5, 2.0, 4.0, 6.0], [0, 2, 1, 3], 4, 0.35),
 ];
+const NVFP4_GROUP: usize = 16;
+const NVFP4: [Palette<8>; 1] = [Palette::new(
+    [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0],
+    [0, 1, 2, 3, 4, 5, 6, 7],
+    8,
+    0.43,
+)];
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn rotate_gptq_rows(
@@ -76,13 +83,7 @@ impl<const N: usize> Palette<N> {
         )
     }
 
-    fn fit(
-        &self,
-        values: &Weights,
-        importance: &Weights,
-        rms: f32,
-        scales: &Scales,
-    ) -> (f32, usize) {
+    fn fit(&self, values: &[f32], importance: &[f32], rms: f32, scales: &Scales) -> (f32, usize) {
         let mut scale = (self.rms_scale * rms).max(f32::MIN_POSITIVE);
         for _ in 0..3 {
             let mut xy = 0.0;
@@ -91,6 +92,9 @@ impl<const N: usize> Palette<N> {
                 let level = self.magnitudes[self.bin(value, scale)];
                 xy += weight * level * value;
                 yy += weight * level * level;
+            }
+            if yy == 0.0 {
+                break;
             }
             scale = xy / yy;
         }
@@ -105,7 +109,7 @@ impl<const N: usize> Palette<N> {
             .unwrap()
     }
 
-    fn loss(&self, values: &Weights, importance: &Weights, scale: f32) -> f32 {
+    fn loss(&self, values: &[f32], importance: &[f32], scale: f32) -> f32 {
         values
             .iter()
             .zip(importance)
@@ -117,36 +121,37 @@ impl<const N: usize> Palette<N> {
     }
 }
 
-struct Feedback<'a> {
+struct Feedback<'a, const GROUP: usize> {
     factor: &'a [f32],
-    importance: &'a [Weights],
+    importance: &'a [[f32; GROUP]],
     block: usize,
     scales: &'a Scales,
 }
 
-impl Feedback<'_> {
-    fn encode_group<const N: usize>(
+impl<const GROUP: usize> Feedback<'_, GROUP> {
+    fn encode_group<const N: usize, const PALETTES: usize>(
         &self,
-        palettes: &[Palette<N>; 2],
+        palettes: &[Palette<N>; PALETTES],
         start: usize,
         row: &mut [f32],
         error: &mut [f32],
         codes: &mut [u8],
     ) -> u8 {
-        let values: Weights = std::array::from_fn(|i| row[start + i].abs());
-        let importance = &self.importance[start / WIDTH];
+        let values: [f32; GROUP] = std::array::from_fn(|i| row[start + i].abs());
+        let importance = &self.importance[start / GROUP];
         let energy: f32 = values
             .iter()
             .zip(importance)
             .map(|(&v, &w)| w * v * v)
             .sum();
         let rms = (energy / importance.iter().sum::<f32>()).sqrt();
-        let [a, b] = palettes
-            .each_ref()
-            .map(|p| p.fit(&values, importance, rms, self.scales));
-        let side = usize::from(b.0 < a.0);
-        let scale = [a.1, b.1][side];
-        for column in start..start + WIDTH {
+        let (side, (_, scale)) = palettes
+            .iter()
+            .enumerate()
+            .map(|(side, p)| (side, p.fit(&values, importance, rms, self.scales)))
+            .reduce(|best, fit| if fit.1.0 < best.1.0 { fit } else { best })
+            .unwrap();
+        for column in start..start + GROUP {
             let factor = &self.factor[column * self.block + column..(column + 1) * self.block];
             let (value, code) = palettes[side].quantize(row[column], self.scales[scale]);
             let delta = (row[column] - value) / factor[0];
@@ -159,6 +164,17 @@ impl Feedback<'_> {
         }
         (scale | (side << 7)) as u8
     }
+}
+
+fn group_importance<const GROUP: usize>(factor: &[f32], block: usize) -> Vec<[f32; GROUP]> {
+    (0..block / GROUP)
+        .map(|group| {
+            std::array::from_fn(|i| {
+                let column = group * GROUP + i;
+                factor[column * block + column].recip().powi(2)
+            })
+        })
+        .collect()
 }
 
 #[unsafe(no_mangle)]
@@ -180,14 +196,7 @@ unsafe extern "C" fn encode_gptq_block(
     let errors = unsafe { from_raw_parts_mut(errors, rows * block) };
     let codes = unsafe { from_raw_parts_mut(codes, rows * block) };
     let flags = unsafe { from_raw_parts_mut(flags, rows * groups) };
-    let importance: Vec<Weights> = (0..groups)
-        .map(|group| {
-            std::array::from_fn(|i| {
-                let column = group * WIDTH + i;
-                factor[column * block + column].recip().powi(2)
-            })
-        })
-        .collect();
+    let importance = group_importance::<WIDTH>(factor, block);
     let scales = unsafe { from_raw_parts(scales, rows) };
     for (i, row) in weights.chunks_exact_mut(block).enumerate() {
         let feedback = Feedback {
@@ -206,6 +215,41 @@ unsafe extern "C" fn encode_gptq_block(
             } else {
                 feedback.encode_group(&W2, start, row, error, codes)
             };
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn encode_nvfp4_gptq_block(
+    weights: *mut f32,
+    rows: usize,
+    block: usize,
+    factor: *const f32,
+    scales: *const Scales,
+    errors: *mut f32,
+    codes: *mut u8,
+    flags: *mut u8,
+) {
+    let groups = block / NVFP4_GROUP;
+    let weights = unsafe { from_raw_parts_mut(weights, rows * block) };
+    let factor = unsafe { from_raw_parts(factor, block * block) };
+    let scales = unsafe { &*scales };
+    let errors = unsafe { from_raw_parts_mut(errors, rows * block) };
+    let codes = unsafe { from_raw_parts_mut(codes, rows * block) };
+    let flags = unsafe { from_raw_parts_mut(flags, rows * groups) };
+    let importance = group_importance::<NVFP4_GROUP>(factor, block);
+    let feedback = Feedback {
+        factor,
+        importance: &importance,
+        block,
+        scales,
+    };
+    for (i, row) in weights.chunks_exact_mut(block).enumerate() {
+        let error = &mut errors[i * block..][..block];
+        let codes = &mut codes[i * block..][..block];
+        for group in 0..groups {
+            flags[i * groups + group] =
+                feedback.encode_group(&NVFP4, group * NVFP4_GROUP, row, error, codes);
         }
     }
 }

@@ -3,7 +3,7 @@ use ion_model::{FfnSpec, MixerSpec};
 
 use super::super::expert_cache::TieredExpertCache;
 use super::super::weights::{LayerPleWeights, MixerWeights};
-use super::capture::{MoeCaptureCallback, capture_bf16};
+use super::capture::{CalibrationCapture, capture_bf16, capture_dense_input};
 use super::gdn::run_gdn_mixer;
 use super::hyperconn::{
     run_hyperconn_in, run_hyperconn_in_from_normed, run_hyperconn_out, run_hyperconn_out_and_norm,
@@ -28,7 +28,7 @@ impl Qwen4Runtime {
         all_hot: bool,
         expert_cache: Option<&TieredExpertCache>,
         mut capture: Option<&mut Vec<CapturedTensor>>,
-        moe_capture: Option<MoeCaptureCallback<'_>>,
+        mut calibration: Option<&mut CalibrationCapture<'_>>,
     ) -> Result<()> {
         let t_u32 = t as u32;
         let h = self.config.hidden_size;
@@ -78,8 +78,18 @@ impl Qwen4Runtime {
             t,
         )?;
         self.capture_dflash(layer_idx, t)?;
+        if let Some(CalibrationCapture::Dense(sink)) = calibration.as_deref_mut() {
+            capture_dense_input(
+                &self.stream,
+                &self.scratch.x_norm,
+                &format!("layer-{layer_idx}-mixer-in"),
+                t,
+                h as usize,
+                sink,
+            )?;
+        }
 
-        match (
+        let (mixer_out_input, mixer_out_width) = match (
             &self.config.layers[layer_idx].mixer,
             &self.weights.layers[layer_idx].mixer,
         ) {
@@ -112,6 +122,7 @@ impl Qwen4Runtime {
                     self.config.rms_norm_eps,
                     *sigmoid_gate,
                 )?;
+                (&self.scratch.gdn_out, w.out_proj.in_features)
             }
             (
                 MixerSpec::SparseAttention {
@@ -151,8 +162,19 @@ impl Qwen4Runtime {
                     self.config.rms_norm_eps,
                     self.config.rope_theta as f32,
                 )?;
+                (&self.scratch.attn_out, w.o_proj.in_features)
             }
             _ => unreachable!("mixer weights always match layer spec"),
+        };
+        if let Some(CalibrationCapture::Dense(sink)) = calibration.as_deref_mut() {
+            capture_dense_input(
+                &self.stream,
+                mixer_out_input,
+                &format!("layer-{layer_idx}-mixer-out"),
+                t,
+                mixer_out_width,
+                sink,
+            )?;
         }
 
         if let Some(LayerPleWeights::LegacyProj(ple_proj)) = &self.weights.layers[layer_idx].ple {
@@ -240,20 +262,43 @@ impl Qwen4Runtime {
             false,
             self.routing_policy,
         )?;
-        if let Some(sink) = moe_capture {
-            let mut x_raw = vec![0u8; t * h as usize * 2];
-            let mut ids_raw = vec![0u8; t * active_experts as usize * 4];
-            let mut w_raw = vec![0u8; t * active_experts as usize * 4];
-            self.scratch
-                .x_norm
-                .read_to_host_on_stream(&mut x_raw, &self.stream)?;
-            self.scratch
-                .topk_ids
-                .read_to_host_on_stream(&mut ids_raw, &self.stream)?;
-            self.scratch
-                .topk_weights
-                .read_to_host_on_stream(&mut w_raw, &self.stream)?;
-            sink(layer_idx, &x_raw, &ids_raw, &w_raw)?;
+        match calibration {
+            Some(CalibrationCapture::Moe(sink)) => {
+                let mut x_raw = vec![0u8; t * h as usize * 2];
+                let mut ids_raw = vec![0u8; t * active_experts as usize * 4];
+                let mut w_raw = vec![0u8; t * active_experts as usize * 4];
+                self.scratch
+                    .x_norm
+                    .read_to_host_on_stream(&mut x_raw, &self.stream)?;
+                self.scratch
+                    .topk_ids
+                    .read_to_host_on_stream(&mut ids_raw, &self.stream)?;
+                self.scratch
+                    .topk_weights
+                    .read_to_host_on_stream(&mut w_raw, &self.stream)?;
+                sink(layer_idx, &x_raw, &ids_raw, &w_raw)?;
+            }
+            Some(CalibrationCapture::Dense(sink))
+                if self.weights.layers[layer_idx].moe.shared.is_some() =>
+            {
+                capture_dense_input(
+                    &self.stream,
+                    &self.scratch.x_norm,
+                    &format!("layer-{layer_idx}-shared-in"),
+                    t,
+                    h as usize,
+                    sink,
+                )?;
+                capture_dense_input(
+                    &self.stream,
+                    &self.scratch.shared_act,
+                    &format!("layer-{layer_idx}-shared-down"),
+                    t,
+                    shared_intermediate as usize,
+                    sink,
+                )?;
+            }
+            _ => {}
         }
 
         run_hyperconn_out(

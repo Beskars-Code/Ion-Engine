@@ -12,6 +12,26 @@ use crate::error::Result;
 pub(super) type MoeCaptureCallback<'a> =
     &'a mut dyn FnMut(usize, &[u8], &[u8], &[u8]) -> Result<()>;
 
+pub(super) type DenseCaptureCallback<'a> = &'a mut dyn FnMut(&str, &[u8]) -> Result<()>;
+
+pub(super) enum CalibrationCapture<'a> {
+    Moe(MoeCaptureCallback<'a>),
+    Dense(DenseCaptureCallback<'a>),
+}
+
+pub(super) fn capture_dense_input(
+    stream: &Stream,
+    region: &Region,
+    name: &str,
+    rows: usize,
+    cols: usize,
+    sink: &mut DenseCaptureCallback<'_>,
+) -> Result<()> {
+    let mut raw = vec![0u8; rows * cols * 2];
+    region.read_to_host_on_stream(&mut raw, stream)?;
+    sink(name, &raw)
+}
+
 pub(super) fn capture_bf16(
     stream: &Stream,
     region: &Region,
@@ -36,12 +56,28 @@ impl Qwen4Runtime {
         tokens: &[u32],
         mut sink: impl FnMut(usize, &[u8], &[u8], &[u8]) -> Result<()>,
     ) -> Result<()> {
+        self.forward_capture_calibration(tokens, &mut CalibrationCapture::Moe(&mut sink))
+    }
+
+    pub fn forward_capture_dense_inputs(
+        &mut self,
+        tokens: &[u32],
+        mut sink: impl FnMut(&str, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        self.forward_capture_calibration(tokens, &mut CalibrationCapture::Dense(&mut sink))
+    }
+
+    fn forward_capture_calibration(
+        &mut self,
+        tokens: &[u32],
+        capture: &mut CalibrationCapture<'_>,
+    ) -> Result<()> {
         if tokens.is_empty() {
             return Ok(());
         }
         self.validate_input_tokens_slot(0, tokens)?;
         for chunk in tokens.chunks(self.scratch.max_tokens) {
-            self.forward_chunk_slot(0, chunk, None, Some(&mut sink))?;
+            self.forward_chunk_slot(0, chunk, None, Some(capture))?;
         }
         Ok(())
     }

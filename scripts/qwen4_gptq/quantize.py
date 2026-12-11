@@ -106,6 +106,10 @@ class Encoder:
         pointer = ctypes.c_void_p
         self.encode_block.argtypes = [pointer, ctypes.c_size_t, ctypes.c_size_t] + [pointer] * 6
         self.encode_block.restype = None
+        self.encode_nvfp4_block = getattr(self.library, "encode_nvfp4_gptq_block", None)
+        if self.encode_nvfp4_block is not None:
+            self.encode_nvfp4_block.argtypes = [pointer, ctypes.c_size_t, ctypes.c_size_t] + [pointer] * 5
+            self.encode_nvfp4_block.restype = None
         self.rotate_rows = self.library.rotate_gptq_rows
         self.rotate_rows.argtypes = [pointer, ctypes.c_size_t, ctypes.c_size_t, pointer]
         self.rotate_rows.restype = None
@@ -121,26 +125,31 @@ class Encoder:
 
     def quantize(self, weights, bits, factor, bank_scales):
         rows, width = weights.shape
+        group_size = 16 if bits is None else 64
         work = weights.copy()
         output = np.empty_like(weights)
         codes = np.empty((rows, width), np.uint8)
-        flags = np.empty((rows, width // 64), np.uint8)
+        flags = np.empty((rows, width // group_size), np.uint8)
         for start in range(0, width, 128):
             end = min(start + 128, width)
             block = np.ascontiguousarray(work[:, start:end])
             subfactor = np.ascontiguousarray(factor[start:end, start:end])
             error = np.empty_like(block)
             subcodes = np.empty(block.shape, np.uint8)
-            subflags = np.empty((rows, (end - start) // 64), np.uint8)
-            bits_block = np.ascontiguousarray(bits[:, start // 64:end // 64], dtype=np.uint8)
-            self.encode_block(block.ctypes.data, rows, end - start, bits_block.ctypes.data,
-                              subfactor.ctypes.data, bank_scales.ctypes.data, error.ctypes.data,
-                              subcodes.ctypes.data, subflags.ctypes.data)
+            first_group, end_group = start // group_size, end // group_size
+            subflags = np.empty((rows, end_group - first_group), np.uint8)
+            buffers = (subfactor.ctypes.data, bank_scales.ctypes.data, error.ctypes.data,
+                       subcodes.ctypes.data, subflags.ctypes.data)
+            if bits is None:
+                self.encode_nvfp4_block(block.ctypes.data, rows, end - start, *buffers)
+            else:
+                bits_block = np.ascontiguousarray(bits[:, first_group:end_group], dtype=np.uint8)
+                self.encode_block(block.ctypes.data, rows, end - start, bits_block.ctypes.data, *buffers)
             if end < width:
                 work[:, end:] -= error @ factor[start:end, end:]
             output[:, start:end] = block
             codes[:, start:end] = subcodes
-            flags[:, start // 64:end // 64] = subflags
+            flags[:, first_group:end_group] = subflags
         return output, codes, flags
 
     def expert(self, i, inputs):
