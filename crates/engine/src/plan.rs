@@ -4,10 +4,13 @@ use ion_model::arch::RoutedLayerFormat;
 use ion_model::{ModelConfig, WeightClass, WeightInventory};
 
 use crate::error::{EngineError, Result};
-use crate::runtime::EXPERT_SLOT_ALIGNMENT;
 use crate::runtime::state::{KvResidency, StateMemoryLayout, config_supports_compressed_indexer};
+use crate::runtime::{EXPERT_SLOT_ALIGNMENT, planned_activation_scratch};
 
 const GIB: u64 = 1 << 30;
+const DEFAULT_ACTIVATION_RESERVE: u64 = 3 * GIB / 2;
+const DFLASH_LINEAR_WORKSPACE_ALLOWANCE: u64 = 128 << 20;
+const DFLASH_VRAM_SAFETY_MARGIN: u64 = 512 << 20;
 pub const MAX_SPECULATION_DEPTH: u32 = 63;
 
 pub struct PlannerInput<'a> {
@@ -123,7 +126,7 @@ pub struct HardwarePlanner {
 impl Default for HardwarePlanner {
     fn default() -> Self {
         Self {
-            activation_reserve_bytes: 3 * GIB / 2,
+            activation_reserve_bytes: DEFAULT_ACTIVATION_RESERVE,
         }
     }
 }
@@ -373,7 +376,19 @@ impl HardwarePlanner {
                 let avail_vram = input
                     .vram_budget_bytes
                     .map_or(device.vram_bytes, |cap| cap.min(device.vram_bytes));
-                let reserve = if input.vram_budget_bytes.is_some() {
+                let reserve = if input.vram_budget_bytes.is_none()
+                    && dflash_bytes > 0
+                    && self.activation_reserve_bytes == DEFAULT_ACTIVATION_RESERVE
+                {
+                    let context = input.context_tokens.min(input.model.max_context).max(1) as usize;
+                    planned_activation_scratch(
+                        input.model,
+                        state_mem.max_batch,
+                        context,
+                        kv_precision,
+                    ) + DFLASH_LINEAR_WORKSPACE_ALLOWANCE
+                        + DFLASH_VRAM_SAFETY_MARGIN
+                } else if input.vram_budget_bytes.is_some() {
                     self.activation_reserve_bytes
                         .min(640 << 20)
                         .min(avail_vram / 4)
@@ -402,9 +417,7 @@ impl HardwarePlanner {
                     let live_free = device
                         .free_vram_bytes
                         .map_or(avail_vram, |free| free.min(avail_vram));
-                    live_free
-                        .saturating_sub(self.activation_reserve_bytes)
-                        .min(avail_vram.saturating_sub(reserve))
+                    live_free.saturating_sub(reserve)
                 };
                 let pinned_residency = if cap == total_experts {
                     let kv_extra = live_kv_ceiling

@@ -25,8 +25,17 @@ pub struct QsaKvStage {
     pub max_unique_blocks: u32,
 }
 
-impl QsaKvStage {
-    pub fn new(config: &ModelConfig, kv_precision: KvPrecision) -> Result<Option<Self>> {
+struct QsaStageLayout {
+    max_unique_blocks: usize,
+    hash_cap: usize,
+    kv_bytes: usize,
+    sc_bytes: usize,
+    block_map_bytes: usize,
+    capacity: usize,
+}
+
+impl QsaStageLayout {
+    fn new(config: &ModelConfig, kv_precision: KvPrecision) -> Option<Self> {
         let mut max_kv_heads = 0usize;
         let mut max_head_dim = 0usize;
         let mut max_topk = 0usize;
@@ -46,7 +55,7 @@ impl QsaKvStage {
             }
         }
         if max_kv_heads == 0 || max_head_dim == 0 || max_topk == 0 {
-            return Ok(None);
+            return None;
         }
         let max_unique_blocks = QSA_STAGE_ROWS * max_topk;
         let hash_cap = (max_unique_blocks * 2).next_power_of_two().max(1024);
@@ -67,7 +76,34 @@ impl QsaKvStage {
             + 2 * hash_bytes.max(ALIGN).div_ceil(ALIGN) * ALIGN
             + (blk_bytes.max(ALIGN).div_ceil(ALIGN) + block_map_bytes.div_ceil(ALIGN)) * ALIGN
             + 8 * ALIGN;
-        let mut arena = DiscreteVramArena::new(cap)?;
+
+        Some(Self {
+            max_unique_blocks,
+            hash_cap,
+            kv_bytes,
+            sc_bytes,
+            block_map_bytes,
+            capacity: cap,
+        })
+    }
+}
+
+impl QsaKvStage {
+    pub fn new(config: &ModelConfig, kv_precision: KvPrecision) -> Result<Option<Self>> {
+        let Some(QsaStageLayout {
+            max_unique_blocks,
+            hash_cap,
+            kv_bytes,
+            sc_bytes,
+            block_map_bytes,
+            capacity,
+        }) = QsaStageLayout::new(config, kv_precision)
+        else {
+            return Ok(None);
+        };
+        let hash_bytes = hash_cap * 4;
+        let blk_bytes = max_unique_blocks * 4;
+        let mut arena = DiscreteVramArena::new(capacity)?;
         let mut take =
             |bytes: usize| -> Result<Region> { Ok(arena.reserve(bytes.max(ALIGN), ALIGN)?) };
         let k = take(kv_bytes)?;
@@ -304,20 +340,16 @@ pub struct ForwardScratch {
 }
 
 impl ForwardScratch {
-    pub fn new(
+    fn buffer_sizes(
         config: &ModelConfig,
-        max_tokens: usize,
-        max_context: usize,
+        d: &ScratchDims,
+        t: usize,
         logits_rows: usize,
-        stage_kv_precision: Option<KvPrecision>,
-    ) -> Result<Self> {
-        let t = max_tokens.max(1);
-        let d = ScratchDims::from_config(config, max_context);
-
+    ) -> [usize; 65] {
         let w3_workspace = config
             .w3_routed_residual_verify()
             .map_or(0, |res| ion_kernels::ops::w3_workspace_bytes(t, res));
-        let sizes = [
+        [
             t * 4,
             4,
             t * d.h * 2,
@@ -383,12 +415,42 @@ impl ForwardScratch {
             4,
             size_of::<ion_kernels::ops::TreeVerifyMeta>(),
             8,
-        ];
-        let capacity: usize = sizes
+        ]
+    }
+
+    fn buffer_capacity(sizes: &[usize]) -> usize {
+        sizes
             .iter()
             .map(|&s| s.max(ALIGN).div_ceil(ALIGN) * ALIGN)
             .sum::<usize>()
-            + 16 * ALIGN;
+            + 16 * ALIGN
+    }
+
+    pub(super) fn planned_capacity(
+        config: &ModelConfig,
+        max_tokens: usize,
+        max_context: usize,
+        logits_rows: usize,
+        stage_kv_precision: KvPrecision,
+    ) -> usize {
+        let dims = ScratchDims::from_config(config, max_context);
+        let sizes = Self::buffer_sizes(config, &dims, max_tokens.max(1), logits_rows);
+        Self::buffer_capacity(&sizes)
+            + QsaStageLayout::new(config, stage_kv_precision).map_or(0, |stage| stage.capacity)
+    }
+
+    pub fn new(
+        config: &ModelConfig,
+        max_tokens: usize,
+        max_context: usize,
+        logits_rows: usize,
+        stage_kv_precision: Option<KvPrecision>,
+    ) -> Result<Self> {
+        let t = max_tokens.max(1);
+        let d = ScratchDims::from_config(config, max_context);
+
+        let sizes = Self::buffer_sizes(config, &d, t, logits_rows);
+        let capacity = Self::buffer_capacity(&sizes);
         let mut arena = DiscreteVramArena::new(capacity)?;
         let mut take =
             |bytes: usize| -> Result<Region> { Ok(arena.reserve(bytes.max(ALIGN), ALIGN)?) };

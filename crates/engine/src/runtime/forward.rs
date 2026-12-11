@@ -52,6 +52,21 @@ const PLE_ALIGN: usize = 256;
 const MAX_VERIFY_TOKENS: usize = 64;
 const _: () = assert!(MAX_VERIFY_TOKENS * size_of::<u32>() <= PLE_ALIGN);
 
+fn scratch_shape(max_batch: usize, max_context: usize) -> (usize, usize) {
+    let rows = DEFAULT_SCRATCH_CHUNK.max(max_batch).min(max_context);
+    (rows, max_batch.max(MAX_VERIFY_TOKENS).min(rows))
+}
+
+pub(crate) fn planned_activation_scratch(
+    config: &ion_model::ModelConfig,
+    max_batch: usize,
+    max_context: usize,
+    kv_precision: crate::plan::KvPrecision,
+) -> u64 {
+    let (rows, logits_rows) = scratch_shape(max_batch, max_context);
+    ForwardScratch::planned_capacity(config, rows, max_context, logits_rows, kv_precision) as u64
+}
+
 struct DecodeInputStaging {
     arena: TieredHostOffload,
     tok_pinned: Region,
@@ -306,8 +321,7 @@ impl Qwen4Runtime {
         }
         let linear = LinearDispatcher::new(config.dense_fp4_residual_m8)?;
         let stream = Stream::new()?;
-        let scratch_tokens = DEFAULT_SCRATCH_CHUNK.max(max_batch).min(max_context);
-        let logits_rows = max_batch.max(MAX_VERIFY_TOKENS).min(scratch_tokens);
+        let (scratch_tokens, logits_rows) = scratch_shape(max_batch, max_context);
         let stage_kv_precision = plan
             .kv_residency
             .has_pinned_kv()
