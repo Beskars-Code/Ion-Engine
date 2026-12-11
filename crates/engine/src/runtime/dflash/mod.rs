@@ -25,7 +25,7 @@ const DRAFT: usize = BLOCK - 1;
 const LAYERS: usize = 5;
 const RANK: usize = 256;
 const VOCAB: usize = 248320;
-const WINDOW: usize = 2048;
+pub(super) const WINDOW: usize = 2048;
 const MAX_POSITION: usize = 1 << 20;
 const COMMIT_ROWS: usize = 128;
 const KV_PLANE: usize = WINDOW * KV * size_of::<u16>();
@@ -129,6 +129,14 @@ pub(super) struct Dflash {
 }
 
 impl Dflash {
+    pub(super) fn prefill_skip(rows: usize, discarded: usize) -> usize {
+        if discarded >= rows {
+            return rows;
+        }
+        let first = rows.saturating_sub(WINDOW);
+        first + discarded.saturating_sub(first) / COMMIT_ROWS * COMMIT_ROWS
+    }
+
     pub fn load(spec: &str, max_context: usize, slots: usize) -> Result<Self> {
         let workspace = workspace_bytes(max_context, slots)?;
         let (index, format) = checkpoint(spec)?;

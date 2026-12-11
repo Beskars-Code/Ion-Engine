@@ -5,6 +5,8 @@ use super::{CapturedTensor, Qwen4Runtime};
 use crate::error::{EngineError, Result};
 use crate::scheduler::{SamplingParams, SequenceId};
 
+use super::super::dflash::{Dflash, WINDOW};
+
 enum PrefillOutput {
     State,
     LastLogits,
@@ -47,12 +49,29 @@ impl Qwen4Runtime {
             return Ok(());
         }
         self.validate_input_tokens_slot(slot, tokens)?;
-        let mut chunks = tokens.chunks(self.scratch.max_tokens);
+        let chunk_size = self.scratch.max_tokens;
+        let discard = tokens.len().saturating_sub(WINDOW);
+        let draft_skip = |rows, offset| Dflash::prefill_skip(rows, discard.saturating_sub(offset));
+        let mut chunks = tokens.chunks(chunk_size);
         let last = chunks.next_back().expect("nonempty tokens");
-        for chunk in chunks {
-            self.forward_prefill_chunk(slot, chunk, PrefillOutput::State, None, None)?;
+        for (index, chunk) in chunks.enumerate() {
+            self.forward_prefill_chunk(
+                slot,
+                chunk,
+                PrefillOutput::State,
+                draft_skip(chunk.len(), index * chunk_size),
+                None,
+                None,
+            )?;
         }
-        self.forward_prefill_chunk(slot, last, last_output, None, None)
+        self.forward_prefill_chunk(
+            slot,
+            last,
+            last_output,
+            draft_skip(last.len(), tokens.len() - last.len()),
+            None,
+            None,
+        )
     }
 
     pub fn prefill_and_sample(&mut self, prompt: &[u32], params: &SamplingParams) -> Result<u32> {
@@ -114,7 +133,7 @@ impl Qwen4Runtime {
         } else {
             PrefillOutput::AllHidden
         };
-        self.forward_prefill_chunk(slot, tokens, output, capture, moe_capture)
+        self.forward_prefill_chunk(slot, tokens, output, 0, capture, moe_capture)
     }
 
     pub(super) fn upload_prefill_inputs(&mut self, tokens: &[u32]) -> Result<()> {
@@ -132,6 +151,7 @@ impl Qwen4Runtime {
         slot: usize,
         tokens: &[u32],
         output: PrefillOutput,
+        draft_skip: usize,
         mut capture: Option<&mut Vec<CapturedTensor>>,
         mut moe_capture: Option<MoeCaptureCallback<'_>>,
     ) -> Result<()> {
@@ -183,33 +203,45 @@ impl Qwen4Runtime {
 
         self.enqueue_ple_prefetch_slot(slot, t, start_pos, false)?;
 
-        for layer_idx in 0..self.config.layers.len() {
-            let is_ple_layer = self.weights.layers[layer_idx].ple.is_some();
-            if is_ple_layer && let Some(ring) = &self.ple_ring {
-                self.stream.wait_event(&ring.ple_ready)?;
-            }
-            self.record_layer_ops(
-                slot,
-                layer_idx,
-                t,
-                start_pos,
-                None,
-                false,
-                self.slots[slot].all_kv_hot(start_pos + t),
-                self.expert_cache.as_ref(),
-                capture.as_deref_mut(),
-                match moe_capture.as_mut() {
-                    Some(f) => Some(&mut **f),
-                    None => None,
-                },
-            )?;
-            if is_ple_layer && let Some(ring) = &mut self.ple_ring {
-                ring.ple_consumed.record(&self.stream)?;
-                ring.has_consumed = true;
-            }
+        if let Some(draft) = &mut self.dflash {
+            draft.prefill_skip = draft_skip;
         }
+        let layers_result = (|| -> Result<()> {
+            for layer_idx in 0..self.config.layers.len() {
+                let is_ple_layer = self.weights.layers[layer_idx].ple.is_some();
+                if is_ple_layer && let Some(ring) = &self.ple_ring {
+                    self.stream.wait_event(&ring.ple_ready)?;
+                }
+                self.record_layer_ops(
+                    slot,
+                    layer_idx,
+                    t,
+                    start_pos,
+                    None,
+                    false,
+                    self.slots[slot].all_kv_hot(start_pos + t),
+                    self.expert_cache.as_ref(),
+                    capture.as_deref_mut(),
+                    match moe_capture.as_mut() {
+                        Some(f) => Some(&mut **f),
+                        None => None,
+                    },
+                )?;
+                if is_ple_layer && let Some(ring) = &mut self.ple_ring {
+                    ring.ple_consumed.record(&self.stream)?;
+                    ring.has_consumed = true;
+                }
+            }
+            Ok(())
+        })();
+        if let Some(draft) = &mut self.dflash {
+            draft.prefill_skip = 0;
+        }
+        layers_result?;
         self.mark_tiered_step_logged(t)?;
-        self.commit_dflash(slot, start_pos, 0, t)?;
+        if draft_skip < t {
+            self.commit_dflash(slot, start_pos + draft_skip, draft_skip, t - draft_skip)?;
+        }
 
         let (norm_rows, logits_rows) = match output {
             PrefillOutput::State => (0, 0),

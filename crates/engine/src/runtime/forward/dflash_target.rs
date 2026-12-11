@@ -17,6 +17,7 @@ pub(super) struct DflashTarget {
     pub(super) model: Dflash,
     pub(super) taps: Region,
     pub(super) tree_ple: Option<GpuOfficialPle>,
+    pub(super) prefill_skip: usize,
     stochastic_proposals: bool,
 }
 
@@ -73,6 +74,7 @@ impl Qwen4Runtime {
             model,
             taps,
             tree_ple,
+            prefill_skip: 0,
             stochastic_proposals,
         });
         Ok(())
@@ -186,14 +188,19 @@ impl Qwen4Runtime {
 
     pub(super) fn capture_dflash(&self, layer: usize, rows: usize) -> Result<()> {
         if let Some(df) = &self.dflash
+            && df.prefill_skip < rows
             && let Some(tap) = TAPS.iter().position(|&index| index + 1 == layer)
         {
+            let start = df.prefill_skip;
             unsafe {
                 self.ops.dflash_copy_tap(
                     &self.stream,
-                    self.scratch.x_norm.device_ptr(),
-                    df.taps.device_ptr(),
-                    rows as u32,
+                    self.scratch
+                        .x_norm
+                        .device_ptr()
+                        .offset(start * self.config.hidden_size as usize * size_of::<u16>()),
+                    df.taps.device_ptr().offset(start * TAP_ROW_BYTES),
+                    (rows - start) as u32,
                     self.config.hidden_size,
                     tap as u32,
                 )?;
