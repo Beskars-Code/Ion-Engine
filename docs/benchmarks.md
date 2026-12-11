@@ -1,26 +1,126 @@
 # Benchmarks
 
-Every number published here is reproducible from this document on the listed hardware, driver, workload, and commit. Unmeasured hardware cells stay `TBD`.
+## Overnight 2026-12-11
 
-## Model naming convention
+RTX 5080, batch one for Qwen4-35B-A3B. TTFT is time to first token. Each pair uses the baseline and settings of the cited run. Media wall times, model-kernel times, and complete live requests use different timing windows.
 
-Checkpoints are grouped by base model family so text, draft, image, and video models share one predictable layout:
+### Greedy decode and TTFT
 
-```text
-<models-root>/
-  <model-family>/
-    <role>-<quant>[-<tier>]/
+The merged checkpoint `db27d14` used the original RTN `ion-v1` with DFlash2. The 32K and 512K labels are configured contexts. Both runs requested 256 output tokens.
+
+| Workload | Measure | Overnight base | Merged checkpoint |
+| --- | --- | ---: | ---: |
+| 32K context, 512 prompt tokens | Decode | 850.1 tok/s | 930.1 tok/s |
+| 512K context, 3,072 prompt tokens | Decode | 698.4 tok/s | 753.8 tok/s |
+| 512K context, 3,072 prompt tokens | TTFT | 777.7 ms | 720.3 ms |
+
+The merged run recorded 117.76 ms TTFT and 222/222 accepted drafts at 32K, and 220/224 accepted drafts at 512K. Sources are the [02:55 execution log](overnight-plan.md#execution-log) and `Z:/ion-overnight/main-w2/bench32k.txt` and `bench512k.txt`.
+
+| Forced hybrid KV run | Before | Wave 2B |
+| --- | ---: | ---: |
+| 512K context, 8,192 prompt tokens, 2,240 hot tokens | 477.8 tok/s | 503.6 tok/s |
+| Gather plus split attention per QSA layer | 290.217 us | 264.368 us |
+
+Source is `Z:/ion-overnight/w2b/metrics.md`.
+
+### Live sampled decode
+
+Each pair uses 512K configured context and `T=0.7`. The GPTQ A/B used the same server binary and draft for both packs.
+
+| Comparison | Measure | Before | After | Evidence under `Z:/ion-overnight/` |
+| --- | --- | ---: | ---: | --- |
+| Wave 2A in-graph sampling | Poem decode | 115.0 tok/s | 248.9 tok/s | `w2a/metrics.md` |
+| Wave 2A in-graph sampling | Mixed chat decode | 167.7 tok/s | 352.2 tok/s | `w2a/metrics.md` |
+| Wave 2A in-graph sampling | Target sampler GPU time per step | 13.527 ms | 0.163 ms | `w2a/metrics.md` |
+| Wave 3A registered PLE and draft top-16 | Poem decode | 248.9 tok/s | 272.8 tok/s | `w3a/metrics.md` |
+| Wave 3A registered PLE and draft top-16 | Mixed chat decode | 352.2 tok/s | 402.8 tok/s | `w3a/metrics.md` |
+| RTN to GPTQ experts | Poem decode | 300.9 tok/s | 287.0 tok/s | `gptq-ab/live-ion-v1.out`, `live-ion-v1-gptq.out` |
+| RTN to GPTQ experts | Mixed chat decode | 446.7 tok/s | 421.3 tok/s | Same GPTQ A/B logs |
+| RTN to GPTQ experts | Emitted tokens per step | 3.31 | 3.19 | [04:47 execution log](overnight-plan.md#execution-log) |
+| RTN to GPTQ experts | Drafts accepted | 6,976 / 17,946 | 6,803 / 18,595 | [04:47 execution log](overnight-plan.md#execution-log) |
+
+Both GPTQ A/B arms passed greedy and seeded `T=0.7` repeat checks. For Wave 1 multi-turn prefix reuse, the baseline ranged from 0% to 34%. The updated runtime reused 99.9% to 100%. [00:12 and 04:47 execution log](overnight-plan.md#execution-log)
+
+### Prefill and needle recall
+
+Each prefill improvement has its own baseline. Live needle rates cover the full request, including HTTP and answer generation. The nominal 14K and 65K cases tokenized to 10,561 and 48,812 tokens respectively.
+
+| Comparison | Workload | Before | After | Evidence under `Z:/ion-overnight/` |
+| --- | --- | ---: | ---: | --- |
+| Tensor Core QSA | 3,072 prompt tokens TTFT | 725.59 ms | 688.76 ms | `t18/metrics.md` |
+| Tensor Core QSA | 65,536 prompt tokens TTFT | 18.591 s | 16.120 s | `t18/metrics.md` |
+| Tensor Core QSA | 65,536 prompt tokens / TTFT | 3,525.1 tok/s | 4,065.5 tok/s | `t18/metrics.md` |
+| Tensor Core QSA | 14K / 65K live needles, both PASS | 2,965.7 / 3,174.4 tok/s | 3,546.1 / 3,796.1 tok/s | `t18/metrics.md` |
+| Chunked GDN | 512 prompt tokens TTFT | 117.71 ms | 97.39 ms | `t17/metrics.md` |
+| Chunked GDN | 3,072 prompt tokens TTFT | 715.97 ms | 606.53 ms | `t17/metrics.md` |
+| Chunked GDN | 65,536 prompt tokens TTFT | 18.704 s | 16.297 s | `t17/metrics.md` |
+| Chunked GDN | 3K GDN kernel total, excluding RMS gate | 211.765 ms | 100.289 ms | `t17/metrics.md` |
+| Chunked GDN | 14K / 65K live needles, both PASS | 2,927.5 / 3,250.9 tok/s | 3,259.9 / 3,678.3 tok/s | `t17/metrics.md` |
+| Native FP4 dense and TileM=16 MoE | 3,072 prompt tokens TTFT | 670.79 ms | 585.15 ms | `t19/metrics.md` |
+| Native FP4 dense and TileM=16 MoE | 65,536 prompt tokens TTFT | 16.137 s | 13.804 s | `t19/metrics.md` |
+
+The T19 prefill pair preserved Basalt smoke and wide scores. Both live needles passed. Source is `Z:/ion-overnight/t19/metrics.md`.
+
+### Routed expert fidelity
+
+Basalt entries pair top-1 agreement and mean grouped KL in nats. Both calibrated and original expert shards occupy 11,274,299,648 bytes.
+
+| Basalt set | Original RTN | Calibrated GPTQ |
+| --- | ---: | ---: |
+| Smoke overall | 0.876 / 0.361 | 0.876 / 0.284 |
+| Smoke multilingual | 0.745 / 0.973 | 0.755 / 0.685 |
+| Wide overall | 0.893 / 0.245 | 0.900 / 0.217 |
+| Wide multilingual | 0.837 / 0.490 | 0.860 / 0.420 |
+| Wide chat | 0.822 / 0.378 | 0.824 / 0.367 |
+
+The same A/B measured 117.1 tok/s for RTN and 116.9 tok/s for GPTQ without speculation. Source is `Z:/ion-overnight/qtrack/report.md`.
+
+In the separate ten-layer all-W3 A/B, wide multilingual KL went from 0.490 to 0.421, at a cost of 406 MiB and 7.1% decode throughput. Sources are the [01:56 execution log](overnight-plan.md#execution-log) and `Z:/ion-overnight/t16/report.md`. The merged runtime milestone with RTN recorded the same Basalt smoke results as the base, with 841/960 top-1 and 0.3612 grouped KL. [02:55 execution log](overnight-plan.md#execution-log)
+
+### Media
+
+Warm FP8 rows compare BF16 and FP8 packs on one binary. The other rows compare code changes with each row's matched baseline.
+
+| Model and workload | Measure | Before | After | Evidence under `Z:/ion-overnight/` |
+| --- | --- | ---: | ---: | --- |
+| FLUX.2, resident FP8 | Warm wall, 1024 x 1024, 28 steps | 56.78 s | 19.62 s | `w5d/metrics.md` |
+| FLUX.2, resident FP8 | Peak VRAM | 14,923 MiB | 13,224 MiB | `w5d/metrics.md` |
+| FLUX.2, VAE | Decode GPU span | 4,615.7 ms | 601.8 ms | `w5c/metrics.md` |
+| Ideogram-4.6, resident FP8 | Warm wall, 1024 x 1024, 12 steps | 15.33 s | 5.56 s | `w5d/metrics.md` |
+| Ideogram-4.6, resident FP8 | Peak VRAM | 14,888 MiB | 13,751 MiB | `w5d/metrics.md` |
+| Qwen-Image 2.1, 4-step image | Warm wall | 6.05 s | 5.59 s | `w5b/metrics.md` |
+| Qwen-Image 2.1, 5-reference streamed edit | Wall | 38.07 s | 31.48 s | `w5b/metrics.md` |
+| Qwen-Image 2.1, edit VAE | Encode GPU span | 830.3 ms | 464.8 ms | `w5c/metrics.md` |
+| MiniMax-H3, 49 frames | Warm wall | 8.05 s | 7.12 s | `w5b/metrics.md` |
+| MiniMax-H3, 17 frames | Cold wall | 30.73 s | 36.60 s | `w5b/metrics.md` |
+| MiniMax-H3, audio VAE | Stage wall | 422.8 ms | 320.4 ms | `w5c/metrics.md` |
+
+The FP8 residency trace saw zero host-to-device copies within each DiT span. All 12 seeded repeat pairs matched PNG bytes. Ideogram's FP8 terrarium layout shifted in the BF16/FP8 comparison. The later shared-media refactor preserved pixels across seven seeded cases and MiniMax audio bytes. Sources are `Z:/ion-overnight/w5d/metrics.md` and `Z:/ion-overnight/t31/metrics.md`.
+
+### Reproduce greedy runs
+
+Use the RTN pack for the `db27d14` comparison. After promotion, change `$target` to `Z:/models/qwen4-35b-a3b/ion-v1-rtn` to select that pack. Record the binary revision as well as the checkpoint ID.
+
+```powershell
+$target = 'Z:/models/qwen4-35b-a3b/ion-v1'
+$draft = 'Z:/models/qwen4-35b-a3b/draft-dflash2-v1-nvfp4'
+.\target\release\ion.exe bench $target --draft-model $draft --context 32768 --prompt-tokens 512 --gen-tokens 256
+.\target\release\ion.exe bench $target --draft-model $draft --context 524288 --prompt-tokens 3072 --gen-tokens 256
 ```
 
-- **Target checkpoints:** `ion-<quant>[-<tier>]` (for example `qwen4-35b-a3b/ion-w2rco-1m`, `qwen4-35b-a3b/ion-w2fast-1m`, `qwen4-35b-a3b/ion-iq3`).
-- **Draft models:** `draft-<arch>-<quant>` (for example `qwen4-35b-a3b/draft-dflash2-nvfp4`).
-- **Upcoming image and video models:** same `<family>/<role>-<quant>` rule (for example `flux2-dev/ion-nvfp4`, `wan2.2-14b/ion-fp8`, `ltx-video/ion-nvfp4`).
+### Final gate
 
-## Selecting a serving checkpoint
+| Workload | Final-gate result | Evidence |
+| --- | --- | --- |
+| GPTQ default, 32K and 512K decode and TTFT | Pending | |
+| Live sampled decode, determinism, and prefix reuse | Pending | |
+| Prefill and 14K, 65K, and 128K needles | Pending | |
+| Basalt fidelity, `ion verify`, and sanitizer | Pending | |
+| Media per model, including MiniMax cold retest | Pending | |
 
-Compare native batch-one chat on the same prompts, seeds, reasoning settings and output cap. Grade the final math answers and execute the generated code. Report pooled output tokens per second after the first token alongside time to first token, the configured context and the actual prompt lengths. A 524,288-token window is the working target on the RTX 5080. Compare a smaller window on the same checkpoint before trading away capacity for speed.
+## Earlier measurements
 
-Use original-Qwen next-token agreement to diagnose where a weight change alters predictions. Select a serving profile using final-answer benchmarks and throughput. Report gains and losses per task so improvements in one workload remain distinguishable from regressions in another.
+These runs cover earlier checkpoint variants and runtime revisions. See the [model catalog](../README.md#model-catalog) for the installed packs.
 
 ### Single-stream chat at 524,288 tokens
 
@@ -117,7 +217,7 @@ The full archive contained 505,124 native tokens before the inserted records, qu
 
 This is one three-record retrieval probe with greedy decoding and explicit reasoning off. The cold request processed about 497 prompt tok/s. The cache result covers an exact repeat on the same live server. [Settings and measurements](quality-compression.json)
 
-## Original Qwen next-token agreement
+### Original Qwen next-token agreement
 
 The weight-fidelity experiments below used a historical 99% agreement threshold. They compared the highest-scoring next token at identical prefixes with the original BF16 Qwen4-35B-A3B checkpoint. The 960-position smoke slice required 951 matches before qualification on disjoint conversations. Serving throughput is measured separately during generation.
 
@@ -220,7 +320,7 @@ The host gathers 16 hashed n-gram rows per token, producing 4 KiB of BF16 embedd
 
 On the frozen 22,062-token Basalt-wide replay, warm CPU lookup with the FP8 table went from **5.088 to 4.638 µs/token** one token at a time, and **5.061 to 4.633 µs/token** in chunks of 32. The measurement used two paired trials and five warm passes per trial. Full replay, independently replayed prefixes, and EOS reset fixtures produced matching output bytes for both FP8 and BF16 tables, at both chunk sizes.
 
-Before within-process warmup, the unchanged FP8 lookup took 1.30 ms/token on the code stream and 1.84 ms/token on WikiText in the first process. Subsequent processes whose pages were resident took roughly 14–20 µs/token for their first pass. Windows cache residency was observed indirectly through replay order, without flushing system caches. The portable change addresses the warm CPU work.
+Before within-process warmup, the unchanged FP8 lookup took 1.30 ms/token on the code stream and 1.84 ms/token on WikiText in the first process. Subsequent processes whose pages were resident took roughly 14-20 µs/token for their first pass. Windows cache residency was observed indirectly through replay order, without flushing system caches. The portable change addresses the warm CPU work.
 
 In a separate Windows experiment, the same FP8 table used native 128-token chunks with paired, previously unexercised documents. The prototype planned the exact mapped rows and passed advisory batches of at most 256 ranges to Windows. Every output hash matched the direct reads.
 
@@ -235,13 +335,13 @@ The compiled Windows prefill path also matched the original lookup hashes for bo
 
 The final Windows release repeated the 848/960 native single-token score with identical per-conversation records and all 10,240 experts in VRAM. Across five serving repetitions it delivered 121.55 median pooled output tok/s and a 2.534-second median long-prompt time to first token. Both were within the original session spread. The Windows build produced identical text for every short and long request with the same prompt and settings in the baseline comparison.
 
-## Machine state
+### Machine state
 
 - **GPU:** NVIDIA GeForce RTX 5080 (16 GiB GDDR7, Blackwell `sm_120`, 84 SMs, `799 GB/s` measured DtoD copy bandwidth via `ion info`, `960 GB/s` spec)
 - **Host:** 63.84 GiB system RAM, Windows WDDM, CUDA driver 13.5 (`nvcc` 13.4), `cargo build --release`
 - **External baseline runtime:** `llama.cpp b13104` (Windows x64 CUDA 13.5, commit `60caf033b`), run back-to-back on the same machine and prompts with `-ngl 99 -fit off -c 32768 -fa on -ctk q4_0 -ctv q4_0 -np 1 --jinja` and `Qwen4-35B-A3B-ngram-IQ4_NL.gguf` (`10.73 GiB`) as shard 2 of 2
 
-## Head-to-head: Ion-Engine vs `llama.cpp` (DASLab & Unsloth) on RTX 5080
+### Head-to-head: Ion-Engine vs `llama.cpp` (DASLab & Unsloth) on RTX 5080
 
 All rows below were measured live over OpenAI `/v1/chat/completions` streaming on the same RTX 5080 (`~2.2-2.4 GiB` Windows desktop VRAM active) using identical workloads:
 
@@ -268,7 +368,7 @@ Key takeaways from the live RTX 5080 comparison:
 - **1M context VRAM headroom:** Ion's 1M-context runs (`13,998 - 14,519 MiB` driver VRAM including OS + `DFlash2`) use less VRAM than `llama.cpp` at 32K (`14,362 - 14,986 MiB`). When probed at `-c 1048576` (`-ctk q4_0 -ctv q4_0`), `llama.cpp` DASLab `IQ2_S` consumed `15,584 MiB` (`394 MiB` free) with no drafter loaded.
 - The original DASLab DFlash2 run scored 12/12 on GSM8K and 4/4 on JavaScript. Its MTP run skipped this panel. The separate MTP HumanEval run scored 16/20. With native Ion, the 4K `ion-w2fast-1m` run passed 123/164 HumanEval tasks at 542.0 median and 525.4 pooled decode tok/s.
 
-## Quality and compression on RTX 5080
+### Quality and compression on RTX 5080
 
 The 16-task panel contains 12 GSM8K questions and four JavaScript functions. On all three runs of the balanced Ion checkpoint, the same two items accounted for its 14/16.
 
@@ -315,7 +415,7 @@ The original Ion default uses a plain ChatML assistant prefix. The Qwen4 templat
 
 Sampler settings, case identifiers, per-seed misses, weight hashes and per-run measurements are available in the [benchmark results](quality-compression.json).
 
-## Fitting the compressed expert weights
+### Fitting the compressed expert weights
 
 We fitted the stored W2/W3 output-projection codes and scales against the outputs of Qwen's original FP8 experts. Both sides received the same inputs captured from native Ion. Training used short passages from 128 Django files and 32 WikiText articles. The 9.125 GiB fit changed 432,247,851 discrete weight codes and 104,866,599 shared scales across 8,934 experts. Each checkpoint uses the same native kernels and occupies the same number of inference bytes as its parent.
 
@@ -347,7 +447,7 @@ The following speed measurements repeat the same 15 mixed-chat requests and 20 f
 
 Each local fork contains its own `ion-calibration` directory with a compressed weight delta and a standalone Python replay tool. Rebuilding each fork from the matching parent reproduced all 80 routed tensors and the complete checkpoint manifest byte for byte. The FP8 teacher is required only for fitting. [FP8 source revision](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/tree/96ea0a8503cae69ab63ba4710bce595e50d2998e)
 
-## 1M-context architecture and verification
+### 1M-context architecture and verification
 
 Ion unlocks native `1,048,576`-token context on 16 GB discrete GPUs while keeping all 10,240 routed experts resident in VRAM (`0 B` expert PCIe traffic) and preserving `KvResidency::Unified` for DGX Spark (`sm_121a`):
 
@@ -364,7 +464,7 @@ Measured 1M-context proofs on RTX 5080:
   - `21,349` prompt tokens (`5,338` blocks, `10.4x` QSA budget): recalled `COBALT-PRISM-4829` (`188.4 tok/s`)
 - **Correctness & memory safety:** `ion verify` passed on `official-qwen4-fp8` (`--speculate 3`, `logits KL = 5.788e-7`, 8/8 exact match), `wide-qwen4-mtp`, and `tiny-qwen4-nvfp4`; `compute-sanitizer --tool memcheck` passed with `0 errors` on a live 35B `ion-w2fast-1m` + `draft-dflash2-nvfp4` run at `--context 1048576`.
 
-## Reproduce
+### Reproduce
 
 ```powershell
 # 524,288-token balanced profile tested with the GPU available, nine KV layers in VRAM
@@ -386,7 +486,7 @@ uv run --with numpy python scripts/pack_qwen4_mixed_experts.py <fp8_dir> <w3_dir
 uv run --with numpy python scripts/pack_qwen4_gguf_experts.py <base_dir> <model.gguf> Z:/models/qwen4-35b-a3b/ion-gguf --decode-activations q8_1
 ```
 
-## Profiling (`nsys` / `ncu`)
+### Profiling (`nsys` / `ncu`)
 
 ```sh
 nsys profile --trace=cuda,nvtx,osrt --cuda-graph-trace=node \
@@ -396,7 +496,7 @@ ncu --graph-profiling node --kernel-name regex:"moe_grouped_gemv|gdn_decode_step
   --launch-count 20 --set full --export ion-kernels ion bench <model> --gen-tokens 8
 ```
 
-## Hardware matrix
+### Hardware matrix
 
 | Machine | Engine | Model | Context | Batch | Decode tok/s (med) | VRAM | Host RAM |
 | --- | --- | --- | ---: | ---: | --- | ---: | ---: |
