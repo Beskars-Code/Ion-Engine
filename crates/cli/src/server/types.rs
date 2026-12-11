@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize)]
@@ -24,7 +26,7 @@ pub struct ChatCompletionRequest {
     pub seed: Option<u64>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 pub struct ChatMessageInput {
     pub role: String,
     #[serde(default)]
@@ -40,7 +42,7 @@ fn read_reasoning_content<'de, D: serde::Deserializer<'de>>(
     MessageContent::deserialize(d).map(Some)
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, PartialEq)]
 #[serde(untagged)]
 pub enum MessageContent {
     #[default]
@@ -50,23 +52,24 @@ pub enum MessageContent {
 }
 
 impl MessageContent {
-    pub fn into_text(self) -> String {
+    pub fn text(&self) -> Cow<'_, str> {
         match self {
-            Self::Null => String::new(),
-            Self::Text(s) => s,
-            Self::Parts(parts) => parts
-                .into_iter()
-                .filter_map(|p| match p {
-                    ContentPart::String(s) => Some(s),
-                    ContentPart::Object { text } => text,
-                })
-                .collect::<Vec<_>>()
-                .join(""),
+            Self::Null => Cow::Borrowed(""),
+            Self::Text(s) => Cow::Borrowed(s),
+            Self::Parts(parts) => Cow::Owned(
+                parts
+                    .iter()
+                    .filter_map(|p| match p {
+                        ContentPart::String(s) => Some(s.as_str()),
+                        ContentPart::Object { text } => text.as_deref(),
+                    })
+                    .collect(),
+            ),
         }
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 #[serde(untagged)]
 pub enum ContentPart {
     String(String),

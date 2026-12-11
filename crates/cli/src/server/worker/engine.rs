@@ -442,8 +442,9 @@ fn submit_job(
 ) {
     let QueuedJob { job, permit } = queued;
     let prompt_len = job.prompt_tokens.len();
+    let started_at = job.started_at;
     let unstarted = |outcome, error| {
-        RequestRecord::text_aborted(Instant::now(), prompt_len as u64, 0, outcome, error)
+        RequestRecord::text_aborted(started_at, prompt_len as u64, 0, outcome, error)
     };
     if job.event_tx.is_closed() {
         metrics.request_aborted();
@@ -464,7 +465,7 @@ fn submit_job(
         metrics.request_finished(prompt_len as u64, 0, 0.0, 0.0);
         state.recorder.record(
             &state.model_id,
-            RequestRecord::text_ok(Instant::now(), prompt_len as u64, 0, 0.0, 0.0),
+            RequestRecord::text_ok(started_at, prompt_len as u64, 0, 0.0, 0.0),
         );
         return;
     }
@@ -491,6 +492,7 @@ fn submit_job(
     live_jobs.insert(
         seq_id,
         LiveJob::new(
+            started_at,
             job.prompt_tokens,
             max_new_tokens,
             job.stop_strings,

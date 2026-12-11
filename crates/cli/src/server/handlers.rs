@@ -1,13 +1,12 @@
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::sse::Event;
 use axum::response::{IntoResponse, Response};
 use ion_engine::SamplingParams;
-use ion_model::ChatMessage;
 use tokio::sync::{OwnedRwLockReadGuard, mpsc};
 
 use super::sse::sse_response;
@@ -29,6 +28,7 @@ pub async fn chat_completions(
     req: ChatCompletionRequest,
     residency_guard: OwnedRwLockReadGuard<()>,
 ) -> Response {
+    let started_at = Instant::now();
     let model = match validate_model(&worker, req.model.as_deref()) {
         Ok(m) => m,
         Err(resp) => return resp,
@@ -36,31 +36,25 @@ pub async fn chat_completions(
     if req.messages.is_empty() {
         return api_error(StatusCode::BAD_REQUEST, "messages must not be empty", None);
     }
-    let prompt_text = if let Some(effort) = req.reasoning_effort
-        && worker.uses_qwen4_chat()
+    let encode_worker = worker.clone();
+    let effort = req.reasoning_effort.filter(|_| worker.uses_qwen4_chat());
+    let prompt_tokens = match tokio::task::spawn_blocking(move || {
+        encode_worker.encode_chat_prompt(req.messages, effort)
+    })
+    .await
     {
-        match super::reasoning::format_qwen4(req.messages, effort) {
-            Ok(prompt) => prompt,
-            Err(role) => {
-                return api_error(
-                    StatusCode::BAD_REQUEST,
-                    format!("Unsupported Qwen4 message role: {role}"),
-                    None,
-                );
-            }
+        Ok(Ok(tokens)) => tokens,
+        Ok(Err(role)) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                format!("Unsupported Qwen4 message role: {role}"),
+                None,
+            );
         }
-    } else {
-        let messages: Vec<ChatMessage> = req
-            .messages
-            .into_iter()
-            .map(|m| ChatMessage {
-                role: m.role,
-                content: m.content.into_text(),
-            })
-            .collect();
-        worker.tokenizer.format_chat(&messages, true)
+        Err(error) => {
+            return api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string(), None);
+        }
     };
-    let prompt_tokens = worker.tokenizer.encode(&prompt_text);
     let max_tokens = req
         .max_completion_tokens
         .or(req.max_tokens)
@@ -75,6 +69,7 @@ pub async fn chat_completions(
     if let Err(resp) = enqueue_or_error(
         &worker,
         GenerationJob {
+            started_at,
             prompt_tokens,
             max_tokens,
             sampling,
@@ -104,6 +99,7 @@ pub async fn completions(
     req: CompletionRequest,
     residency_guard: OwnedRwLockReadGuard<()>,
 ) -> Response {
+    let started_at = Instant::now();
     let model = match validate_model(&worker, req.model.as_deref()) {
         Ok(m) => m,
         Err(resp) => return resp,
@@ -112,7 +108,14 @@ pub async fn completions(
         Ok(p) => p,
         Err(msg) => return api_error(StatusCode::BAD_REQUEST, msg, None),
     };
-    let prompt_tokens = worker.tokenizer.encode(&prompt_text);
+    let tokenizer = worker.tokenizer.clone();
+    let prompt_tokens =
+        match tokio::task::spawn_blocking(move || tokenizer.encode(&prompt_text)).await {
+            Ok(tokens) => tokens,
+            Err(error) => {
+                return api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string(), None);
+            }
+        };
     let max_tokens = req.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS);
     if let Err(resp) = validate_lengths(&worker, &prompt_tokens, max_tokens) {
         return resp;
@@ -124,6 +127,7 @@ pub async fn completions(
     if let Err(resp) = enqueue_or_error(
         &worker,
         GenerationJob {
+            started_at,
             prompt_tokens,
             max_tokens,
             sampling,

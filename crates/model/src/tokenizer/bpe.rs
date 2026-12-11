@@ -76,6 +76,7 @@ pub(crate) struct BpeModel {
     id_to_piece: Vec<Option<String>>,
     merges: HashMap<(usize, usize), Merge>,
     special_tokens: [Vec<(String, u32)>; 256],
+    pub(super) max_special_token_bytes: usize,
     special_ids: Vec<bool>,
     pre_tokenizers: Vec<PreTokenizerStep>,
     byte_symbols: [usize; 256],
@@ -135,6 +136,11 @@ impl BpeModel {
         for bucket in &mut special_tokens {
             bucket.sort_by_key(|entry| Reverse(entry.0.len()));
         }
+        let max_special_token_bytes = special_tokens
+            .iter()
+            .filter_map(|bucket| bucket.first().map(|(text, _)| text.len()))
+            .max()
+            .unwrap_or(0);
 
         let max_id = vocab.values().copied().max().unwrap_or(0) as usize;
         let mut id_to_piece = vec![None; max_id + 1];
@@ -161,6 +167,7 @@ impl BpeModel {
             id_to_piece,
             merges,
             special_tokens,
+            max_special_token_bytes,
             special_ids,
             pre_tokenizers,
             byte_symbols,
@@ -179,15 +186,25 @@ impl BpeModel {
 
     pub(crate) fn encode(&self, text: &str) -> Vec<u32> {
         let mut ids = Vec::new();
+        self.encode_from(text, &mut ids, |_, _| {});
+        ids
+    }
+
+    pub(super) fn encode_from(
+        &self,
+        text: &str,
+        ids: &mut Vec<u32>,
+        mut boundary: impl FnMut(usize, usize),
+    ) {
         let mut scratch = BpeScratch::default();
         let mut remaining = text;
         while let Some((offset, len, id)) = self.find_next_special(remaining.as_bytes()) {
-            self.encode_plain(&remaining[..offset], &mut scratch, &mut ids);
+            self.encode_plain(&remaining[..offset], &mut scratch, ids);
             ids.push(id);
             remaining = &remaining[offset + len..];
+            boundary(text.len() - remaining.len(), ids.len());
         }
-        self.encode_plain(remaining, &mut scratch, &mut ids);
-        ids
+        self.encode_plain(remaining, &mut scratch, ids);
     }
 
     pub(crate) fn decode(&self, tokens: &[u32], skip_special: bool) -> String {

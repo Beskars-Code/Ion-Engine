@@ -31,6 +31,7 @@ pub(super) struct LiveJob {
 
 impl LiveJob {
     pub(super) fn new(
+        started_at: Instant,
         prompt_tokens: Vec<u32>,
         max_new_tokens: u32,
         stop_strings: Vec<String>,
@@ -47,7 +48,7 @@ impl LiveJob {
             pending_utf8: Vec::new(),
             holdback: String::new(),
             generated: 0,
-            started_at: Instant::now(),
+            started_at,
             first_token_at: None,
             finish_reason: None,
             disconnected: false,

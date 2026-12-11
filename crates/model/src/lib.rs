@@ -21,7 +21,7 @@ pub use manifest::{
     ComponentSpec, LoraSpec, MediaDefaults, ModelCapability, ModelKind, ModelManifest,
     discover_models,
 };
-pub use tokenizer::{ChatMessage, Tokenizer};
+pub use tokenizer::{ChatMessage, PromptEncoding, Tokenizer};
 
 pub struct Model {
     pub dir: ModelDir,

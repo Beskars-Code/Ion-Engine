@@ -4,6 +4,7 @@ mod stream;
 
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
+use std::time::Instant;
 
 use ion_engine::{KV_PAGE_TOKENS, ProgressStage, SamplingParams};
 use ion_model::{ModelCapability, ModelKind, Tokenizer};
@@ -13,7 +14,9 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
 use self::engine::{WorkerStartup, init_worker, run_worker_thread};
 use super::metrics::ServerMetrics;
+use super::reasoning::{ChatPrompt, ReasoningEffort};
 use super::telemetry::Recorder;
+use super::types::ChatMessageInput;
 use crate::RuntimeArgs;
 
 const MAX_INFLIGHT_REQUESTS: usize = 256;
@@ -90,6 +93,7 @@ pub enum StreamEvent {
 }
 
 pub struct GenerationJob {
+    pub started_at: Instant,
     pub prompt_tokens: Vec<u32>,
     pub max_tokens: u32,
     pub sampling: SamplingParams,
@@ -123,6 +127,7 @@ pub struct WorkerHandle {
     tx: mpsc::Sender<QueuedJob>,
     permits: Arc<Semaphore>,
     pub tokenizer: Arc<Tokenizer>,
+    chat_prompt: Arc<Mutex<Option<Arc<ChatPrompt>>>>,
     pub model_id: String,
     pub max_context: usize,
     total_kv_blocks: usize,
@@ -163,6 +168,7 @@ impl WorkerHandle {
             tx: job_tx,
             permits,
             tokenizer: startup.tokenizer,
+            chat_prompt: Arc::new(Mutex::new(None)),
             model_id,
             max_context: startup.max_context,
             total_kv_blocks: startup.total_kv_blocks,
@@ -184,6 +190,20 @@ impl WorkerHandle {
 
     pub(super) fn uses_qwen4_chat(&self) -> bool {
         self.status.read().expect("status lock").architecture == "Qwen4Moe"
+    }
+
+    pub fn encode_chat_prompt(
+        &self,
+        messages: Vec<ChatMessageInput>,
+        effort: Option<ReasoningEffort>,
+    ) -> Result<Vec<u32>, String> {
+        let previous = self.chat_prompt.lock().expect("chat prompt lock").clone();
+        let prompt = ChatPrompt::encode(&self.tokenizer, messages, effort, previous.as_deref())?;
+        let tokens = prompt.tokens().to_vec();
+        if tokens.len() < self.max_context {
+            *self.chat_prompt.lock().expect("chat prompt lock") = Some(Arc::new(prompt));
+        }
+        Ok(tokens)
     }
 
     pub fn enqueue(&self, job: GenerationJob) -> Result<(), EnqueueError> {

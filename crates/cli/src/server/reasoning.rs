@@ -1,6 +1,8 @@
 use std::fmt::Write;
+use std::sync::Arc;
 
 use clap::ValueEnum;
+use ion_model::{PromptEncoding, Tokenizer};
 use serde::{Deserialize, Serialize};
 
 use super::types::ChatMessageInput;
@@ -15,39 +17,97 @@ pub enum ReasoningEffort {
     Xhigh,
 }
 
-pub(super) fn format_qwen4(
+pub(super) struct ChatPrompt {
     messages: Vec<ChatMessageInput>,
-    effort: ReasoningEffort,
-) -> Result<String, String> {
-    let name = effort
-        .to_possible_value()
-        .expect("all effort variants are visible");
-    let mut out = format!(
-        "<|im_start|>system\nReasoning effort is set to {}.<|im_end|>\n",
-        name.get_name()
-    );
-    for message in messages {
+    effort: Option<ReasoningEffort>,
+    message_ends: Vec<usize>,
+    encoding: PromptEncoding,
+}
+
+impl ChatPrompt {
+    pub(super) fn encode(
+        tokenizer: &Arc<Tokenizer>,
+        messages: Vec<ChatMessageInput>,
+        effort: Option<ReasoningEffort>,
+        previous: Option<&Self>,
+    ) -> Result<Self, String> {
+        let same_template = previous.filter(|prompt| prompt.effort == effort);
+        let shared = same_template.map_or(0, |prompt| {
+            messages
+                .iter()
+                .zip(&prompt.messages)
+                .take_while(|(message, old)| message == old)
+                .count()
+        });
+        let (mut text, mut message_ends) =
+            if let Some(prompt) = same_template.filter(|_| shared > 0) {
+                (
+                    prompt.encoding.text()[..prompt.message_ends[shared - 1]].to_owned(),
+                    prompt.message_ends[..shared].to_vec(),
+                )
+            } else {
+                let header = effort.map_or_else(String::new, |effort| {
+                    let name = effort
+                        .to_possible_value()
+                        .expect("all effort variants are visible");
+                    format!(
+                        "<|im_start|>system\nReasoning effort is set to {}.<|im_end|>\n",
+                        name.get_name()
+                    )
+                });
+                (header, Vec::new())
+            };
+        for message in &messages[shared..] {
+            render_message(&mut text, message, effort.is_some())?;
+            message_ends.push(text.len());
+        }
+        text.push_str("<|im_start|>assistant\n");
+        if let Some(effort) = effort {
+            text.push_str("<think>");
+            if effort == ReasoningEffort::Off {
+                text.push_str("</think>");
+            }
+        }
+        Ok(Self {
+            messages,
+            effort,
+            message_ends,
+            encoding: tokenizer.encode_with_prefix(text, previous.map(|prompt| &prompt.encoding)),
+        })
+    }
+
+    pub(super) fn tokens(&self) -> &[u32] {
+        self.encoding.tokens()
+    }
+}
+
+fn render_message(
+    out: &mut String,
+    message: &ChatMessageInput,
+    with_reasoning: bool,
+) -> Result<(), String> {
+    let content = message.content.text();
+    if with_reasoning {
         let role = match message.role.as_str() {
             "developer" => "system",
             "system" | "assistant" | "tool" | "user" => message.role.as_str(),
-            _ => return Err(message.role),
+            _ => return Err(message.role.clone()),
         };
-        let content = message.content.into_text();
         let _ = writeln!(out, "<|im_start|>{role}");
         match role {
             "assistant" if content.trim_start().starts_with("<think>") => out.push_str(&content),
             "assistant" => {
                 let reasoning = message
                     .reasoning_content
-                    .or(message.reasoning)
-                    .unwrap_or_default()
-                    .into_text();
+                    .as_ref()
+                    .or(message.reasoning.as_ref())
+                    .map_or_else(Default::default, |part| part.text());
                 out.push_str("<think>");
                 if reasoning.is_empty() && content.contains("</think>") {
                     out.push_str(&content);
                 } else {
                     let content = content
-                        .strip_prefix(&reasoning)
+                        .strip_prefix(reasoning.as_ref())
                         .unwrap_or(&content)
                         .strip_prefix("</think>")
                         .unwrap_or(&content);
@@ -59,11 +119,9 @@ pub(super) fn format_qwen4(
             }
             _ => out.push_str(&content),
         }
-        out.push_str("<|im_end|>\n");
+    } else {
+        let _ = write!(out, "<|im_start|>{}\n{content}", message.role);
     }
-    out.push_str("<|im_start|>assistant\n<think>");
-    if effort == ReasoningEffort::Off {
-        out.push_str("</think>");
-    }
-    Ok(out)
+    out.push_str("<|im_end|>\n");
+    Ok(())
 }
