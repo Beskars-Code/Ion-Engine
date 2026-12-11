@@ -1,0 +1,169 @@
+# Ion-Engine Overnight Engineering Plan (God-Tier Bottom-Up Edition)
+
+**Created:** 2026-12-10
+**Base Checkpoint:** `bdc8c57` (tag `overnight-base` on `main`)
+**Target Window:** Overnight autonomous run until 08:00 local time
+**Primary Objective:** Push both model output quality and inference speed as far as the RTX 5080 (sm_120) and DGX Spark (sm_121) hardware allows, starting at the bottom (PTX/CUDA/quantization/model fidelity) and climbing all the way up through runtime, prefill, media pipelines, server, CLI, and Ion Studio, while cleaning the codebase to pure Rust/CUDA (+ Python for scripts/tests) and removing 100% of source comments.
+
+---
+
+## Locked User Decisions
+
+1. **Scope:** Full autonomous bottom-up optimization + fixes + cleanup going beyond the initial 7 waves (expanded to 9 Waves + open-ended `nsys`/`ncu` iterative roofline push until ~07:15 AM).
+2. **Comments:** Remove **all comments** across `.rs`, `.cu`, `.cuh`, and `.py` in Wave 9 (`T37`), converting the 69 `clap` `///` CLI help lines to `#[arg(help = "...")]` / `#[command(about = "...")]` so `ion --help` stays intact with zero comment tokens anywhere in source files.
+3. **Git & Rig:** Full machine access overnight; local commits on `main` after each verified wave (no unasked pushes); leave GPU idle and render a morning visual dashboard (`html_preview` + `html_render`) at the end.
+4. **Tests:** No new committed test files; verify every wave by running the real models (`Qwen4-35B-A3B`, `DFlash2`, `Ideogram-4.6-dev`, `FLUX.2-klein-9b`, `Qwen-Image-2.1`, `MiniMax-H3`), `ion verify`, `ion bench`, `bf16_fidelity`, `compute-sanitizer`, `nsys`/`ncu`, and temporary scratch scripts.
+5. **Workers:** Main thinker & orchestrator = `gemini-4-neon` (Antigravity). Primary implementation = Codex `gpt-6.2-sol` (`reasoningEffort: "high"`). Fallback on quota/usage limit = Claude `claude-opus-5-5` (`effort: "high"`).
+
+---
+
+## Orchestration & Rollback Invariants
+
+1. **Parallel Disjoint Worktrees:** Assign disjoint file sets to 2-3 `gpt-6.2-sol (high)` workers in `isolation: "worktree"`, review every diff in main context, cherry-pick/merge into `main`, verify on GPU, and checkpoint-commit.
+2. **Correctness Gates Speed:** Never keep a change that breaks `T=0.0`/`T=0.7` determinism, `ion verify`, `compute-sanitizer --tool memcheck`, `bf16_fidelity`, needle retrieval, or media image/video integrity.
+3. **Strict Rollback Guard:** Measure before/after (`nsys`, `ion bench`, live server/media timings). Revert any slice that regresses speed or quality and log the reason here.
+4. **Language Policy:** Production engine/CLI/UI/kernels are strictly Rust/CUDA (`.rs`, `.cu`, `.cuh`). Scripts/tests are strictly Python (`.py`). Zero `.cpp`/`.c`/`.js`/`.ts` source files.
+
+---
+
+## Measured Baseline (`overnight-base` / `bdc8c57`, RTX 5080 15.89 GiB)
+
+| Workload | Baseline Metric | Top Bottlenecks (`nsys`) |
+| --- | --- | --- |
+| `ion bench` `32K` (`prompt=512, gen=256`, DFlash2) | `850.1 tok/s` (`9.09 ms/step`, `100%` accept) | `tc_gate/down_ns_v3_m16_compact` (`2.11 ms`), `nvfp4_tile_mma*` (`1.59 ms`), `gdn_verify_readonly128_tree` (`1.33 ms`), `dense_a4r_m16` (`1.31 ms`), `fp8_hc_down16`+`upmix` (`1.23 ms`) |
+| `ion bench` `512K` auto (`prompt=3072, gen=256`, DFlash2) | `698.4 tok/s` (`10.43 ms/step`, `777.7 ms` TTFT, `138,752` hot VRAM tok) | Decode: above + `qsa_flash_decode_split_256` (`1.05 ms`). Prefill: `gdn_recurrence_reg128` (`222.3 ms`), `tc_gate/down_ns_v3_tiled` (`175.6 ms`), `qsa_sparse_attn_nvfp4_prefill` (`66.6 ms`), `nvfp4_dequant` + cuBLASLt (`~100 ms`) |
+| Live `512K` Ion Studio (`4096 tok`, `T=0.7`, `think xhigh` poem) | `272.9 tok/s` (`15.01s`) | `T>0` bitonic top-k sort, `DRAFT_VOCAB_SHORTLIST = 98_304`, hardcoded `tree_temp = 1.0`, `lm_head` BF16-dequant path |
+| Live `512K` mixed `T=0.7` chat (5 prompts) | `306.4 tok/s` agg (`237.7 - 487.7 tok/s`) | Same + multi-turn `</think>` prefix-cache miss on turn 2+ |
+| Live `512K` cold prefill needle (`14K` / `65K`) | `5.10s` (`~2,691 tok/s`) / `25.26s` (`~2,517 tok/s`), both PASS | Scalar `gdn_recurrence_reg128`, scalar sparse QSA prefill, discarded `lm_head` on every 512-tok chunk, `O(L^2)` BPE |
+| Media pipelines (`Ideogram-4.6`, `FLUX.2`, `Qwen-Image-2.1`, `MiniMax-H3`) | 5 models discovered | FP8 unaligned-token fallback (15/16 prompts), non-double-buffered `d256` attn, wrong Qwen3-VL CLIP norm, MiniMax-H3 clip A/V drift, per-step `cuMemAlloc`, ~80 VAE syncs/tile |
+| Language & hygiene | 3 `.cpp` files (`scripts/w3tc/fit*.cpp`), 4,488 comment lines, 35 files >800L (`forward.rs` 6,411L) | C++ ctypes encoders, ~1,500 LOC duplicated media code, stale docs |
+
+---
+
+## Architecture Change Diagram
+
+### Before
+
+```mermaid
+flowchart LR
+  subgraph Client["Ion Studio & CLI"]
+    UI["Ion Studio (3 raw HTTP clients, UI-thread dialogs, hardcoded presets)"]
+    CLI["ion CLI / TUI (ANSI theme, --lazy 404s)"]
+  end
+  subgraph Server["ion serve"]
+    HUB["ServerHub (blocking codecs on Tokio, unbounded artifacts)"]
+    WRK["Worker (busy-spin risk, </think> trim breaks prefix cache)"]
+  end
+  subgraph LLM["Qwen4 + DFlash2 Engine"]
+    PRE["Prefill (scalar GDN 222ms, scalar QSA, wasted chunk lm_head, 2x256 W3)"]
+    DEC["Decode M=16 (ResidualFp4 capped, 98K draft cap, unscaled idx_k, 1024 bitonic, serial graph nodes)"]
+  end
+  subgraph Media["Image & Video Pipelines"]
+    DIT["4 DiTs (FP8%16 fallback, 1-buf d256 attn, per-step cuMemAlloc, no graphs, 1500L dup)"]
+    VLM["Qwen3-VL (wrong CLIP norm, 622MB INT8 embed upload)"]
+    VAE["VAEs (80 syncs/tile, u8 tile blend, MiniMax clip A/V drift, lossy AVI->MP4)"]
+  end
+  subgraph Tools["Scripts & Codebase"]
+    CPP["scripts/w3tc/*.cpp + 4,488 comments + 6,411L forward.rs"]
+  end
+  Client --> Server
+  Server --> LLM
+  Server --> Media
+```
+
+### After
+
+```mermaid
+flowchart LR
+  subgraph Client["Ion Studio & CLI"]
+    UI["Ion Studio (shared chunked SSE client, async dialogs, dynamic metadata presets, design.md compliant)"]
+    CLI["ion CLI / TUI (RGB dark theme, --lazy fixed, unified client)"]
+  end
+  subgraph Server["ion serve"]
+    HUB["ServerHub (spawn_blocking codecs, bounded Bytes artifacts, accurate step telemetry)"]
+    WRK["Worker (clean idle park, 99%+ multi-turn prefix cache hit)"]
+  end
+  subgraph LLM["Qwen4 + DFlash2 Engine"]
+    PRE["Prefill (TC chunked WY GDN, fast sparse QSA, native FP4 GEMM, skip chunk lm_head, TileM=16 W3)"]
+    DEC["Decode M=16 (broad FP4xFP4 incl. lm_head, full/smart DFlash2 vocab + aligned temp, fused HC+pack, PDL overlap, shared QSA KV, scaled idx_k, FP64 RoPE)"]
+  end
+  subgraph Media["Image & Video Pipelines"]
+    DIT["4 DiTs (padded FP8 TC, 2-buf d256 attn, persistent workspaces, CUDA Graphs, overlapped streaming, shared helpers)"]
+    VLM["Qwen3-VL (exact 0.5/0.5 norm, host INT8 gather, shared QKV FWHT, d72 MMA attn)"]
+    VAE["VAEs (async fused VAEs, f32 tile feathering, synced MiniMax A/V, direct raw->H.264)"]
+  end
+  subgraph Tools["Scripts & Codebase"]
+    CPP["Pure Rust/CUDA + Python only, modular crates, 0 source comments, refreshed docs, morning dashboard"]
+  end
+  Client --> Server
+  Server --> LLM
+  Server --> Media
+```
+
+---
+
+## Work Backlog (9 Waves, 39 Tasks + Iterative Roofline Push)
+
+### Wave 1: High-ROI Correctness Bugs & Zero-Risk Instant Speedups
+- [ ] **T01** - Prefill fast-path: skip intermediate `final_norm`, `lm_head`, and `stream.synchronize()` (`forward.rs`)
+- [ ] **T02** - Fix Qwen3-VL vision normalization (`mean/std = 0.5` from `preprocessor_config.json`) (`qwen3_vl/vision.rs`)
+- [ ] **T03** - Fix LLM CUDA hazards (`ion_fp8_hc_down16_reduce` OOB delete, `AdaptiveThreshold` MoE `0xFFFFFFFFu` sentinel, `ion_qsa_dedup_blocks` bounds check, async pinned `kv_block_table`) (`quant_linear.cu`, `moe.cu`, `qsa.cu`, `ops/qsa.rs`, `state.rs`)
+- [ ] **T04** - Fix media numerical, safety, and tile-blending bugs (SM>=89 FP8 attn gate, `head_dim` validation, BF16/F16 LoRA `.alpha`, two-pass variance, `f32` VAE tile feathering, `sage_scratch` lifetime, max-layer staging estimate, stale `factory.rs` error)
+- [ ] **T05** - Fix server busy-spin deadlock, multi-turn `</think>` prefix-cache break (target 99%+ hit), accurate media `out.steps` telemetry, cached 1s hardware snapshot, switching state, 422 `ErrorEnvelope`, monotonic/entropy default seed
+- [ ] **T06** - Zero-allocation BPE tokenizer (`>10x` faster 128K-512K tokenization) & cross-platform parallel PLE prefill (`bpe.rs`, `ple.rs`)
+
+### Wave 2: Bottom-Up Blackwell `sm_120` LLM Decode Kernels & Speculative Quality
+- [ ] **T07** - Broaden native Blackwell FP4xFP4 `ResidualFp4` (`ion_dense_a4r_m16`) to `lm_head`, `out_proj`, `o_proj`, `shared_expert` + optimize `project_m16` coalescing/tiling + enable `tile_nvfp4` on DGX Spark
+- [ ] **T08** - Remove DFlash2 `98,304` vocab blind spot (`<|im_end|>`, `<think>`, CJK/code) + target-aligned `tree_temp` + optimal tree deepening
+- [ ] **T09** - M=16 QSA cross-row KV block sharing + `wmma` Tensor-Core compressed indexer for `prefix_only` + dynamic `pos_ptr`
+- [ ] **T10** - Optimize `ion_gdn_verify_readonly128_tree` (`#1` decode kernel: Q/K L2 & Gram dedup) + uniform W3 compact parity + cross-layer HC fusion in `forward.rs` + zero-alloc `commit_tree_path`
+- [ ] **T11** - Low-barrier warp/shortlist `T>0` top-k tree sampling (drop 55-barrier 1024-way bitonic sort for `top_k <= 64`) + single-pass cuBLASLt BF16 `lm_head`
+- [ ] **T12** - DGX Spark GPU-side official sharded PLE gather + hybrid KV direct hot-page reads when `!all_hot`
+
+### Wave 3: Deep Blackwell Kernel Fusion, PDL Overlap & Model Fidelity Upgrade
+- [ ] **T13** - Fuse HyperConnections (`1.23 ms/step`, 161 launches/step) & fuse RMSNorm/HC-inject directly into `ion_pack_a4r` (eliminate BF16 intermediate HBM round-trips before FP4 MMA)
+- [ ] **T14** - W3/W2 MoE decode roofline push (`tc_gate/down_ns_v3_m16_compact`, `#1` decode subsystem `2.11 ms/step`): `ncu`-guided instruction/register/SMEM scheduling, fused router/tile-prep, eliminate tail wave stalls
+- [ ] **T15** - Blackwell `sm_120` Programmatic Dependent Launch (PDL / `griddepcontrol`) inside the M=16 CUDA Graph + redundant graph-node pruning to overlap consecutive kernel prologues/epilogues across all 40 layers
+- [ ] **T16** - Deep Model Quality Audit & Upgrade (`Qwen4-35B-A3B` + `DFlash2`): run Basalt `bf16_fidelity` + `human-eval` + long-context + `T=0.7` quality audit; optimize residual-FP4 scaling / sensitive-layer precision / DFlash2 target-tap & SAM blending to push both output fidelity and acceptance higher
+
+### Wave 4: LLM Prefill Speed (3x-5x Faster) & 512K Long-Context Recall
+- [ ] **T17** - Tensor-Core chunked WY GDN prefill (`ion_gdn_recurrence_reg128`, `#1` prefill bottleneck `222 ms` at 3K / `~10s` at 65K -> TF32/BF16 `mma` WY chunked recurrence)
+- [ ] **T18** - Fast batched / Tensor-Core sparse QSA prefill beyond 2K tokens (`66.6 ms` at 3K)
+- [ ] **T19** - Native Blackwell FP4/FP8 prefill GEMM + single-pass `TileM=16` W3/W2 prefill MoE (`175.6 ms` at 3K)
+- [ ] **T20** - 512K Long-Context Recall: per-group scaled FP8 `idx_k_cache` + FP64 RoPE phase precision (verify `14K` + `65K` + `128K` + `256K` needle retrieval)
+
+### Wave 5: Image & Video Media Pipelines (Speed + Visual/Audio Quality)
+- [ ] **T21** - Pad FP8 media GEMM rows to 16 + shared-input QKV/MLP transforms across FP8, `convrot_256` (108 fewer FWHTs), and NVFP4
+- [ ] **T22** - Double-buffer Ideogram-4.6 `d256` Flash Attention (1.5-2.5x faster), Qwen3-VL `d72` MMA path, double-buffered 2-pass NVFP4-AWQ GEMM, fused Norm+AdaLN, warp-per-head `ion_head_rmsnorm_bf16`
+- [ ] **T23** - Persistent DiT workspaces, GPU Euler/2M step, DtoD `static_cond_gpu`, static text/RoPE caching, overlapped `DoubleBufferedStaging` in `MiniMaxH3DiT` & `QwenImage21DiT`, host INT8 Qwen3-VL embed gather (-622 MB VRAM), pre-unswizzled NVFP4 scales, and CUDA Graph capture for resident DiTs
+- [ ] **T24** - VAE & Audio-VAE speed overhaul (FLUX.2 zero mid-tile syncs + coalesced spatial attn/groupnorm, Qwen-Image `VaeScratch` + GPU `avg_down_3d`, MiniMax-H3 BF16 resident ViT + fused AdaLN, batched L/R Audio VAE)
+- [ ] **T25** - Fix MiniMax-H3 multi-clip 3-frame drop + dynamic `fps` A/V sync + consistent 2M solver; Qwen-Image TeaCache CFG sync + HiRes VRAM guard; wire LoRAs into FLUX.2 & Ideogram-4.6; direct raw RGB -> `ffmpeg` H.264 lossless pipe
+
+### Wave 6: Server, CLI & Ion Studio UI Reliability, UX & `docs/design.md` Compliance
+- [ ] **T26** - Non-blocking `spawn_blocking` media codecs + zero-copy bounded `ArtifactStore` + multi-turn prefix cache tuning (verify 99%+ hit rate)
+- [ ] **T27** - Unified chunked-aware HTTP/1.1 + SSE client across CLI and Studio + `--lazy` fixes + timeout/EOF validation
+- [ ] **T28** - Fix Studio `<think>` reasoning fold, `ChatDone` scroll, `user_bubble` wrap, error retry preservation, `ProgressStage::Saving` backwards jump, and dynamic model metadata presets (Ideogram 12-step CFG 1.0, FLUX.2 4-step, multi-LoRA, 10/6 attachments)
+- [ ] **T29** - Eliminate Studio UI stalls (async file dialogs/IO), pause unfocused blink, cache shaped text & markdown, bound video RAM, full `docs/design.md` + TUI RGB dark canvas polish
+
+### Wave 7: Pure Rust/CUDA + Python Compliance, Deduplication & Structural Cleanup
+- [ ] **T30** - Port `scripts/w3tc/{fit,fit_v2,fit_w2}.cpp` to bit-identical multi-threaded Rust, delete all `.cpp` & `__pycache__` (0 non-Rust/CUDA/Python source files), add Ideogram-4.6 to `download_media_models.py`
+- [ ] **T31** - Deduplicate ~1,500 LOC across media pipelines/VAEs/encoders, fix `Ideogram46` prompt formatting, honor VAE configs, delete dead `_keep_imports_used`
+- [ ] **T32** - Modularize oversized LLM runtime files (`forward.rs`, `weights.rs`, `qsa.cu`, `w3_fp4.cu`) & prune dead CUDA kernels
+- [ ] **T33** - Clean up oversized CLI/server/UI files (`hub.rs`, `worker.rs`, `app.rs`, `text_input.rs`, `tui/app.rs`), dead state, and clippy suppressions
+
+### Wave 8: Second-Pass Autonomous `nsys` + `ncu` Roofline Push & Independent Code Review (Until ~07:15 AM)
+- [ ] **T34** - Fresh full-stack `nsys` + `ncu` profile across LLM `32K`/`512K` decode, `65K` prefill, and all 4 media pipelines to surface the NEW top bottlenecks
+- [ ] **T35** - Execute targeted second-pass kernel/runtime optimizations driven by `T34` until hitting hardware bandwidth/compute rooflines or 07:15 AM
+- [ ] **T36** - Independent read-only review (`gpt-6.2-sol xhigh`) of accumulated overnight changes + fix any high/medium findings
+
+### Wave 9: 100% Comment Removal, Docs Refresh, Final Verification Gate & Morning Visualization (~07:15 - 07:55 AM)
+- [ ] **T37** - Convert 69 `clap` `///` CLI help lines to `#[arg(help = "...")]` / `#[command(about = "...")]`, strip **100% of comments** across all `.rs`, `.cu`, `.cuh`, and `.py` files (literally 0 comment tokens remaining), run `cargo fmt --all`, verify `ion --help` & `clippy -D warnings`
+- [ ] **T38** - Refresh `README.md` and `docs/*.md` with verified final architecture, kernel counts, model catalog, and overnight metrics
+- [ ] **T39** - Final verification gate (`clippy`, release `ion.exe` + `ion-ui.exe`, `compute-sanitizer`, `ion verify`, `bf16_fidelity`, `32K`/`512K` `ion bench`, `nsys` vs `overnight-base`, live `512K` determinism/poem/chat/99% prefix cache/`14K`+`65K`+`128K` needles, live all-5-models media checks), leave GPU idle, and render interactive morning HTML visualization (`html_preview` + `html_render`)
+
+---
+
+## Execution Log
+
+- **2026-12-10 23:25:** Base checkpoint committed on `main` at `bdc8c57` (tag `overnight-base`).
+- **2026-12-10 23:47:** User approved full overnight run with expanded bottom-up scope, 100% comment removal, no new committed tests, and morning visualization. Locking `docs/overnight-plan.md` and launching Wave 1 across 3 parallel `gpt-6.2-sol (high)` worktree workers.
