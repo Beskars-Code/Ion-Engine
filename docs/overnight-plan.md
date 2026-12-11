@@ -163,6 +163,15 @@ flowchart LR
 
 ---
 
+## Wave 10 (Qwen4-35B-A3B on RTX 5080)
+
+Scope: Qwen4 inference on the RTX 5080 only. Same rules as the overnight run: Rust/CUDA plus Python scripts, no comments, no new tests, evidence from real runs, local commits on `main`, GPU FIFO protocol v2. Quality bar: Basalt unchanged, greedy outputs identical unless a change is explained and measured, live sampling stays lossless.
+
+- [ ] **W10A** Prefill chunk sizing: the fixed 512-token chunk (`DEFAULT_SCRATCH_CHUNK`) re-streams all 11.3 GB of routed experts per chunk (15.3 ms/chunk at 3K and 65K). VRAM-aware larger chunks, draft prefill on tensor cores (GEMV today, 485 ms at 65K), HC FP8 dequant amortized, then the 65K host gap (10.84 s TTFT vs 9.31 s GPU) and the 256K prefill cliff (1,316 vs 4,827 tok/s at 128K).
+- [ ] **W10B** Decode launch reduction: 1,293 launches and ~2.3 ms in sub-4 us kernels per 32K step; group the M=16 projections (141 NVFP4 + 90 BF16 launches) and fold glue kernels. Target at least 0.8 ms/step.
+- [ ] **W10C** Decode weight streaming: modeled 352 of 811 GB/s; staged weight pipelines for routed experts, HyperConnections, dense residual FP4, GDN verify and QSA decode, guided by Nsight Compute. Target at least 0.8 ms/step at 32K plus long-context attention gains at 512K.
+- [ ] **W10D** Live sampled decode: ~11 ms per sampled step vs 9.6 ms greedy bench step at 512K, 3.2 tokens per step at T=0.7 vs 7.7 greedy. Remove live-path overhead and raise acceptance with lossless methods only.
+
 ## Execution Log
 
 - **2026-12-10 23:25:** Base checkpoint committed on `main` at `bdc8c57` (tag `overnight-base`).
@@ -195,3 +204,4 @@ flowchart LR
 - **2026-12-11 06:16:** Merged T32 (`b29e23b`): `forward.rs` 6,581 -> 638 lines (new `forward/` modules: batched_decode, capture, decode, gdn, hyperconn, layer, linear, memory, moe, mtp, ple, prefill, qsa, sampling, verify) and `weights.rs` 2,947 -> 558 lines (hyperconn, layer, linear, mixers, moe, mtp, tensor); dead kernels `ion_sample_topk_merge` and `tc_swiglu` removed. Merged T37b (`8a2e09a`): 2,323 remaining comments stripped from HAL, runtime and LLM kernels; repo-wide check reports zero comments in `crates/` and `scripts/`. Bench 926.2 tok/s (222/222), Basalt identical, CLI help identical.
 - **2026-12-11 06:30:** Merged Wave 8 media (`e79505c`): per-phase profile of all four models, weight-load lookahead, repeated-prompt work reuse and faster VAE decode. Cold requests FLUX.2 FP8 31.9 -> 27.6 s, Ideogram FP8 19.8 -> 15.6 s, Qwen-Image 12.6 -> 10.1 s; MiniMax 49-frame warm 6.64 -> 5.29 s; the earlier MiniMax cold regression did not reproduce on fresh main (31.0 s). All 17 profiled artifacts byte-identical. Workspace clippy (including ion-ui) clean; zero comments repo-wide.
 - **2026-12-11 06:40:** T39 final gate, base `bdc8c57` vs final main, same RTN pack: 32K decode 844.1 -> 914.8 tok/s, 512K decode 687.5 -> 760.6 tok/s, TTFT 178 -> 95 ms at 32K, 1,046 -> 505 ms at 3K, 5.96 -> 2.50 s at 16K, 24.09 -> 10.91 s at 65K; Basalt identical. GPTQ experts promoted to default `ion-v1` (RTN kept as `ion-v1-rtn`): 32K 857.3 tok/s, 512K 717.9 tok/s, smoke KL 0.361 -> 0.284, wide 0.245 -> 0.217. Live: poem 120 -> 286 tok/s, mixed 175 -> 419 tok/s, prefix reuse 99.9%, needles 14K/65K/128K/256K PASS (256K prefill only 1,316 tok/s, roadmap), compute-sanitizer 0 errors. Media warm: FLUX.2 50.8 -> 19.5 s, Ideogram 16.8 -> 5.6 s, Qwen-Image 2.4 -> 2.1 s, MiniMax 7.9 -> 6.5 s; MP4 write needs `ffmpeg` on PATH. T36 review dropped by request; morning visualization at `Z:\ion-overnightiz\index.html`. GPU idle, no server on 8080.
+- **2026-12-11 08:15:** Wave 10 opened (Qwen4 on RTX 5080 only) from the final-gate profiles: W10A prefill chunk sizing, W10B decode launch reduction, W10C decode weight streaming, W10D live sampled decode. Implementation on gpt-6.2-sol high in worktrees from `3a2719e`.
