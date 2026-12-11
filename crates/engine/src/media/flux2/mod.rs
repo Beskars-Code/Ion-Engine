@@ -13,6 +13,7 @@ pub mod dit;
 pub mod text_encoder;
 pub mod vae;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
@@ -29,17 +30,19 @@ use self::text_encoder::{Flux2PromptCache, Flux2TextEncoder};
 use self::vae::Flux2Vae;
 use crate::error::{EngineError, Result};
 use crate::media::codec::{encode_latent_preview_png, resize_image};
-use crate::media::scheduler::{FlowMatchConfig, FlowMatchEulerScheduler, NoiseScheduler};
+use crate::media::scheduler::{FlowMatchConfig, FlowMatchEulerScheduler};
 use crate::media::streaming::{GpuBuffer, f32_to_bf16_bytes};
 use crate::media::{
     ImageBuffer, ImageOutput, ImageRequest, MediaPipeline, ProgressCallback, ProgressEvent,
-    ProgressStage, check_cancelled,
+    ProgressStage, check_cancelled, resolve_registered_lora,
 };
 
 /// Maximum area for conditioning reference images (`1024 x 1024`, matches Diffusers FLUX.2 Klein).
 const MAX_CONDITION_IMAGE_AREA: u64 = 1024 * 1024;
 /// Minimum free VRAM required before loading `AutoencoderKLFlux2` without evicting a warm DiT.
 const MIN_FREE_VRAM_FOR_VAE: u64 = 2_600_000_000;
+
+type DitCacheKey = Option<(PathBuf, u32)>;
 
 pub struct Flux2KleinPipeline {
     manifest: ModelManifest,
@@ -48,7 +51,7 @@ pub struct Flux2KleinPipeline {
     ops: KernelOps,
     linear: MediaLinearRunner,
     prompt_cache: Flux2PromptCache,
-    cached_dit: Option<Flux2DiT>,
+    cached_dit: Option<(DitCacheKey, Flux2DiT)>,
     active_vram: u64,
     total_vram: u64,
 }
@@ -154,6 +157,8 @@ impl Flux2KleinPipeline {
         cancel: Option<&AtomicBool>,
     ) -> Result<ImageOutput> {
         req.validate(&self.manifest)?;
+        let lora_path = resolve_registered_lora(&self.manifest, req.lora.as_deref())?;
+        let lora_key = lora_path.map(|path| (path, req.lora_strength.to_bits()));
         check_cancelled(cancel)?;
         let started = Instant::now();
 
@@ -303,7 +308,12 @@ impl Flux2KleinPipeline {
         }
 
         // Stage 3: Load (or reuse) Flux2DiT and run empirical-mu FlowMatch Euler denoising.
-        if self.cached_dit.is_none() {
+        if self
+            .cached_dit
+            .as_ref()
+            .is_none_or(|(key, _)| *key != lora_key)
+        {
+            self.cached_dit = None;
             self.emit(
                 on_progress,
                 started,
@@ -315,8 +325,11 @@ impl Flux2KleinPipeline {
             );
             let dit_paths = self.manifest.component_weight_paths("transformer")?;
             let free = self.free_vram_bytes();
-            let dit = Flux2DiT::open(dit_cfg.clone(), &dit_paths, free)?;
-            self.cached_dit = Some(dit);
+            let selection = lora_key
+                .as_ref()
+                .map(|(path, strength)| (path.as_path(), f32::from_bits(*strength)));
+            let dit = Flux2DiT::open(dit_cfg.clone(), &dit_paths, free, selection)?;
+            self.cached_dit = Some((lora_key, dit));
         }
 
         let scale = vae_cfg.total_scale_factor();
@@ -346,22 +359,60 @@ impl Flux2KleinPipeline {
             self.ops
                 .philox_randn_f32(&self.stream, noise_gpu.ptr(), lat_elems as u64, req.seed)?;
         }
-        self.stream.synchronize()?;
-        let mut latents_hwc = noise_gpu.read_f32(lat_elems)?;
-        drop(noise_gpu);
 
         let scheduler = FlowMatchEulerScheduler::new(FlowMatchConfig::flux2_klein());
         let schedule = scheduler.build_flux2_schedule(req.steps as usize, target_tokens);
         let total_steps = schedule.steps() as u32;
 
-        // Pre-concatenate static reference latent BF16 bytes once.
+        let image_gpu = GpuBuffer::alloc(img_len * patch_ch * 2)?;
         let ref_tail_bf16: Vec<u8> = ref_bf16_chunks.into_iter().flatten().collect();
-        let mut img_input_bf16 = Vec::with_capacity(img_len * patch_ch * 2);
+        unsafe {
+            image_gpu
+                .ptr()
+                .offset(lat_elems * 2)
+                .copy_from_host(&ref_tail_bf16)?;
+        }
+        let velocity_gpu = GpuBuffer::alloc(lat_elems * 2)?;
+        let preview_gpu = on_progress
+            .map(|_| GpuBuffer::alloc(lat_elems * 4))
+            .transpose()?;
+        let (_, dit) = self.cached_dit.as_ref().expect("cached_dit loaded");
+        let workspace = dit.workspace(
+            &self.stream,
+            txt_len,
+            img_len,
+            target_tokens,
+            rope_cos_gpu.ptr(),
+            rope_sin_gpu.ptr(),
+        )?;
+        let timestep_inputs = dit.timestep_inputs(&schedule.timesteps)?;
+        let guidance =
+            dit.guidance_embedding(&self.ops, &self.linear, &self.stream, req.guidance_scale)?;
+        let text = dit.project_text(
+            &self.ops,
+            &self.linear,
+            &self.stream,
+            &pos_embeds.hidden_bf16,
+            txt_len,
+        )?;
+        let uncond = neg_embeds
+            .as_ref()
+            .map(|neg| -> Result<_> {
+                let text = dit.project_text(
+                    &self.ops,
+                    &self.linear,
+                    &self.stream,
+                    &neg.hidden_bf16,
+                    txt_len,
+                )?;
+                Ok((text, GpuBuffer::alloc(lat_elems * 2)?))
+            })
+            .transpose()?;
 
         let (res_d, res_s) = self
             .cached_dit
             .as_ref()
-            .map_or((0, 0), Flux2DiT::resident_counts);
+            .map_or((0, 0), |(_, dit)| dit.resident_counts());
         let residency_note = if res_d == dit_cfg.num_layers && res_s == dit_cfg.num_single_layers {
             "resident".to_owned()
         } else {
@@ -376,71 +427,70 @@ impl Flux2KleinPipeline {
             check_cancelled(cancel)?;
             let t_step = Instant::now();
             let sigma = schedule.sigmas[step_idx];
-            let timestep_1000 = schedule.timesteps[step_idx];
             let dt = schedule.dt(step_idx);
+            let timestep = timestep_inputs
+                .ptr()
+                .offset(step_idx * dit_cfg.timestep_guidance_channels * 2);
 
-            img_input_bf16.clear();
-            img_input_bf16.extend_from_slice(&f32_to_bf16_bytes(&latents_hwc));
-            img_input_bf16.extend_from_slice(&ref_tail_bf16);
-
-            let dit = self.cached_dit.as_mut().expect("cached_dit loaded");
-            let v_pos = dit.forward(
+            unsafe {
+                self.ops.f32_to_bf16(
+                    &self.stream,
+                    noise_gpu.ptr(),
+                    image_gpu.ptr(),
+                    lat_elems as u64,
+                )?;
+            }
+            let (_, dit) = self.cached_dit.as_mut().expect("cached_dit loaded");
+            dit.forward(
                 &self.ops,
                 &self.linear,
                 &self.stream,
-                &img_input_bf16,
-                img_len,
-                target_tokens,
-                &pos_embeds.hidden_bf16,
-                txt_len,
-                timestep_1000,
-                req.guidance_scale,
-                rope_cos_gpu.ptr(),
-                rope_sin_gpu.ptr(),
+                image_gpu.ptr(),
+                text.ptr(),
+                timestep,
+                guidance.as_ref().map(GpuBuffer::ptr),
+                &workspace,
+                velocity_gpu.ptr(),
             )?;
-
-            let vel = if let Some(neg) = &neg_embeds {
+            if let Some((neg_text, neg_velocity)) = &uncond {
                 check_cancelled(cancel)?;
-                let v_neg = dit.forward(
+                dit.forward(
                     &self.ops,
                     &self.linear,
                     &self.stream,
-                    &img_input_bf16,
-                    img_len,
-                    target_tokens,
-                    &neg.hidden_bf16,
-                    txt_len,
-                    timestep_1000,
-                    req.guidance_scale,
-                    rope_cos_gpu.ptr(),
-                    rope_sin_gpu.ptr(),
+                    image_gpu.ptr(),
+                    neg_text.ptr(),
+                    timestep,
+                    guidance.as_ref().map(GpuBuffer::ptr),
+                    &workspace,
+                    neg_velocity.ptr(),
                 )?;
-                let g = req.guidance_scale;
-                v_pos
-                    .iter()
-                    .zip(v_neg.iter())
-                    .map(|(&vp, &vn)| vn + g * (vp - vn))
-                    .collect::<Vec<f32>>()
-            } else {
-                v_pos
-            };
+            }
 
-            // Live `x0_hat = x_t - sigma * v` preview for Ion Studio progress stream.
-            let preview_b64 = if on_progress.is_some()
-                && (step_idx == 0 || (step_idx + 1) % 2 == 0 || step_idx + 1 == schedule.steps())
-            {
-                let x0_hat: Vec<f32> = latents_hwc
-                    .iter()
-                    .zip(vel.iter())
-                    .map(|(&x, &v)| x - sigma * v)
-                    .collect();
-                encode_latent_preview_png(&x0_hat, lh, lw, patch_ch, 256)
+            let preview = preview_gpu.as_ref().filter(|_| {
+                step_idx == 0 || (step_idx + 1) % 2 == 0 || step_idx + 1 == schedule.steps()
+            });
+            unsafe {
+                self.ops.dit_euler_step(
+                    &self.stream,
+                    noise_gpu.ptr(),
+                    velocity_gpu.ptr(),
+                    uncond.as_ref().map(|(_, velocity)| velocity.ptr()),
+                    req.guidance_scale,
+                    dt,
+                    preview.map(GpuBuffer::ptr),
+                    -sigma,
+                    lat_elems as u64,
+                )?;
+            }
+            self.stream.synchronize()?;
+            let preview_b64 = if let Some(preview) = preview {
+                let estimate = preview.read_f32(lat_elems)?;
+                encode_latent_preview_png(&estimate, lh, lw, patch_ch, 256)
                     .map(|png| BASE64.encode(&png))
             } else {
                 None
             };
-
-            scheduler.step_host(&mut latents_hwc, &vel, dt);
 
             self.emit(
                 on_progress,
@@ -458,6 +508,18 @@ impl Flux2KleinPipeline {
             );
         }
 
+        let latents_hwc = noise_gpu.read_f32(lat_elems)?;
+        drop((
+            noise_gpu,
+            workspace,
+            timestep_inputs,
+            image_gpu,
+            velocity_gpu,
+            preview_gpu,
+            guidance,
+            text,
+            uncond,
+        ));
         drop(rope_cos_gpu);
         drop(rope_sin_gpu);
         let _ = self.ops.release_scratch(&self.stream);

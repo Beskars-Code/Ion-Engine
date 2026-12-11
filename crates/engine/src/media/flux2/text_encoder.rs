@@ -431,31 +431,19 @@ impl Flux2TextEncoder {
                     eps: c.rms_norm_eps,
                 },
             )?;
-            linear.forward(
+            linear.forward_triple_shared_x(
                 ops,
                 stream,
+                norm_buf.ptr(),
+                seq_len,
                 &layer.q_proj,
-                norm_buf.ptr(),
                 q_buf.ptr(),
-                seq_len,
                 &[],
-            )?;
-            linear.forward(
-                ops,
-                stream,
                 &layer.k_proj,
-                norm_buf.ptr(),
                 k_buf.ptr(),
-                seq_len,
                 &[],
-            )?;
-            linear.forward(
-                ops,
-                stream,
                 &layer.v_proj,
-                norm_buf.ptr(),
                 v_buf.ptr(),
-                seq_len,
                 &[],
             )?;
 
@@ -574,23 +562,13 @@ impl Flux2TextEncoder {
                     eps: c.rms_norm_eps,
                 },
             )?;
-            linear.forward(
+            linear.forward_pair_shared_x(
                 ops,
                 stream,
-                &layer.gate_proj,
                 norm_buf.ptr(),
-                gate_buf.ptr(),
                 seq_len,
-                &[],
-            )?;
-            linear.forward(
-                ops,
-                stream,
-                &layer.up_proj,
-                norm_buf.ptr(),
-                up_buf.ptr(),
-                seq_len,
-                &[],
+                (&layer.gate_proj, gate_buf.ptr(), &[]),
+                (&layer.up_proj, up_buf.ptr(), &[]),
             )?;
             ops.swiglu_pair_bf16(
                 stream,

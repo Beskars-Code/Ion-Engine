@@ -17,8 +17,8 @@ pub use w3::{W3CompactTiles, w3_workspace_bytes};
 pub use deltanet::{GdnCommitLayer, GdnConvArgs, GdnDecodeArgs, GdnRecurrenceArgs};
 pub use dflash::{DflashScalar, DflashTreeParams};
 pub use diffusion::{
-    AdalnGateAddArgs, AdalnModulateArgs, AttentionMaskMode, DenseSdpaArgs, LayerNormArgs,
-    RopeTableArgs,
+    AdalnGateAddArgs, AdalnModulateArgs, AttentionMaskMode, DenseSdpaArgs, DiTSdpaWorkspace,
+    LayerNormArgs, RopeTableArgs,
 };
 pub use elementwise::{
     DilatedConvArgs, GatedResidualMixArgs, GroupedRmsNormArgs, HyperConnAddArgs, HyperConnMixArgs,
@@ -46,7 +46,7 @@ use std::sync::Mutex;
 
 use crate::error::Result;
 use crate::images;
-use ion_hal::{DevicePtr, DiscreteVramArena, MemoryBackend, Module, Region, Stream};
+use ion_hal::{DevicePtr, DiscreteVramArena, Event, MemoryBackend, Module, Region, Stream};
 
 /// Reusable scratch buffers for Blackwell/Ada FP8 SageAttention (`head_dim = 128`).
 pub(crate) struct SageScratch {
@@ -58,6 +58,8 @@ pub(crate) struct SageScratch {
     pub(crate) v_amax: Region,
     pub(crate) cap_kv_tiles_total: usize,
     pub(crate) cap_heads: usize,
+    ready: Event,
+    has_pending_use: bool,
 }
 
 impl SageScratch {
@@ -84,6 +86,8 @@ impl SageScratch {
             v_amax,
             cap_kv_tiles_total: kv_tiles_total,
             cap_heads: kv_heads,
+            ready: Event::new_sync_only()?,
+            has_pending_use: false,
         })
     }
 
@@ -99,6 +103,37 @@ impl SageScratch {
             self.k_mean.device_ptr(),
             self.v_amax.device_ptr(),
         )
+    }
+
+    fn wait_in(&self, stream: &Stream) -> Result<()> {
+        if self.has_pending_use {
+            stream.wait_event(&self.ready)?;
+        }
+        Ok(())
+    }
+
+    fn record_use(&mut self, stream: &Stream) -> Result<()> {
+        if let Err(err) = self.ready.record(stream) {
+            stream.synchronize()?;
+            self.has_pending_use = false;
+            return Err(err.into());
+        }
+        self.has_pending_use = true;
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        if self.has_pending_use {
+            self.ready.synchronize()?;
+            self.has_pending_use = false;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for SageScratch {
+    fn drop(&mut self) {
+        let _ = self.finish();
     }
 }
 
@@ -144,7 +179,8 @@ impl KernelOps {
     /// Synchronizes `stream` and releases transient attention scratch VRAM between stages.
     pub fn release_scratch(&self, stream: &Stream) -> Result<()> {
         let mut guard = self.sage_scratch.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.is_some() {
+        if let Some(scratch) = guard.as_mut() {
+            scratch.finish()?;
             stream.synchronize()?;
             *guard = None;
         }

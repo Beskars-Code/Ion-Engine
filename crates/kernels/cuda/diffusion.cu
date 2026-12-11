@@ -16,40 +16,46 @@ __device__ __forceinline__ float gelu_tanh_f32(float x) {
 }
 
 // LayerNorm with optional affine weight and bias (`weight` / `bias` may be null).
-extern "C" __global__ void ion_layernorm_bf16(
+template <bool Rms, bool Modulate>
+__device__ __forceinline__ void norm_bf16(
     const __nv_bfloat16* x,
     const __nv_bfloat16* weight,
     const __nv_bfloat16* bias,
     __nv_bfloat16* out,
     uint32_t rows,
     uint32_t dim,
-    float eps
+    float eps,
+    const __nv_bfloat16* scale,
+    const __nv_bfloat16* shift
 ) {
     uint32_t row = blockIdx.x;
     if (row >= rows) return;
 
     extern __shared__ float smem[];
     float* s_sum = smem;
-    float* s_sq  = smem + blockDim.x;
+    float* s_sq = Rms ? smem : smem + blockDim.x;
 
     const __nv_bfloat16* r_in = x + static_cast<uint64_t>(row) * dim;
     __nv_bfloat16* r_out = out + static_cast<uint64_t>(row) * dim;
 
-    float sum = 0.0f;
-    for (uint32_t i = threadIdx.x; i < dim; i += blockDim.x) {
-        sum += __bfloat162float(r_in[i]);
-    }
-    s_sum[threadIdx.x] = sum;
-    __syncthreads();
-
-    for (uint32_t stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
-        if (threadIdx.x < stride) {
-            s_sum[threadIdx.x] += s_sum[threadIdx.x + stride];
+    float mean = 0.0f;
+    if constexpr (!Rms) {
+        float sum = 0.0f;
+        for (uint32_t i = threadIdx.x; i < dim; i += blockDim.x) {
+            sum += __bfloat162float(r_in[i]);
         }
+        s_sum[threadIdx.x] = sum;
         __syncthreads();
-    }
 
-    float mean = s_sum[0] / static_cast<float>(dim);
+        for (uint32_t stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+            if (threadIdx.x < stride) {
+                s_sum[threadIdx.x] += s_sum[threadIdx.x + stride];
+            }
+            __syncthreads();
+        }
+
+        mean = s_sum[0] / static_cast<float>(dim);
+    }
     float sq = 0.0f;
     for (uint32_t i = threadIdx.x; i < dim; i += blockDim.x) {
         float centered = __bfloat162float(r_in[i]) - mean;
@@ -66,13 +72,50 @@ extern "C" __global__ void ion_layernorm_bf16(
     }
 
     float var = s_sq[0] / static_cast<float>(dim);
-    float inv_std = rsqrtf(var + eps);
+    float inv_std = Rms ? 1.0f / sqrtf(var + eps) : rsqrtf(var + eps);
 
     for (uint32_t i = threadIdx.x; i < dim; i += blockDim.x) {
         float y = (__bfloat162float(r_in[i]) - mean) * inv_std;
         if (weight) y *= __bfloat162float(weight[i]);
         if (bias)   y += __bfloat162float(bias[i]);
+        if constexpr (Modulate) {
+            float rounded = __bfloat162float(__float2bfloat16(y));
+            float s = __bfloat162float(scale[i]);
+            float sh = shift ? __bfloat162float(shift[i]) : 0.0f;
+            y = rounded * (1.0f + s) + sh;
+        }
         r_out[i] = __float2bfloat16(y);
+    }
+}
+
+extern "C" __global__ void ion_layernorm_bf16(
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* weight,
+    const __nv_bfloat16* bias,
+    __nv_bfloat16* out,
+    uint32_t rows,
+    uint32_t dim,
+    float eps
+) {
+    norm_bf16<false, false>(x, weight, bias, out, rows, dim, eps, nullptr, nullptr);
+}
+
+extern "C" __global__ void ion_norm_adaln_bf16(
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* weight,
+    const __nv_bfloat16* bias,
+    __nv_bfloat16* out,
+    uint32_t rows,
+    uint32_t dim,
+    float eps,
+    const __nv_bfloat16* scale,
+    const __nv_bfloat16* shift,
+    uint32_t rms
+) {
+    if (rms) {
+        norm_bf16<true, true>(x, weight, bias, out, rows, dim, eps, scale, shift);
+    } else {
+        norm_bf16<false, true>(x, weight, bias, out, rows, dim, eps, scale, shift);
     }
 }
 
@@ -221,6 +264,31 @@ extern "C" __global__ void ion_rope_table_bf16(
 }
 
 // Per-head RMSNorm (optional affine `weight[head_dim]`) on `[tokens, heads, head_dim]`.
+template <uint32_t Segments>
+__device__ __forceinline__ float head_rms_sum(
+    const __nv_bfloat16* row, uint32_t lane, uint32_t dim
+) {
+    float sums[Segments] = {};
+    #pragma unroll
+    for (uint32_t segment = 0; segment < Segments; ++segment) {
+        for (uint32_t i = segment * 32u + lane; i < dim; i += Segments * 32u) {
+            float value = __bfloat162float(row[i]);
+            sums[segment] += value * value;
+        }
+    }
+    #pragma unroll
+    for (uint32_t stride = Segments >> 1; stride > 0; stride >>= 1) {
+        #pragma unroll
+        for (uint32_t i = 0; i < stride; ++i) sums[i] += sums[i + stride];
+    }
+    float sum = sums[0];
+    #pragma unroll
+    for (uint32_t stride = 16; stride > 0; stride >>= 1) {
+        sum += __shfl_down_sync(0xffffffffu, sum, stride);
+    }
+    return __shfl_sync(0xffffffffu, sum, 0);
+}
+
 extern "C" __global__ void ion_head_rmsnorm_bf16(
     __nv_bfloat16* x,
     const __nv_bfloat16* weight,
@@ -229,24 +297,23 @@ extern "C" __global__ void ion_head_rmsnorm_bf16(
     uint32_t head_dim,
     float eps
 ) {
-    uint32_t th = blockIdx.x;
-    if (th >= tokens * heads) return;
-    __nv_bfloat16* row = x + static_cast<uint64_t>(th) * head_dim;
+    uint32_t head = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (head >= tokens * heads) return;
+    uint32_t lane = threadIdx.x & 31u;
+    __nv_bfloat16* row = x + static_cast<uint64_t>(head) * head_dim;
 
-    extern __shared__ float smem[];
-    float ss = 0.0f;
-    for (uint32_t i = threadIdx.x; i < head_dim; i += blockDim.x) {
-        float v = __bfloat162float(row[i]);
-        ss += v * v;
+    float ss;
+    if (head_dim <= 32u) {
+        ss = head_rms_sum<1>(row, lane, head_dim);
+    } else if (head_dim <= 64u) {
+        ss = head_rms_sum<2>(row, lane, head_dim);
+    } else if (head_dim <= 128u) {
+        ss = head_rms_sum<4>(row, lane, head_dim);
+    } else {
+        ss = head_rms_sum<8>(row, lane, head_dim);
     }
-    smem[threadIdx.x] = ss;
-    __syncthreads();
-    for (uint32_t stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
-        if (threadIdx.x < stride) smem[threadIdx.x] += smem[threadIdx.x + stride];
-        __syncthreads();
-    }
-    float inv_rms = rsqrtf(smem[0] / static_cast<float>(head_dim) + eps);
-    for (uint32_t i = threadIdx.x; i < head_dim; i += blockDim.x) {
+    float inv_rms = rsqrtf(ss / static_cast<float>(head_dim) + eps);
+    for (uint32_t i = lane; i < head_dim; i += 32u) {
         float y = __bfloat162float(row[i]) * inv_rms;
         if (weight) y *= __bfloat162float(weight[i]);
         row[i] = __float2bfloat16(y);
@@ -949,39 +1016,22 @@ extern "C" __global__ __launch_bounds__(128) void ion_flash_attn_mma_d256_bf16(
     uint64_t kv_stride = static_cast<uint64_t>(kv_heads) * HEAD_DIM;
     uint64_t kv_head_off = static_cast<uint64_t>(kv_head) * HEAD_DIM;
 
-    __shared__ __align__(16) __nv_bfloat16 s_q[BQ][HEAD_DIM];
-    __shared__ __align__(16) __nv_bfloat16 s_kv[BK][HEAD_DIM];
+    __shared__ __align__(16) __nv_bfloat16 s_k[BK][HEAD_DIM];
+    __shared__ __align__(16) __nv_bfloat16 s_v[BK][HEAD_DIM];
 
-    bool q_aligned16 = ((reinterpret_cast<uintptr_t>(q) & 15u) == 0u)
-        && (((q_stride * sizeof(__nv_bfloat16)) & 15u) == 0u)
-        && (((q_head_off * sizeof(__nv_bfloat16)) & 15u) == 0u);
-    bool kv_aligned16 = ((reinterpret_cast<uintptr_t>(k) & 15u) == 0u)
-        && ((reinterpret_cast<uintptr_t>(v) & 15u) == 0u)
-        && (((kv_stride * sizeof(__nv_bfloat16)) & 15u) == 0u)
-        && (((kv_head_off * sizeof(__nv_bfloat16)) & 15u) == 0u);
-
-    // Stage Q[BQ, 256] once into shared memory.
-    for (uint32_t idx = tid; idx < BQ * VEC_PER_ROW; idx += 128u) {
-        uint32_t r = idx / VEC_PER_ROW;
-        uint32_t d = (idx % VEC_PER_ROW) * 8u;
-        __nv_bfloat16* dst = &s_q[r][d];
-        if (q_base + r < q_len) {
-            const __nv_bfloat16* src = q + static_cast<uint64_t>(q_base + r) * q_stride + q_head_off + d;
-            if (q_aligned16) {
-                cp_async_cg_16(dst, src);
-            } else {
-                #pragma unroll
-                for (uint32_t j = 0u; j < 8u; ++j) dst[j] = src[j];
-            }
-        } else {
-            *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
-        }
+    bool kv_aligned16 = ((reinterpret_cast<uintptr_t>(k) | reinterpret_cast<uintptr_t>(v)) & 15u) == 0u;
+    const __nv_bfloat16* q0 = q_idx0 < q_len ? q + static_cast<uint64_t>(q_idx0) * q_stride + q_head_off : nullptr;
+    const __nv_bfloat16* q1 = q_idx1 < q_len ? q + static_cast<uint64_t>(q_idx1) * q_stride + q_head_off : nullptr;
+    uint32_t q_frag[K_STEPS][4];
+    #pragma unroll
+    for (uint32_t ks = 0u; ks < K_STEPS; ++ks) {
+        uint32_t d0 = ks * 16u + tid4 * 2u;
+        uint32_t d1 = d0 + 8u;
+        q_frag[ks][0] = q0 ? load_bf16x2_u32(q0 + d0) : 0u;
+        q_frag[ks][1] = q1 ? load_bf16x2_u32(q1 + d0) : 0u;
+        q_frag[ks][2] = q0 ? load_bf16x2_u32(q0 + d1) : 0u;
+        q_frag[ks][3] = q1 ? load_bf16x2_u32(q1 + d1) : 0u;
     }
-    if (q_aligned16) {
-        cp_async_commit();
-        cp_async_wait<0>();
-    }
-    __syncthreads();
 
     float scale_log2 = scale * LOG2E;
     float m0 = -1e30f, l0 = 0.0f;
@@ -995,14 +1045,14 @@ extern "C" __global__ __launch_bounds__(128) void ion_flash_attn_mma_d256_bf16(
         o_acc[db][3] = 0.0f;
     }
 
-    auto load_swizzled_tile = [&](const __nv_bfloat16* base_ptr, uint32_t kb) {
+    auto load_swizzled_tile = [&](const __nv_bfloat16* base_ptr, uint32_t kb, __nv_bfloat16 tile[][HEAD_DIM]) {
         #pragma unroll
         for (uint32_t idx = tid; idx < BK * VEC_PER_ROW; idx += 128u) {
             uint32_t r = idx / VEC_PER_ROW;
             uint32_t vec_col = idx % VEC_PER_ROW;
             uint32_t d = vec_col * 8u;
             uint32_t phys_d = (vec_col ^ (r & 7u)) * 8u;
-            __nv_bfloat16* dst = &s_kv[r][phys_d];
+            __nv_bfloat16* dst = &tile[r][phys_d];
             if (kb + r < cta_kv_limit) {
                 const __nv_bfloat16* src = base_ptr + static_cast<uint64_t>(kb + r) * kv_stride + kv_head_off + d;
                 if (kv_aligned16) {
@@ -1015,21 +1065,18 @@ extern "C" __global__ __launch_bounds__(128) void ion_flash_attn_mma_d256_bf16(
                 *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
             }
         }
-        if (kv_aligned16) {
-            cp_async_commit();
-            cp_async_wait<0>();
-        }
-        __syncthreads();
+        if (kv_aligned16) cp_async_commit();
     };
 
-    const __nv_bfloat16* sq0 = &s_q[warp_id * 16u + group][0];
-    const __nv_bfloat16* sq1 = &s_q[warp_id * 16u + group + 8u][0];
     uint32_t warp_lim = (lim0 > lim1) ? lim0 : lim1;
     uint32_t num_tiles = (cta_kv_limit + BK - 1u) / BK;
 
+    if (num_tiles != 0u) load_swizzled_tile(k, 0u, s_k);
     for (uint32_t tile = 0u; tile < num_tiles; ++tile) {
         uint32_t k_base = tile * BK;
-        load_swizzled_tile(k, k_base);
+        load_swizzled_tile(v, k_base, s_v);
+        if (kv_aligned16) cp_async_wait<1>();
+        __syncthreads();
 
         float s_acc[4][4];
         bool warp_active = __any_sync(0xFFFFFFFFu, k_base < warp_lim);
@@ -1042,18 +1089,17 @@ extern "C" __global__ __launch_bounds__(128) void ion_flash_attn_mma_d256_bf16(
                 float s10 = 0.0f, s11 = 0.0f, s12 = 0.0f, s13 = 0.0f;
                 uint32_t k_row = (nb0 + (m_id >> 1)) * 8u + sub_r;
                 uint32_t row_swiz = k_row & 7u;
+                #pragma unroll
                 for (uint32_t ks = 0u; ks < K_STEPS; ++ks) {
-                    uint32_t k0 = ks * 16u + tid4 * 2u;
-                    uint32_t k1 = k0 + 8u;
-                    uint32_t qa0 = load_bf16x2_u32(sq0 + k0);
-                    uint32_t qa1 = load_bf16x2_u32(sq1 + k0);
-                    uint32_t qa2 = load_bf16x2_u32(sq0 + k1);
-                    uint32_t qa3 = load_bf16x2_u32(sq1 + k1);
+                    uint32_t qa0 = q_frag[ks][0];
+                    uint32_t qa1 = q_frag[ks][1];
+                    uint32_t qa2 = q_frag[ks][2];
+                    uint32_t qa3 = q_frag[ks][3];
 
                     uint32_t vec_col = ks * 2u + (m_id & 1u);
                     uint32_t phys_col = (vec_col ^ row_swiz) * 8u;
                     uint32_t b0_0, b1_0, b0_1, b1_1;
-                    ldmatrix_x4(b0_0, b1_0, b0_1, b1_1, &s_kv[k_row][phys_col]);
+                    ldmatrix_x4(b0_0, b1_0, b0_1, b1_1, &s_k[k_row][phys_col]);
                     mma_m16n8k16_bf16(s00, s01, s02, s03, qa0, qa1, qa2, qa3, b0_0, b1_0);
                     mma_m16n8k16_bf16(s10, s11, s12, s13, qa0, qa1, qa2, qa3, b0_1, b1_1);
                 }
@@ -1151,8 +1197,9 @@ extern "C" __global__ __launch_bounds__(128) void ion_flash_attn_mma_d256_bf16(
             }
         }
 
+        if (kv_aligned16) cp_async_wait<0>();
         __syncthreads();
-        load_swizzled_tile(v, k_base);
+        if (tile + 1u < num_tiles) load_swizzled_tile(k, k_base + BK, s_k);
 
         if (warp_active) {
             #pragma unroll
@@ -1169,7 +1216,7 @@ extern "C" __global__ __launch_bounds__(128) void ion_flash_attn_mma_d256_bf16(
                     uint32_t vec_col = db + (m_id >> 1);
                     uint32_t phys_col = (vec_col ^ v_swiz) * 8u;
                     uint32_t vb0_0, vb1_0, vb0_1, vb1_1;
-                    ldmatrix_x4_trans(vb0_0, vb1_0, vb0_1, vb1_1, &s_kv[v_row][phys_col]);
+                    ldmatrix_x4_trans(vb0_0, vb1_0, vb0_1, vb1_1, &s_v[v_row][phys_col]);
                     mma_m16n8k16_bf16(
                         o_acc[db][0], o_acc[db][1], o_acc[db][2], o_acc[db][3],
                         pa0, pa1, pa2, pa3,
@@ -1925,6 +1972,28 @@ extern "C" __global__ void ion_flow_euler_step_f32(
     float vc = v_cond[idx];
     float v = v_uncond ? (v_uncond[idx] + guidance_scale * (vc - v_uncond[idx])) : vc;
     sample[idx] += dt * v;
+}
+
+extern "C" __global__ void ion_dit_euler_step(
+    float* sample,
+    const __nv_bfloat16* velocity,
+    const __nv_bfloat16* uncond,
+    float guidance,
+    float dt,
+    float* preview,
+    float preview_dt,
+    uint64_t n
+) {
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    float v = __bfloat162float(velocity[idx]);
+    if (uncond) {
+        float u = __bfloat162float(uncond[idx]);
+        v = __fadd_rn(u, __fmul_rn(guidance, __fsub_rn(v, u)));
+    }
+    float x = sample[idx];
+    if (preview) preview[idx] = __fadd_rn(x, __fmul_rn(preview_dt, v));
+    sample[idx] = __fadd_rn(x, __fmul_rn(dt, v));
 }
 
 // Computes `out[i] = a[i] - b[i]` in BF16 (used for First-Block Residual Caching).

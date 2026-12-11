@@ -8,7 +8,10 @@
 
 pub mod dit;
 pub mod latent_norm;
+pub(super) mod lora;
+pub(super) mod workspace;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
@@ -30,7 +33,7 @@ use crate::media::scheduler::build_ideogram46_schedule;
 use crate::media::streaming::{GpuBuffer, f32_to_bf16_bytes};
 use crate::media::{
     ImageBuffer, ImageOutput, ImageRequest, MediaPipeline, ProgressCallback, ProgressEvent,
-    ProgressStage, check_cancelled,
+    ProgressStage, check_cancelled, resolve_registered_lora,
 };
 
 /// Official 13 Qwen3-VL layers concatenated for `Ideogram-4.6-dev`.
@@ -42,6 +45,8 @@ const DEFAULT_ALPHA: f32 = 0.25;
 const MAX_REF_PIXELS: u64 = 4096 * 4096;
 const MIN_FREE_VRAM_FOR_VAE: u64 = 2_600_000_000;
 
+type DitCacheKey = Option<(PathBuf, u32)>;
+
 pub struct Ideogram46Pipeline {
     manifest: ModelManifest,
     ctx: Arc<Context>,
@@ -49,7 +54,7 @@ pub struct Ideogram46Pipeline {
     ops: KernelOps,
     linear: MediaLinearRunner,
     prompt_cache: PromptCache,
-    cached_dit: Option<Ideogram46DiT>,
+    cached_dit: Option<(DitCacheKey, Ideogram46DiT)>,
     active_vram: u64,
     total_vram: u64,
 }
@@ -155,6 +160,8 @@ impl Ideogram46Pipeline {
         cancel: Option<&AtomicBool>,
     ) -> Result<ImageOutput> {
         req.validate(&self.manifest)?;
+        let lora_path = resolve_registered_lora(&self.manifest, req.lora.as_deref())?;
+        let lora_key = lora_path.map(|path| (path, req.lora_strength.to_bits()));
         check_cancelled(cancel)?;
         let started = Instant::now();
 
@@ -274,7 +281,12 @@ impl Ideogram46Pipeline {
         }
 
         // Stage 3: Load (or reuse) Ideogram46DiT and run CFG-free logit-normal Euler denoising.
-        if self.cached_dit.is_none() {
+        if self
+            .cached_dit
+            .as_ref()
+            .is_none_or(|(key, _)| *key != lora_key)
+        {
+            self.cached_dit = None;
             self.emit(
                 on_progress,
                 started,
@@ -286,8 +298,11 @@ impl Ideogram46Pipeline {
             );
             let dit_paths = self.manifest.component_weight_paths("transformer")?;
             let free = self.free_vram_bytes();
-            let dit = Ideogram46DiT::open(dit_cfg.clone(), &dit_paths, free)?;
-            self.cached_dit = Some(dit);
+            let selection = lora_key
+                .as_ref()
+                .map(|(path, strength)| (path.as_path(), f32::from_bits(*strength)));
+            let dit = Ideogram46DiT::open(dit_cfg.clone(), &dit_paths, free, selection)?;
+            self.cached_dit = Some((lora_key, dit));
         }
 
         let grid_h = (req.height as usize) / 16;
@@ -308,7 +323,7 @@ impl Ideogram46Pipeline {
         let rope_cos_gpu = GpuBuffer::from_f32(&cos_h)?;
         let rope_sin_gpu = GpuBuffer::from_f32(&sin_h)?;
 
-        let static_cond_gpu = self.cached_dit.as_ref().unwrap().encode_static_cond(
+        let static_cond_gpu = self.cached_dit.as_ref().unwrap().1.encode_static_cond(
             &self.ops,
             &self.linear,
             &self.stream,
@@ -325,9 +340,12 @@ impl Ideogram46Pipeline {
             self.ops
                 .philox_randn_f32(&self.stream, noise_gpu.ptr(), lat_elems as u64, req.seed)?;
         }
-        self.stream.synchronize()?;
-        let mut z = noise_gpu.read_f32(lat_elems)?;
-        drop(noise_gpu);
+
+        let image_gpu = GpuBuffer::alloc(lat_elems * 2)?;
+        let velocity_gpu = GpuBuffer::alloc(lat_elems * 2)?;
+        let preview_gpu = on_progress
+            .map(|_| GpuBuffer::alloc(lat_elems * 4))
+            .transpose()?;
 
         let times = build_ideogram46_schedule(
             req.steps as usize,
@@ -338,11 +356,19 @@ impl Ideogram46Pipeline {
             DEFAULT_ALPHA,
         );
         let total_steps = (times.len() - 1) as u32;
+        let (_, dit) = self.cached_dit.as_ref().expect("cached_dit loaded");
+        let workspace = dit.workspace(
+            cond_len,
+            num_img_tokens,
+            rope_cos_gpu.ptr(),
+            rope_sin_gpu.ptr(),
+        )?;
+        let timestep_inputs = dit.timestep_inputs(&times[..total_steps as usize])?;
 
         let res_blocks = self
             .cached_dit
             .as_ref()
-            .map_or(0, Ideogram46DiT::resident_block_count);
+            .map_or(0, |(_, dit)| dit.resident_block_count());
         let residency_note = if res_blocks == dit_cfg.num_layers {
             "resident".to_owned()
         } else {
@@ -356,40 +382,50 @@ impl Ideogram46Pipeline {
             let s_val = times[step_idx + 1];
             let dt = s_val - t_val;
 
-            let z_bf16 = f32_to_bf16_bytes(&z);
-            let dit = self.cached_dit.as_mut().expect("cached_dit loaded");
-            let v = dit.forward(
+            let (_, dit) = self.cached_dit.as_mut().expect("cached_dit loaded");
+            unsafe {
+                self.ops.f32_to_bf16(
+                    &self.stream,
+                    noise_gpu.ptr(),
+                    image_gpu.ptr(),
+                    lat_elems as u64,
+                )?;
+            }
+            dit.forward(
                 &self.ops,
                 &self.linear,
                 &self.stream,
-                &static_cond_gpu,
-                cond_len,
-                &z_bf16,
-                num_img_tokens,
-                t_val,
-                rope_cos_gpu.ptr(),
-                rope_sin_gpu.ptr(),
+                static_cond_gpu.ptr(),
+                image_gpu.ptr(),
+                timestep_inputs.ptr().offset(step_idx * dit_cfg.emb_dim * 2),
+                &workspace,
+                velocity_gpu.ptr(),
             )?;
 
-            // Live `x1_hat = z + (1 - t) * v` clean estimate for Ion Studio progress UI.
-            let preview_b64 = if on_progress.is_some()
-                && (step_idx == 0 || (step_idx + 1) % 2 == 0 || step_idx + 1 == times.len() - 1)
-            {
-                let rem = 1.0 - t_val;
-                let x1_hat: Vec<f32> = z
-                    .iter()
-                    .zip(v.iter())
-                    .map(|(&zi, &vi)| zi + rem * vi)
-                    .collect();
-                encode_latent_preview_png(&x1_hat, grid_h, grid_w, dit_cfg.in_channels, 256)
+            let preview = preview_gpu.as_ref().filter(|_| {
+                step_idx == 0 || (step_idx + 1) % 2 == 0 || step_idx + 1 == times.len() - 1
+            });
+            unsafe {
+                self.ops.dit_euler_step(
+                    &self.stream,
+                    noise_gpu.ptr(),
+                    velocity_gpu.ptr(),
+                    None,
+                    1.0,
+                    dt,
+                    preview.map(GpuBuffer::ptr),
+                    1.0 - t_val,
+                    lat_elems as u64,
+                )?;
+            }
+            self.stream.synchronize()?;
+            let preview_b64 = if let Some(preview) = preview {
+                let estimate = preview.read_f32(lat_elems)?;
+                encode_latent_preview_png(&estimate, grid_h, grid_w, dit_cfg.in_channels, 256)
                     .map(|png| BASE64.encode(&png))
             } else {
                 None
             };
-
-            for (zi, &vi) in z.iter_mut().zip(v.iter()) {
-                *zi += dt * vi;
-            }
 
             self.emit(
                 on_progress,
@@ -407,6 +443,15 @@ impl Ideogram46Pipeline {
             );
         }
 
+        let z = noise_gpu.read_f32(lat_elems)?;
+        drop((
+            noise_gpu,
+            workspace,
+            timestep_inputs,
+            image_gpu,
+            velocity_gpu,
+            preview_gpu,
+        ));
         drop(static_cond_gpu);
         drop(rope_cos_gpu);
         drop(rope_sin_gpu);

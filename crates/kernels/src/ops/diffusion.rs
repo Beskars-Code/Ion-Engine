@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 
 use ion_hal::{DevicePtr, Function, HalError, LaunchConfig, Stream};
 
-use super::{KernelOps, SageScratch, reduction_block};
+use super::{KernelOps, RmsNormArgs, SageScratch, reduction_block};
 use crate::error::{KernelError, Result};
 
 const BLOCK_1D: u32 = 256;
@@ -40,6 +40,25 @@ pub struct DenseSdpaArgs {
     pub head_dim: u32,
     pub scale: f32,
     pub mask: AttentionMaskMode,
+}
+
+pub struct DiTSdpaWorkspace {
+    scratch: Option<SageScratch>,
+    stream: usize,
+}
+
+impl DiTSdpaWorkspace {
+    pub fn new(stream: &Stream, head_dim: u32, kv_heads: u32, kv_len: u32) -> Self {
+        let scratch = if head_dim == 128 && kv_len >= 512 && use_fp8_attn() {
+            SageScratch::allocate(kv_heads as usize, kv_len.div_ceil(32) as usize).ok()
+        } else {
+            None
+        };
+        Self {
+            scratch,
+            stream: stream.as_raw() as usize,
+        }
+    }
 }
 
 pub struct LayerNormArgs {
@@ -89,7 +108,60 @@ impl KernelOps {
     /// # Safety
     /// All device buffers must be live and appropriately sized until `stream` completes.
     pub unsafe fn layernorm_bf16(&self, stream: &Stream, args: &LayerNormArgs) -> Result<()> {
-        let func = self.diffusion.function(c"ion_layernorm_bf16")?;
+        unsafe { self.launch_norm_bf16(stream, args, None) }
+    }
+
+    #[doc = "# Safety
+All pointers must remain valid for the given rows and dimension until the stream completes."]
+    pub unsafe fn layernorm_adaln_bf16(
+        &self,
+        stream: &Stream,
+        args: &LayerNormArgs,
+        scale: DevicePtr,
+        shift: Option<DevicePtr>,
+    ) -> Result<()> {
+        unsafe { self.launch_norm_bf16(stream, args, Some((scale, shift, false))) }
+    }
+
+    #[doc = "# Safety
+All pointers must remain valid for the given rows and dimension until the stream completes."]
+    pub unsafe fn rmsnorm_adaln_bf16(
+        &self,
+        stream: &Stream,
+        args: RmsNormArgs,
+        scale: DevicePtr,
+    ) -> Result<()> {
+        let norm = LayerNormArgs {
+            x: args.x,
+            weight: Some(args.weight),
+            bias: None,
+            out: args.out,
+            rows: args.rows,
+            dim: args.dim,
+            eps: args.eps,
+        };
+        unsafe { self.launch_norm_bf16(stream, &norm, Some((scale, None, true))) }
+    }
+
+    unsafe fn launch_norm_bf16(
+        &self,
+        stream: &Stream,
+        args: &LayerNormArgs,
+        modulation: Option<(DevicePtr, Option<DevicePtr>, bool)>,
+    ) -> Result<()> {
+        if args.rows == 0 {
+            return Ok(());
+        }
+        let name = if modulation.is_some() {
+            c"ion_norm_adaln_bf16"
+        } else {
+            c"ion_layernorm_bf16"
+        };
+        let func = self.diffusion.function(name)?;
+        let (mut scale, mut shift, mut rms) = modulation
+            .map_or((0, 0, 0), |(scale, shift, rms)| {
+                (scale.0, shift.map_or(0, |ptr| ptr.0), u32::from(rms))
+            });
         let (mut x, mut w, mut b, mut out) = (
             args.x.0,
             args.weight.map_or(0, |p| p.0),
@@ -105,14 +177,22 @@ impl KernelOps {
             (&raw mut rows).cast::<c_void>(),
             (&raw mut dim).cast::<c_void>(),
             (&raw mut eps).cast::<c_void>(),
+            (&raw mut scale).cast::<c_void>(),
+            (&raw mut shift).cast::<c_void>(),
+            (&raw mut rms).cast::<c_void>(),
         ];
         let block = reduction_block(args.dim);
         let cfg = LaunchConfig {
             grid: [args.rows, 1, 1],
             block: [block, 1, 1],
-            shared_mem_bytes: block * 2 * 4,
+            shared_mem_bytes: block * if rms == 0 { 8 } else { 4 },
         };
-        unsafe { func.launch(stream, cfg, &mut params)? };
+        let arg_count = if modulation.is_some() {
+            params.len()
+        } else {
+            7
+        };
+        unsafe { func.launch(stream, cfg, &mut params[..arg_count])? };
         Ok(())
     }
 
@@ -364,11 +444,16 @@ impl KernelOps {
             (&raw mut hd).cast::<c_void>(),
             (&raw mut eps).cast::<c_void>(),
         ];
-        let block = reduction_block(head_dim);
+        let head_count = tokens
+            .checked_mul(heads)
+            .ok_or_else(|| KernelError::InvalidArgs("head count overflow".into()))?;
+        if head_count == 0 || head_dim == 0 {
+            return Ok(());
+        }
         let cfg = LaunchConfig {
-            grid: [tokens * heads, 1, 1],
-            block: [block, 1, 1],
-            shared_mem_bytes: block * 4,
+            grid: [head_count.div_ceil(BLOCK_1D / 32), 1, 1],
+            block: [BLOCK_1D, 1, 1],
+            shared_mem_bytes: 0,
         };
         unsafe { func.launch(stream, cfg, &mut params)? };
         Ok(())
@@ -376,6 +461,30 @@ impl KernelOps {
 
     #[doc = "# Safety\nQ/K/V/O buffers must match `DenseSdpaArgs` shapes."]
     pub unsafe fn dense_sdpa_bf16(&self, stream: &Stream, args: &DenseSdpaArgs) -> Result<()> {
+        unsafe { self.dense_sdpa(stream, args, None) }
+    }
+
+    #[doc = "# Safety\nQ/K/V/O buffers and the workspace must remain live until the stream finishes."]
+    pub unsafe fn dense_sdpa_with_workspace_bf16(
+        &self,
+        stream: &Stream,
+        args: &DenseSdpaArgs,
+        workspace: &DiTSdpaWorkspace,
+    ) -> Result<()> {
+        if workspace.stream != stream.as_raw() as usize {
+            return Err(KernelError::InvalidArgs(
+                "DiT attention workspace belongs to a different stream".into(),
+            ));
+        }
+        unsafe { self.dense_sdpa(stream, args, Some(workspace)) }
+    }
+
+    unsafe fn dense_sdpa(
+        &self,
+        stream: &Stream,
+        args: &DenseSdpaArgs,
+        workspace: Option<&DiTSdpaWorkspace>,
+    ) -> Result<()> {
         if args.head_dim > 128 && args.head_dim != 256 {
             return Err(KernelError::InvalidArgs(format!(
                 "dense SDPA requires head_dim <= 128 or head_dim = 256, got {}",
@@ -403,7 +512,7 @@ impl KernelOps {
             && args.q_len >= 512
             && args.kv_len >= 512
             && use_fp8_attn()
-            && unsafe { self.try_dense_sdpa_fp8_d128(stream, args, mode, aux)? }
+            && unsafe { self.try_dense_sdpa_fp8_d128(stream, args, mode, aux, workspace)? }
         {
             return Ok(());
         }
@@ -490,6 +599,7 @@ impl KernelOps {
         args: &DenseSdpaArgs,
         mode: u32,
         aux: u32,
+        workspace: Option<&DiTSdpaWorkspace>,
     ) -> Result<bool> {
         let f_fa = match self.diffusion.function(c"ion_flash_attn_fp8_d128") {
             Ok(func) => func,
@@ -501,21 +611,35 @@ impl KernelOps {
         };
         let num_tiles = args.kv_len.div_ceil(32) as usize;
         let kv_heads = args.kv_heads as usize;
+        if let Some(workspace) = workspace {
+            let Some(scratch) = workspace
+                .scratch
+                .as_ref()
+                .filter(|s| s.fits(kv_heads, num_tiles))
+            else {
+                return Ok(false);
+            };
+            unsafe { self.launch_dense_sdpa_fp8_d128(stream, args, mode, aux, f_fa, scratch)? };
+            return Ok(true);
+        }
         let mut guard = self.sage_scratch.lock().unwrap_or_else(|e| e.into_inner());
         if guard.as_ref().is_none_or(|s| !s.fits(kv_heads, num_tiles)) {
+            if let Some(scratch) = guard.as_mut() {
+                scratch.finish()?;
+            }
             *guard = None;
             match SageScratch::allocate(kv_heads, num_tiles) {
                 Ok(s) => *guard = Some(s),
                 Err(_) => return Ok(false),
             }
         }
-        let scratch = guard.as_ref().expect("just initialized");
+        let scratch = guard.as_mut().expect("just initialized");
+        scratch.wait_in(stream)?;
         let launched =
             unsafe { self.launch_dense_sdpa_fp8_d128(stream, args, mode, aux, f_fa, scratch) };
-        let completed = stream.synchronize();
-        drop(guard);
+        let recorded = scratch.record_use(stream);
         launched?;
-        completed?;
+        recorded?;
         Ok(true)
     }
 
@@ -715,6 +839,46 @@ impl KernelOps {
             (&raw mut g).cast::<c_void>(),
             (&raw mut dt_val).cast::<c_void>(),
             (&raw mut n_val).cast::<c_void>(),
+        ];
+        let cfg = LaunchConfig {
+            grid: [n.div_ceil(BLOCK_1D as u64) as u32, 1, 1],
+            block: [BLOCK_1D, 1, 1],
+            shared_mem_bytes: 0,
+        };
+        unsafe { func.launch(stream, cfg, &mut params)? };
+        Ok(())
+    }
+
+    #[doc = "# Safety\nEach device pointer must remain valid for n elements until the stream completes."]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn dit_euler_step(
+        &self,
+        stream: &Stream,
+        sample: DevicePtr,
+        velocity: DevicePtr,
+        uncond: Option<DevicePtr>,
+        mut guidance: f32,
+        mut dt: f32,
+        preview: Option<DevicePtr>,
+        mut preview_dt: f32,
+        mut n: u64,
+    ) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let func = self.diffusion.function(c"ion_dit_euler_step")?;
+        let (mut sample, mut velocity) = (sample.0, velocity.0);
+        let mut uncond = uncond.map_or(0, |ptr| ptr.0);
+        let mut preview = preview.map_or(0, |ptr| ptr.0);
+        let mut params = [
+            (&raw mut sample).cast::<c_void>(),
+            (&raw mut velocity).cast::<c_void>(),
+            (&raw mut uncond).cast::<c_void>(),
+            (&raw mut guidance).cast::<c_void>(),
+            (&raw mut dt).cast::<c_void>(),
+            (&raw mut preview).cast::<c_void>(),
+            (&raw mut preview_dt).cast::<c_void>(),
+            (&raw mut n).cast::<c_void>(),
         ];
         let cfg = LaunchConfig {
             grid: [n.div_ceil(BLOCK_1D as u64) as u32, 1, 1],

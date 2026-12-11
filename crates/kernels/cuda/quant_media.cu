@@ -8,6 +8,8 @@
 #include <math.h>
 #include <stdint.h>
 
+#include "pack_a4.cuh"
+
 __device__ __forceinline__ float decode_e2m1(uint8_t nibble) {
     static constexpr float LUT[16] = {
         0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
@@ -364,3 +366,189 @@ extern "C" __global__ void ion_bf16_to_fp8_e4m3_tensorwise(
     float v = fminf(fmaxf(__bfloat162float(x[idx]) * inv_scale, -448.0f), 448.0f);
     out_fp8[idx] = __nv_fp8_e4m3(v).__x;
 }
+
+#if !defined(__CUDA_ARCH__) || ((__CUDA_ARCH__ >= 1200) && (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FAMILY_SPECIFIC__)))
+__device__ __forceinline__ void awq_copy_tile(void* dst, const void* src) {
+    unsigned address = static_cast<unsigned>(__cvta_generic_to_shared(dst));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(address), "l"(src) : "memory");
+}
+
+__device__ __forceinline__ unsigned swap_awq_nibbles(unsigned x) {
+    return ((x & 0x0f0f0f0fu) << 4) | ((x >> 4) & 0x0f0f0f0fu);
+}
+
+extern "C" __global__ __launch_bounds__(256) void ion_media_nvfp4_gemm_pipelined_bf16(
+    const unsigned* __restrict__ w,
+    const unsigned* __restrict__ sc,
+    float tensor_scale,
+    const unsigned* __restrict__ x,
+    const unsigned* __restrict__ xs,
+    const float* __restrict__ xt,
+    __nv_bfloat16* __restrict__ y,
+    unsigned m,
+    unsigned n,
+    unsigned k,
+    unsigned nibble_swap
+) {
+    unsigned n_base = blockIdx.x * 128u;
+    unsigned m_base = blockIdx.y * 64u;
+    if (n_base >= n || m_base >= m) return;
+
+    unsigned tid = threadIdx.x;
+    unsigned warp_id = tid >> 5;
+    unsigned lane = tid & 31u;
+    unsigned warp_n = warp_id & 3u;
+    unsigned warp_m = warp_id >> 2;
+    unsigned grp = lane >> 2;
+    unsigned part = lane & 3u;
+
+    unsigned chunks = k >> 6;
+    unsigned kw = k >> 3;
+
+    __shared__ __align__(16) unsigned s_w[2][128][20];
+    __shared__ unsigned s_ws[2][128][2];
+    __shared__ __align__(16) unsigned s_x[2][2][64][20];
+    __shared__ unsigned s_xs[2][2][64][2];
+
+    float acc[2][4][4];
+    #pragma unroll
+    for (unsigned ni = 0u; ni < 2u; ++ni) {
+        #pragma unroll
+        for (unsigned mi = 0u; mi < 4u; ++mi) {
+            acc[ni][mi][0] = 0.0f;
+            acc[ni][mi][1] = 0.0f;
+            acc[ni][mi][2] = 0.0f;
+            acc[ni][mi][3] = 0.0f;
+        }
+    }
+
+    unsigned load_r = tid >> 2;
+    unsigned load_c4 = (tid & 3u) * 4u;
+    unsigned sc_r = tid >> 1;
+    unsigned sc_c = tid & 1u;
+    size_t x_pass_stride = static_cast<size_t>(m) * kw;
+    size_t xs_pass_stride = static_cast<size_t>(m) * chunks;
+
+    unsigned num_tiles = (chunks + 1u) / 2u;
+    auto load_tile = [&](unsigned stage, unsigned tile) {
+        unsigned j_base = tile * 2u;
+        unsigned kc_valid = min(2u, chunks - j_base);
+        bool k_ok = (load_c4 >> 3) < kc_valid;
+
+        #pragma unroll
+        for (unsigned half = 0u; half < 2u; ++half) {
+            unsigned r = load_r + half * 64u;
+            unsigned w_row = n_base + r;
+            unsigned* dst_w = &s_w[stage][r][load_c4];
+            if (w_row < n && k_ok) {
+                awq_copy_tile(dst_w, w + static_cast<size_t>(w_row) * kw + j_base * 8u + load_c4);
+            } else {
+                *reinterpret_cast<uint4*>(dst_w) = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+
+        unsigned x_row = m_base + load_r;
+        #pragma unroll
+        for (unsigned pass = 0u; pass < 2u; ++pass) {
+            unsigned* dst_x = &s_x[stage][pass][load_r][load_c4];
+            if (x_row < m && k_ok) {
+                const unsigned* src_x = x + pass * x_pass_stride
+                    + static_cast<size_t>(x_row) * kw + j_base * 8u + load_c4;
+                awq_copy_tile(dst_x, src_x);
+            } else {
+                *reinterpret_cast<uint4*>(dst_x) = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+
+        unsigned ws_row = n_base + sc_r;
+        s_ws[stage][sc_r][sc_c] = ws_row < n && sc_c < kc_valid
+            ? sc[static_cast<size_t>(ws_row) * chunks + j_base + sc_c]
+            : 0u;
+        if (tid < 128u) {
+            unsigned xs_row = m_base + sc_r;
+            #pragma unroll
+            for (unsigned pass = 0u; pass < 2u; ++pass) {
+                s_xs[stage][pass][sc_r][sc_c] = xs_row < m && sc_c < kc_valid
+                    ? xs[pass * xs_pass_stride + static_cast<size_t>(xs_row) * chunks + j_base + sc_c]
+                    : 0u;
+            }
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+
+    if (num_tiles != 0u) load_tile(0u, 0u);
+    for (unsigned tile = 0u; tile < num_tiles; ++tile) {
+        unsigned stage = tile & 1u;
+        if (tile + 1u < num_tiles) {
+            load_tile(stage ^ 1u, tile + 1u);
+            asm volatile("cp.async.wait_group 1;" ::: "memory");
+        } else {
+            asm volatile("cp.async.wait_group 0;" ::: "memory");
+        }
+        __syncthreads();
+
+        unsigned kc_valid = min(2u, chunks - tile * 2u);
+        #pragma unroll
+        for (unsigned kc = 0u; kc < 2u; ++kc) {
+            if (kc >= kc_valid) break;
+            unsigned w_off = kc * 8u + part;
+            #pragma unroll
+            for (unsigned ni = 0u; ni < 2u; ++ni) {
+                unsigned row_lo = warp_n * 32u + ni * 16u + grp;
+                unsigned row_hi = row_lo + 8u;
+                unsigned a = s_w[stage][row_lo][w_off];
+                unsigned b = s_w[stage][row_hi][w_off];
+                unsigned c = s_w[stage][row_lo][w_off + 4u];
+                unsigned d = s_w[stage][row_hi][w_off + 4u];
+                if (nibble_swap) {
+                    a = swap_awq_nibbles(a);
+                    b = swap_awq_nibbles(b);
+                    c = swap_awq_nibbles(c);
+                    d = swap_awq_nibbles(d);
+                }
+                unsigned sa = (part == 0u) ? s_ws[stage][row_lo][kc]
+                    : ((part == 1u) ? s_ws[stage][row_hi][kc] : 0u);
+                #pragma unroll
+                for (unsigned mi = 0u; mi < 4u; ++mi) {
+                    unsigned xr = warp_m * 32u + mi * 8u + grp;
+                    #pragma unroll
+                    for (unsigned pass = 0u; pass < 2u; ++pass) {
+                        unsigned b0 = s_x[stage][pass][xr][w_off];
+                        unsigned b1 = s_x[stage][pass][xr][w_off + 4u];
+                        unsigned sb = (part == 0u) ? s_xs[stage][pass][xr][kc] : 0u;
+                        dot(acc[ni][mi], a, b, c, d, b0, b1, sa, sb);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (unsigned mi = 0u; mi < 4u; ++mi) {
+        unsigned tok0 = m_base + warp_m * 32u + mi * 8u;
+        unsigned row0 = tok0 + part * 2u;
+        unsigned row1 = row0 + 1u;
+        float sc0 = (row0 < m) ? (tensor_scale * xt[row0]) : 0.0f;
+        float sc1 = (row1 < m) ? (tensor_scale * xt[row1]) : 0.0f;
+        #pragma unroll
+        for (unsigned ni = 0u; ni < 2u; ++ni) {
+            unsigned col_lo = n_base + warp_n * 32u + ni * 16u + grp;
+            unsigned col_hi = col_lo + 8u;
+            if (row0 < m && col_lo < n) {
+                y[static_cast<size_t>(row0) * n + col_lo] = __float2bfloat16_rn(acc[ni][mi][0] * sc0);
+            }
+            if (row1 < m && col_lo < n) {
+                y[static_cast<size_t>(row1) * n + col_lo] = __float2bfloat16_rn(acc[ni][mi][1] * sc1);
+            }
+            if (row0 < m && col_hi < n) {
+                y[static_cast<size_t>(row0) * n + col_hi] = __float2bfloat16_rn(acc[ni][mi][2] * sc0);
+            }
+            if (row1 < m && col_hi < n) {
+                y[static_cast<size_t>(row1) * n + col_hi] = __float2bfloat16_rn(acc[ni][mi][3] * sc1);
+            }
+        }
+    }
+}
+
+#endif

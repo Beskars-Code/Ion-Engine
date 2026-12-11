@@ -7,18 +7,19 @@
 //! residency when all 34 blocks fit (FP8/INT8 on 16 GB) or hybrid VRAM + async PCIe 5.0
 //! streaming when full BF16 exceeds 16 GB.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use ion_hal::{DevicePtr, Stream};
 use ion_kernels::KernelOps;
 use ion_kernels::linear::{MediaLinearRunner, MediaLinearWeight};
 use ion_kernels::ops::{
-    AdalnGateAddArgs, AdalnModulateArgs, AttentionMaskMode, DenseSdpaArgs, LayerNormArgs,
-    RmsNormArgs, RopeTableArgs,
+    AdalnGateAddArgs, AttentionMaskMode, DenseSdpaArgs, LayerNormArgs, RmsNormArgs, RopeTableArgs,
 };
 use ion_model::{Ideogram46Config, WeightIndex};
 
 use crate::error::{EngineError, Result};
+use crate::media::ideogram46::lora::{BlockLora, DiTLora};
+use crate::media::ideogram46::workspace::allocate_workspace;
 use crate::media::streaming::{
     DoubleBufferedStaging, GpuBuffer, LoadedLinear, StagingSlot, bf16_bytes_to_f32,
     estimate_staged_bytes, f32_to_bf16_bytes, load_bf16_vec_checked,
@@ -33,6 +34,7 @@ const TOKEN_CHUNK: usize = 4096;
 pub struct Ideogram46DiT {
     cfg: Ideogram46Config,
     weights: WeightIndex,
+    lora: DiTLora,
     // Global weights (always VRAM-resident, ~580 MB in BF16).
     input_proj: LoadedLinear,
     ref_latent_proj: LoadedLinear,
@@ -140,9 +142,11 @@ impl Ideogram46DiT {
         cfg: Ideogram46Config,
         weight_paths: &[PathBuf],
         free_vram_bytes: u64,
+        lora_selection: Option<(&Path, f32)>,
     ) -> Result<Self> {
         validate_config(&cfg)?;
         let weights = WeightIndex::open_files(weight_paths)?;
+        let lora = DiTLora::load(&weights, lora_selection)?;
         let dim = cfg.emb_dim;
 
         let input_proj = LoadedLinear::load_checked(&weights, "input_proj", dim, cfg.in_channels)?;
@@ -173,7 +177,8 @@ impl Ideogram46DiT {
         let ind_ref = GpuBuffer::from_bytes(&sum_bf16_vecs(&img_ind_0, &ref_ind_1))?;
         let ind_img = GpuBuffer::from_bytes(&sum_bf16_vecs(&img_ind_1, &ref_ind_0))?;
 
-        let global_bytes = input_proj.vram_bytes()
+        let global_bytes = lora.vram_bytes()
+            + input_proj.vram_bytes()
             + ref_latent_proj.vram_bytes()
             + (llm_cond_norm.bytes() as u64)
             + llm_cond_proj.vram_bytes()
@@ -223,6 +228,7 @@ impl Ideogram46DiT {
         Ok(Self {
             cfg,
             weights,
+            lora,
             input_proj,
             ref_latent_proj,
             llm_cond_norm,
@@ -288,7 +294,7 @@ impl Ideogram46DiT {
                     norm_txt.ptr(),
                     cond_gpu.ptr(),
                     txt_len,
-                    &[],
+                    self.lora.branches("llm_cond_proj"),
                 )?;
                 ops.bias_add_bf16(
                     stream,
@@ -313,7 +319,7 @@ impl Ideogram46DiT {
                     raw_ref.ptr(),
                     dst_ref,
                     ref_len,
-                    &[],
+                    self.lora.branches("ref_latent_proj"),
                 )?;
                 ops.bias_add_bf16(
                     stream,
@@ -330,157 +336,188 @@ impl Ideogram46DiT {
         Ok(cond_gpu)
     }
 
-    /// Runs one CFG-free velocity prediction step for `t in (0, 1)`, returning
-    /// `[num_img_tokens, 128]` F32 velocity.
+    pub(super) fn workspace(
+        &self,
+        cond_len: usize,
+        num_img_tokens: usize,
+        rope_cos: DevicePtr,
+        rope_sin: DevicePtr,
+    ) -> Result<BlockWorkspace> {
+        let dim = self.cfg.emb_dim;
+        let adaln_dim = self.cfg.adanln_dim;
+        let total_len = cond_len + num_img_tokens;
+        let row_bytes = dim * 2;
+        let hidden_bytes = total_len * row_bytes;
+        let chunk = total_len.min(TOKEN_CHUNK);
+        let mlp_bytes = chunk * self.cfg.intermediate_size * 2;
+        let (
+            _storage,
+            [
+                h_ptr,
+                norm_ptr,
+                q_ptr,
+                k_ptr,
+                v_ptr,
+                attn_ptr,
+                proj_ptr,
+                mod_ptr,
+                qkv_chunk_ptr,
+                mlp_w1_ptr,
+                mlp_w3_ptr,
+                t_mid,
+                t_cond,
+                adaln_input,
+                final_c_silu,
+                final_scale,
+            ],
+        ) = allocate_workspace([
+            hidden_bytes,
+            hidden_bytes,
+            hidden_bytes,
+            hidden_bytes,
+            hidden_bytes,
+            hidden_bytes,
+            hidden_bytes,
+            4 * row_bytes,
+            chunk * 3 * row_bytes,
+            mlp_bytes,
+            mlp_bytes,
+            row_bytes,
+            row_bytes,
+            adaln_dim * 2,
+            adaln_dim * 2,
+            row_bytes,
+        ])?;
+        Ok(BlockWorkspace {
+            _storage,
+            total_len,
+            num_img_tokens,
+            cond_bytes: cond_len * row_bytes,
+            h_ptr,
+            norm_ptr,
+            q_ptr,
+            k_ptr,
+            v_ptr,
+            attn_ptr,
+            proj_ptr,
+            mod_ptr,
+            qkv_chunk_ptr,
+            mlp_w1_ptr,
+            mlp_w3_ptr,
+            t_mid,
+            t_cond,
+            adaln_input,
+            final_c_silu,
+            final_scale,
+            rope_cos,
+            rope_sin,
+        })
+    }
+
+    pub(super) fn timestep_inputs(&self, times: &[f32]) -> Result<GpuBuffer> {
+        let bytes = times
+            .iter()
+            .flat_map(|time| {
+                f32_to_bf16_bytes(&ideogram_sinusoidal_embedding(1e4 * time, self.cfg.emb_dim))
+            })
+            .collect::<Vec<_>>();
+        GpuBuffer::from_bytes(&bytes)
+    }
+
     #[allow(clippy::too_many_arguments)]
-    pub fn forward(
+    pub(super) fn forward(
         &mut self,
         ops: &KernelOps,
         linear: &MediaLinearRunner,
         stream: &Stream,
-        static_cond_gpu: &GpuBuffer,
-        cond_len: usize,
-        img_latents_bf16: &[u8],
-        num_img_tokens: usize,
-        t: f32,
-        rope_cos_gpu: DevicePtr,
-        rope_sin_gpu: DevicePtr,
-    ) -> Result<Vec<f32>> {
+        static_cond: DevicePtr,
+        img_latents: DevicePtr,
+        timestep: DevicePtr,
+        ws: &BlockWorkspace,
+        velocity: DevicePtr,
+    ) -> Result<()> {
         let dim = self.cfg.emb_dim;
-        let inter = self.cfg.intermediate_size;
         let adaln_dim = self.cfg.adanln_dim;
-        let total_len = cond_len + num_img_tokens;
-        let cond_bytes = cond_len * dim * 2;
-
-        // 1. Scalar timestep embedding (`scaled = 1e4 * t`, `[sin; cos]`, `half - 1` freq).
-        let t_sin = ideogram_sinusoidal_embedding(1e4 * t, dim);
-        let t_sin_gpu = GpuBuffer::from_bytes(&f32_to_bf16_bytes(&t_sin))?;
-        let t_mid = GpuBuffer::alloc(dim * 2)?;
-        let t_cond = GpuBuffer::alloc(dim * 2)?;
-        let adaln_input = GpuBuffer::alloc(adaln_dim * 2)?;
-        let final_c_silu = GpuBuffer::alloc(adaln_dim * 2)?;
-        let final_scale = GpuBuffer::alloc(dim * 2)?;
+        let num_img_tokens = ws.num_img_tokens;
+        let img_hidden = ws.h_ptr.offset(ws.cond_bytes);
 
         unsafe {
             linear.forward(
                 ops,
                 stream,
                 &self.t_mlp_in.weight,
-                t_sin_gpu.ptr(),
-                t_mid.ptr(),
+                timestep,
+                ws.t_mid,
                 1,
-                &[],
+                self.lora.branches("t_embedding.mlp_in"),
             )?;
-            ops.silu_bf16(stream, t_mid.ptr(), t_mid.ptr(), dim as u64)?;
+            ops.silu_bf16(stream, ws.t_mid, ws.t_mid, dim as u64)?;
             linear.forward(
                 ops,
                 stream,
                 &self.t_mlp_out.weight,
-                t_mid.ptr(),
-                t_cond.ptr(),
+                ws.t_mid,
+                ws.t_cond,
                 1,
-                &[],
+                self.lora.branches("t_embedding.mlp_out"),
             )?;
             linear.forward(
                 ops,
                 stream,
                 &self.adaln_proj.weight,
-                t_cond.ptr(),
-                adaln_input.ptr(),
+                ws.t_cond,
+                ws.adaln_input,
                 1,
-                &[],
+                self.lora.branches("adaln_proj"),
             )?;
-            ops.silu_bf16(
-                stream,
-                adaln_input.ptr(),
-                adaln_input.ptr(),
-                adaln_dim as u64,
-            )?;
+            ops.silu_bf16(stream, ws.adaln_input, ws.adaln_input, adaln_dim as u64)?;
             // `Ideogram4_6FinalLayer` applies `F.silu(c)` again before `adaln_modulation`.
-            ops.silu_bf16(
-                stream,
-                adaln_input.ptr(),
-                final_c_silu.ptr(),
-                adaln_dim as u64,
-            )?;
+            ops.silu_bf16(stream, ws.adaln_input, ws.final_c_silu, adaln_dim as u64)?;
             linear.forward(
                 ops,
                 stream,
                 &self.final_adaln.weight,
-                final_c_silu.ptr(),
-                final_scale.ptr(),
+                ws.final_c_silu,
+                ws.final_scale,
                 1,
-                &[],
+                self.lora.branches("final_layer.adaln_modulation"),
             )?;
         }
 
-        // 2. Pack `[static_cond, input_proj(z) + ind_img]` into contiguous `h [total_len, dim]`.
-        let h_buf = GpuBuffer::alloc(total_len * dim * 2)?;
-        if cond_bytes > 0 {
-            let cond_host = static_cond_gpu.read_to_vec(cond_bytes)?;
-            h_buf.write_from_host_on_stream(stream, &cond_host)?;
+        unsafe {
+            ws.h_ptr
+                .copy_from_device_async(static_cond, ws.cond_bytes, stream)?;
+            linear.forward(
+                ops,
+                stream,
+                &self.input_proj.weight,
+                img_latents,
+                img_hidden,
+                num_img_tokens,
+                self.lora.branches("input_proj"),
+            )?;
+            ops.bias_add_bf16(
+                stream,
+                img_hidden,
+                Some(self.ind_img.ptr()),
+                None,
+                num_img_tokens as u32,
+                dim as u32,
+            )?;
         }
-        {
-            let z_gpu = GpuBuffer::from_bytes(img_latents_bf16)?;
-            let img_dst = h_buf.ptr().offset(cond_bytes);
-            unsafe {
-                linear.forward(
-                    ops,
-                    stream,
-                    &self.input_proj.weight,
-                    z_gpu.ptr(),
-                    img_dst,
-                    num_img_tokens,
-                    &[],
-                )?;
-                ops.bias_add_bf16(
-                    stream,
-                    img_dst,
-                    Some(self.ind_img.ptr()),
-                    None,
-                    num_img_tokens as u32,
-                    dim as u32,
-                )?;
-            }
-            stream.synchronize()?;
-        }
-
-        // Shared activation buffers reused across all 34 blocks.
-        let norm_buf = GpuBuffer::alloc(total_len * dim * 2)?;
-        let q_buf = GpuBuffer::alloc(total_len * dim * 2)?;
-        let k_buf = GpuBuffer::alloc(total_len * dim * 2)?;
-        let v_buf = GpuBuffer::alloc(total_len * dim * 2)?;
-        let attn_buf = GpuBuffer::alloc(total_len * dim * 2)?;
-        let proj_buf = GpuBuffer::alloc(total_len * dim * 2)?;
-        let mod_buf = GpuBuffer::alloc(4 * dim * 2)?;
-
-        let chunk_max = total_len.min(TOKEN_CHUNK);
-        let qkv_chunk_buf = GpuBuffer::alloc(chunk_max * 3 * dim * 2)?;
-        let mlp_w1_buf = GpuBuffer::alloc(chunk_max * inter * 2)?;
-        let mlp_w3_buf = GpuBuffer::alloc(chunk_max * inter * 2)?;
-
-        let ws = BlockWorkspace {
-            total_len,
-            h_ptr: h_buf.ptr(),
-            norm_ptr: norm_buf.ptr(),
-            q_ptr: q_buf.ptr(),
-            k_ptr: k_buf.ptr(),
-            v_ptr: v_buf.ptr(),
-            attn_ptr: attn_buf.ptr(),
-            proj_ptr: proj_buf.ptr(),
-            mod_ptr: mod_buf.ptr(),
-            qkv_chunk_ptr: qkv_chunk_buf.ptr(),
-            mlp_w1_ptr: mlp_w1_buf.ptr(),
-            mlp_w3_ptr: mlp_w3_buf.ptr(),
-            adaln_input: adaln_input.ptr(),
-            rope_cos: rope_cos_gpu,
-            rope_sin: rope_sin_gpu,
-        };
 
         // 3. Run resident blocks, then async PCIe-streamed tail blocks if any.
         let res_count = self.resident_blocks.len();
-        for blk in &self.resident_blocks {
-            dispatch_block(&self.cfg, ops, linear, stream, &blk.as_view(), &ws)?;
+        for (idx, blk) in self.resident_blocks.iter().enumerate() {
+            dispatch_block(
+                &self.cfg,
+                ops,
+                linear,
+                stream,
+                &blk.as_view(),
+                ws,
+                self.lora.block("layers", idx),
+            )?;
         }
         if res_count < self.cfg.num_layers {
             let staging = self
@@ -497,7 +534,15 @@ impl Ideogram46DiT {
                 let step = idx - res_count;
                 let cur_slot = step & 1;
                 staging.begin_compute(cur_slot, stream)?;
-                dispatch_block(&self.cfg, ops, linear, stream, &cur_blk.as_view(), &ws)?;
+                dispatch_block(
+                    &self.cfg,
+                    ops,
+                    linear,
+                    stream,
+                    &cur_blk.as_view(),
+                    ws,
+                    self.lora.block("layers", idx),
+                )?;
                 staging.end_compute(cur_slot, stream)?;
 
                 if idx + 1 < self.cfg.num_layers {
@@ -508,56 +553,43 @@ impl Ideogram46DiT {
                     cur_blk = nb;
                 }
             }
-            staging.finish(stream)?;
         }
 
         // 4. Final LayerNorm(no affine, eps=1e-6) * (1 + scale) -> linear on output image tokens.
-        let out_gpu = GpuBuffer::alloc(num_img_tokens * self.cfg.in_channels * 2)?;
-        let img_hidden = h_buf.ptr().offset(cond_bytes);
         unsafe {
-            ops.layernorm_bf16(
+            ops.layernorm_adaln_bf16(
                 stream,
                 &LayerNormArgs {
                     x: img_hidden,
                     weight: None,
                     bias: None,
-                    out: norm_buf.ptr(),
+                    out: ws.norm_ptr,
                     rows: num_img_tokens as u32,
                     dim: dim as u32,
                     eps: 1e-6,
                 },
-            )?;
-            ops.adaln_modulate_bf16(
-                stream,
-                &AdalnModulateArgs {
-                    x_norm: norm_buf.ptr(),
-                    scale: final_scale.ptr(),
-                    shift: None,
-                    mod_indices: None,
-                    out: norm_buf.ptr(),
-                    tokens: num_img_tokens as u32,
-                    dim: dim as u32,
-                    mod_stride: dim as u32,
-                },
+                ws.final_scale,
+                None,
             )?;
             linear.forward(
                 ops,
                 stream,
                 &self.final_linear.weight,
-                norm_buf.ptr(),
-                out_gpu.ptr(),
+                ws.norm_ptr,
+                velocity,
                 num_img_tokens,
-                &[],
+                self.lora.branches("final_layer.linear"),
             )?;
         }
-        stream.synchronize()?;
-        let out_raw = out_gpu.read_to_vec(num_img_tokens * self.cfg.in_channels * 2)?;
-        Ok(bf16_bytes_to_f32(&out_raw))
+        Ok(())
     }
 }
 
-struct BlockWorkspace {
+pub(super) struct BlockWorkspace {
+    _storage: GpuBuffer,
     total_len: usize,
+    num_img_tokens: usize,
+    cond_bytes: usize,
     h_ptr: DevicePtr,
     norm_ptr: DevicePtr,
     q_ptr: DevicePtr,
@@ -569,7 +601,11 @@ struct BlockWorkspace {
     qkv_chunk_ptr: DevicePtr,
     mlp_w1_ptr: DevicePtr,
     mlp_w3_ptr: DevicePtr,
+    t_mid: DevicePtr,
+    t_cond: DevicePtr,
     adaln_input: DevicePtr,
+    final_c_silu: DevicePtr,
+    final_scale: DevicePtr,
     rope_cos: DevicePtr,
     rope_sin: DevicePtr,
 }
@@ -581,6 +617,7 @@ fn dispatch_block(
     stream: &Stream,
     blk: &BlockView<'_>,
     ws: &BlockWorkspace,
+    lora: BlockLora<'_>,
 ) -> Result<()> {
     let dim = cfg.emb_dim;
     let inter = cfg.intermediate_size;
@@ -603,11 +640,11 @@ fn dispatch_block(
             ws.adaln_input,
             ws.mod_ptr,
             1,
-            &[],
+            lora.branches("adaln_modulation"),
         )?;
 
         // 2. Attention branch: `attention_norm1(x) * (1 + scale_msa) -> QKV -> QK-RMSNorm -> 3D MRoPE -> SDPA -> o -> attention_norm2 -> x + tanh(gate_msa) * ...`
-        ops.rmsnorm(
+        ops.rmsnorm_adaln_bf16(
             stream,
             RmsNormArgs {
                 x: ws.h_ptr,
@@ -617,19 +654,7 @@ fn dispatch_block(
                 dim: dim as u32,
                 eps: cfg.norm_eps,
             },
-        )?;
-        ops.adaln_modulate_bf16(
-            stream,
-            &AdalnModulateArgs {
-                x_norm: ws.norm_ptr,
-                scale: scale_msa,
-                shift: None,
-                mod_indices: None,
-                out: ws.norm_ptr,
-                tokens: ws.total_len as u32,
-                dim: dim as u32,
-                mod_stride: dim as u32,
-            },
+            scale_msa,
         )?;
 
         let mut off = 0usize;
@@ -643,7 +668,7 @@ fn dispatch_block(
                 ws.norm_ptr.offset(byte_off),
                 ws.qkv_chunk_ptr,
                 chunk,
-                &[],
+                lora.branches("attention.qkv"),
             )?;
             ops.split_qkv_rows_bf16(
                 stream,
@@ -724,7 +749,7 @@ fn dispatch_block(
             ws.attn_ptr,
             ws.proj_ptr,
             ws.total_len,
-            &[],
+            lora.branches("attention.o"),
         )?;
         ops.rmsnorm(
             stream,
@@ -752,7 +777,7 @@ fn dispatch_block(
         )?;
 
         // 3. FFN branch (chunked): `ffn_norm1(x) * (1 + scale_mlp) -> w2(silu(w1) * w3) -> ffn_norm2 -> x + tanh(gate_mlp) * ...`
-        ops.rmsnorm(
+        ops.rmsnorm_adaln_bf16(
             stream,
             RmsNormArgs {
                 x: ws.h_ptr,
@@ -762,19 +787,7 @@ fn dispatch_block(
                 dim: dim as u32,
                 eps: cfg.norm_eps,
             },
-        )?;
-        ops.adaln_modulate_bf16(
-            stream,
-            &AdalnModulateArgs {
-                x_norm: ws.norm_ptr,
-                scale: scale_mlp,
-                shift: None,
-                mod_indices: None,
-                out: ws.norm_ptr,
-                tokens: ws.total_len as u32,
-                dim: dim as u32,
-                mod_stride: dim as u32,
-            },
+            scale_mlp,
         )?;
 
         let mut off = 0usize;
@@ -782,8 +795,14 @@ fn dispatch_block(
             let chunk = (ws.total_len - off).min(TOKEN_CHUNK);
             let byte_off = off * dim * 2;
             let x_chunk = ws.norm_ptr.offset(byte_off);
-            linear.forward(ops, stream, blk.w1, x_chunk, ws.mlp_w1_ptr, chunk, &[])?;
-            linear.forward(ops, stream, blk.w3, x_chunk, ws.mlp_w3_ptr, chunk, &[])?;
+            linear.forward_pair_shared_x(
+                ops,
+                stream,
+                x_chunk,
+                chunk,
+                (blk.w1, ws.mlp_w1_ptr, lora.branches("feed_forward.w1")),
+                (blk.w3, ws.mlp_w3_ptr, lora.branches("feed_forward.w3")),
+            )?;
             ops.swiglu_pair_bf16(
                 stream,
                 ws.mlp_w1_ptr,
@@ -791,7 +810,15 @@ fn dispatch_block(
                 ws.mlp_w1_ptr,
                 (chunk * inter) as u64,
             )?;
-            linear.forward(ops, stream, blk.w2, ws.mlp_w1_ptr, ws.proj_ptr, chunk, &[])?;
+            linear.forward(
+                ops,
+                stream,
+                blk.w2,
+                ws.mlp_w1_ptr,
+                ws.proj_ptr,
+                chunk,
+                lora.branches("feed_forward.w2"),
+            )?;
             ops.rmsnorm(
                 stream,
                 RmsNormArgs {
