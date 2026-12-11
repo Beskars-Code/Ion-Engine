@@ -112,11 +112,12 @@ $draft = 'Z:/models/qwen4-35b-a3b/draft-dflash2-v1-nvfp4'
 
 | Workload | Final-gate result | Evidence |
 | --- | --- | --- |
-| GPTQ default, 32K and 512K decode and TTFT | Pending | |
-| Live sampled decode, determinism, and prefix reuse | Pending | |
-| Prefill and 14K, 65K, and 128K needles | Pending | |
-| Basalt fidelity, `ion verify`, and sanitizer | Pending | |
-| Media per model, including MiniMax cold retest | Pending | |
+| Same RTN pack, base `bdc8c57` vs final | 32K 844.1 -> 914.8 tok/s, TTFT 178.1 -> 94.7 ms; 512K 687.5 -> 760.6 tok/s, TTFT 1,045.6 -> 504.6 ms; TTFT 16K 5,960 -> 2,504 ms, 65K 24,088 -> 10,905 ms | `Z:/ion-overnight/t39/bench-*.txt` |
+| GPTQ default `ion-v1`, final binary | 32K 857.3 tok/s (221/222, 34 steps), TTFT 85.0 ms; 512K 717.9 tok/s (216/235, 39 steps), TTFT 479.2 ms | `Z:/ion-overnight/t39/bench-final-gptq-*.txt` |
+| Live sampled decode, determinism, and prefix reuse | T=0.7 poem 120.1 -> 285.5 tok/s, mixed 174.6 -> 419.3 tok/s (same livecheck harness, GPTQ default); multi-turn reuse 100% and 99.9%; greedy and seeded checks pass | `Z:/ion-overnight/t39/live-final.json`, `Z:/ion-overnight/llm/live-base.json` |
+| Prefill and needles | 14K 3,131 -> 5,110 tok/s, 65K 3,034 -> 5,185 tok/s, 128K (96,061 tokens) 4,827 tok/s, 256K (192,061 tokens) 1,316 tok/s; all PASS | `Z:/ion-overnight/t39/live-final.json`, `needles-final.out` |
+| Basalt fidelity and sanitizer | RTN pack identical to base (smoke 0.87604 / 0.36123); GPTQ default smoke 0.87604 / 0.28364, wide 0.90016 / 0.21672 (base wide 0.89336 / 0.24506); memcheck 0 errors | `Z:/ion-overnight/t39/fid-final-*.json`, `memcheck.txt` |
+| Media per model, base BF16/FP8 vs final default variant, cold / warm wall seconds | FLUX.2 76.2 / 50.8 -> 27.7 / 19.5 (FP8); Ideogram-4.6 39.7 / 16.8 -> 16.5 / 5.6 (FP8); Qwen-Image-2.1 15.1 / 2.4 -> 10.3 / 2.1; MiniMax-H3 256x256 10-step clip 37.6 / 7.9 -> 26.3 / 6.5 (MP4 write needs `ffmpeg` on PATH; timings cover generation and decode). Seeded final images byte-identical across runs | `Z:/ion-overnight/t39/media-times.txt`, `img-*.png` |
 
 ## Earlier measurements
 

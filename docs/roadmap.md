@@ -8,6 +8,7 @@
 - Revisit GPU-side commit and Programmatic Dependent Launch only with clean sanitizer runs and a matched throughput gain. The current registered PLE path still has one result readback per warm step.
 - Improve HyperConnections and activation packing where profiling shows a gain. The tested norm-into-pack and down-reduction fusion delivered flat throughput or regressed.
 - Evaluate per-group scaling for FP8 QSA index keys and higher-precision RoPE phases. Test recall at 128K and 256K with both hot and cold KV paths.
+- Profile 256K prefill. The final-gate 256K needle passed at 1,316 tok/s versus 4,827 tok/s at 128K, so a phase past 128K (likely KV offload or QSA top-k growth) dominates.
 
 ## DGX Spark
 
@@ -16,14 +17,13 @@
 
 ## Media
 
-- Re-measure MiniMax-H3 cold startup without build contention. Wave 5B observed about 5.9 s of extra cold wall time ahead of denoising while the warm request improved.
-- Profile the remaining text-encoder, VAE, and host gaps by model. Use matched cold and warm requests to distinguish loading from compute.
+- Cut cold first-request time further. Model load still dominates: FLUX.2 FP8 27.7 s cold vs 19.5 s warm, MiniMax-H3 26.3 s cold vs 6.5 s warm.
+- Write MP4 without an external `ffmpeg`, or document the dependency. Video output fails at write when `ffmpeg` is not on PATH.
 - Recheck Ideogram FP8 composition before changing its opt-in status. Evaluate VAE `force_upcast` configuration against the deployed mixed-precision path.
 
 ## Code and release
 
 - Split oversized runtime, server, and UI modules along existing ownership boundaries. Audit unused CUDA entry points and lint suppressions.
-- Finish source comment cleanup after the remaining LLM work, and check CLI help parity.
-- At the final gate, promote the calibrated pack to `ion-v1` and preserve the RTN pack as `ion-v1-rtn`. Record final decode, TTFT, fidelity, long-context needles, and media results in [Benchmarks](benchmarks.md#final-gate).
+- Keep `crates/` and `scripts/` comment-free.
 
 The [execution log](overnight-plan.md#execution-log) records merged changes, rejected experiments, and outstanding measurements.
