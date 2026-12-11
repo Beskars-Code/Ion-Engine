@@ -21,12 +21,14 @@ pub use context::Context;
 pub use cublaslt::CublasLt;
 #[cfg(windows)]
 pub use device::prefetch_readonly_rows;
-pub use device::{DeviceProfile, MemoryKind, SmVersion, host_memory_bytes};
+pub use device::{
+    DeviceProfile, MemoryKind, SmVersion, available_host_memory_bytes, host_memory_bytes,
+};
 pub use error::{HalError, Result};
 pub use graph::{CudaGraph, GraphCapture};
 pub use memory::{
-    DevicePtr, DiscreteVramArena, MemoryBackend, Region, Residency, TieredHostOffload,
-    UnifiedCoherentArena,
+    DevicePtr, DiscreteVramArena, MemoryBackend, ReadOnlyHostMapping, Region, Residency,
+    TieredHostOffload, UnifiedCoherentArena,
 };
 pub use module::{Function, LaunchConfig, Module};
 pub use nvrtc::{compile_ptx, nvrtc_available};

@@ -75,3 +75,55 @@ impl MemoryBackend for TieredHostOffload {
         ))
     }
 }
+
+pub struct ReadOnlyHostMapping {
+    host: *mut c_void,
+    device: DevicePtr,
+    bytes: usize,
+}
+
+impl ReadOnlyHostMapping {
+    #[allow(clippy::missing_safety_doc)]
+    pub unsafe fn new(ptr: *const u8, bytes: usize) -> Result<Self> {
+        let host = ptr.cast_mut().cast();
+        let mut device = 0;
+        unsafe {
+            check(
+                "cuMemHostRegister",
+                driver::cuMemHostRegister_v2(
+                    host,
+                    bytes,
+                    driver::CU_MEMHOSTREGISTER_DEVICEMAP | driver::CU_MEMHOSTREGISTER_READ_ONLY,
+                ),
+            )?;
+            if let Err(error) = check(
+                "cuMemHostGetDevicePointer",
+                driver::cuMemHostGetDevicePointer_v2(&mut device, host, 0),
+            ) {
+                driver::cuMemHostUnregister(host);
+                return Err(error);
+            }
+        }
+        Ok(Self {
+            host,
+            device: DevicePtr(device),
+            bytes,
+        })
+    }
+
+    pub fn device_ptr(&self) -> DevicePtr {
+        self.device
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+unsafe impl Send for ReadOnlyHostMapping {}
+
+impl Drop for ReadOnlyHostMapping {
+    fn drop(&mut self) {
+        unsafe { driver::cuMemHostUnregister(self.host) };
+    }
+}

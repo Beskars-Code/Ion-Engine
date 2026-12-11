@@ -26,7 +26,6 @@ impl GraphState {
                 Ok(Some(Self::Warm))
             }
             Self::Warm => {
-                stream.synchronize()?;
                 let capture = GraphCapture::begin(stream)?;
                 record()?;
                 let graph = capture.finish()?;

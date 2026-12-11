@@ -3,7 +3,8 @@ use std::path::Path;
 use ion_hal::{DiscreteVramArena, MemoryBackend, Region};
 
 use super::super::dflash::{Dflash, ProposalSampling, TAPS};
-use super::{EngineError, Qwen4Runtime, Result, SamplingParams, SequenceId};
+use super::super::ple::GpuOfficialPle;
+use super::{EngineError, PleSource, Qwen4Runtime, Result, SamplingParams, SequenceId};
 use ion_kernels::ops::SparseProposal;
 
 // The five training taps follow the output of layers 19, 23, 27, 31, 35.
@@ -13,6 +14,7 @@ const TAP_ROW_BYTES: usize = TAPS.len() * 2048 * 2;
 pub(super) struct DflashTarget {
     pub(super) model: Dflash,
     pub(super) taps: Region,
+    pub(super) tree_ple: Option<GpuOfficialPle>,
     stochastic_proposals: bool,
 }
 
@@ -61,11 +63,16 @@ impl Qwen4Runtime {
             self.slots.len() + self.snapshots.len(),
         )?;
         let taps = DflashTarget::allocate_taps(self.scratch.max_tokens)?;
+        let tree_ple = self.ple_ring.as_ref().and_then(|ring| match &ring.source {
+            PleSource::Official(official) => unsafe { official.pin_for_tree(&self.model) },
+            PleSource::Legacy { .. } => None,
+        });
         self.stream.synchronize()?;
         self.graphs.clear();
         self.dflash = Some(DflashTarget {
             model,
             taps,
+            tree_ple,
             stochastic_proposals,
         });
         Ok(())

@@ -21,10 +21,9 @@ use ion_model::{FfnSpec, MixerSpec};
 
 use super::spec_sample::{DRAW_SEED_STRIDE, sampling_seed};
 use super::{
-    CapturedDecodeGraph, EngineError, LayerPleWeights, MixerWeights, PleSource, QSA_DECODE_SPLITS,
-    Qwen4Runtime, Result, SamplingParams, SequenceId, VerifyTreeTailKey, append_ple_row_for_token,
-    run_final_norm, run_hyperconn_in, run_hyperconn_in_from_normed, run_hyperconn_out_and_norm,
-    run_moe_ffn,
+    EngineError, LayerPleWeights, MixerWeights, PleSource, QSA_DECODE_SPLITS, Qwen4Runtime, Result,
+    SamplingParams, SequenceId, VerifyTreeTailKey, append_ple_row_for_token, run_final_norm,
+    run_hyperconn_in, run_hyperconn_in_from_normed, run_hyperconn_out_and_norm, run_moe_ffn,
 };
 use crate::plan::KvPrecision;
 use crate::runtime::scratch::{LM_ARGMAX_BLOCKS, kv_row_and_scale_bytes};
@@ -104,19 +103,12 @@ impl Qwen4Runtime {
         )
     }
 
-    /// Returns true when the zero-sync fused `DFlash2 -> Target pre_ple -> PLE -> post_ple`
-    /// pipeline can run for `id` (slot 0, `M = 16`, non-stochastic DFlash2).
     pub(crate) fn fused_dflash_tree_enabled(&self, id: SequenceId) -> bool {
         self.tree_verify_enabled()
             && self.scratch.max_tokens >= MAX_TREE_NODES
             && self.slot_map.get(&id).copied() == Some(0)
     }
 
-    /// Zero-bubble fused DFlash2 draft + target `M = 16` tree verification:
-    /// runs DFlash2 + SAM branch merge + DFS + `TreeVerifyMeta` on GPU, launches target
-    /// `embed + layers 0..ple_split` immediately with ZERO host sync, overlaps the 128-byte
-    /// tree readout + host PLE lookup with Layer 0..1 execution, and finishes with the captured
-    /// greedy or sampled tail graph (`layers[ple_split..40] + lm_head + sample/argmax + edge_logits`).
     pub(crate) fn draft_and_verify_dflash_tree(
         &mut self,
         id: SequenceId,
@@ -168,13 +160,11 @@ impl Qwen4Runtime {
 
         self.prepare_tiered_step()?;
 
-        // 1. Launch DFlash2 fused tree-verify graph + async 128-byte D2H + event (ZERO host sync).
         {
             let df = self
                 .dflash
                 .as_mut()
                 .expect("fused_dflash_tree_enabled requires DFlash2");
-            // SAFETY: target buffers and weights stay live on `self.stream` through verification.
             unsafe {
                 df.model.propose_tree_verify_async(
                     slot,
@@ -190,201 +180,64 @@ impl Qwen4Runtime {
             }
         }
 
-        let num_layers = self.config.layers.len();
-        let ple_split = if self.ple_ring.is_some() || self.weights.unified_ple.is_some() {
-            self.weights.layers.iter().position(|l| l.ple.is_some())
+        let df = self.dflash.as_ref().expect("DFlash2 attached");
+        let ple_split = if let Some(ple) = &df.tree_ple {
+            unsafe {
+                ple.gather_tree(
+                    &self.ops,
+                    &self.stream,
+                    [
+                        self.scratch.token_ids.device_ptr(),
+                        self.scratch
+                            .tree_meta
+                            .device_ptr()
+                            .offset(offset_of!(TreeVerifyMeta, gdn_parent)),
+                    ],
+                    self.scratch.ple_gathered.device_ptr(),
+                    &self.slots[slot].token_history,
+                )?;
+            }
+            None
+        } else {
+            self.tree_ple_split()
+        };
+        let all_hot = self.slots[slot].all_kv_hot(base_pos);
+        let tail_key = self.tree_tail_key(ple_split, greedy, all_hot, sampling);
+        let capture = slot == 0 && self.graphs.verify_tree_warmed;
+        let tree = if let Some(split_at) = ple_split {
+            df.model.enqueue_tree_verify_readback(&self.stream, true)?;
+            self.verify_tree_pre_ple(slot, base_pos, n, all_hot, split_at, capture)?;
+            let (ids, parents) = self
+                .dflash
+                .as_ref()
+                .expect("DFlash2 attached")
+                .model
+                .wait_tree_verify_nodes()?;
+            let tree = valid_dflash_tree(&ids, &parents)?;
+            self.enqueue_ple_prefetch_tree(slot, &tree, true)?;
+            Some(tree)
         } else {
             None
         };
-        let use_typical = self.use_typical_acceptance();
-        let all_hot = self.slots[slot].all_kv_hot(base_pos);
-        let kv_staged = !all_hot;
-        let stage_idx = usize::from(kv_staged);
-        let tail_key = VerifyTreeTailKey {
+        self.verify_tree_tail(slot, base_pos, n, ple_split, tail_key, sampling, capture)?;
+        if tree.is_none() {
+            self.dflash
+                .as_ref()
+                .expect("DFlash2 attached")
+                .model
+                .enqueue_tree_verify_readback(&self.stream, false)?;
+        }
+        if slot == 0 {
+            self.graphs.verify_tree_warmed = true;
+        }
+        self.finish_verify_tree(
+            slot,
+            base_pos,
+            tree.as_ref(),
+            sampling,
             greedy,
-            temp_bits: if !greedy {
-                sampling.temperature.to_bits()
-            } else {
-                0
-            },
-            top_k: if !greedy { sampling.top_k } else { 0 },
-            top_p_bits: if !greedy { sampling.top_p.to_bits() } else { 0 },
-            use_typical,
-            kv_staged,
-        };
-
-        // 2. Launch target `pre_ple` (embed + Layers 0..ple_split) IMMEDIATELY with zero sync,
-        // then overlap the lightweight DFlash2 tree readout + PLE lookup with Layer 0..1 on GPU!
-        let tree = if slot == 0 && self.graphs.verify_tree_warmed {
-            if let Some(split_at) = ple_split {
-                if self.graphs.verify_tree_pre_ple[stage_idx].is_none() {
-                    self.stream.synchronize()?;
-                    let cap_pre = GraphCapture::begin(&self.stream)?;
-                    self.record_verify_tree_range(
-                        slot,
-                        base_pos,
-                        n,
-                        0..split_at,
-                        true,
-                        all_hot,
-                        None,
-                    )?;
-                    self.graphs.verify_tree_pre_ple[stage_idx] = Some(cap_pre.finish()?);
-                }
-                self.graphs.verify_tree_pre_ple[stage_idx]
-                    .as_ref()
-                    .expect("captured pre_ple")
-                    .replay(&self.stream)?;
-
-                // Wait ONLY for DFlash2's 128-byte tree readout while Layer 0..1 execute on GPU.
-                let (dfs_ids, dfs_parents) = self
-                    .dflash
-                    .as_ref()
-                    .expect("DFlash2 attached")
-                    .model
-                    .wait_tree_verify_nodes()?;
-                let tree = DraftTree::from_dfs_nodes(&dfs_ids, &dfs_parents).ok_or_else(|| {
-                    EngineError::InvalidWeight {
-                        name: "DFlash2 fused tree".into(),
-                        detail: "GPU DFS tree failed topological validation".into(),
-                    }
-                })?;
-                self.enqueue_ple_prefetch_tree(slot, &tree, true)?;
-
-                let tail_matches = self.graphs.verify_tree_tail.as_ref().is_some_and(|(k, g)| {
-                    *k == tail_key && matches!(g, CapturedDecodeGraph::Single(_))
-                });
-                if !tail_matches {
-                    self.stream.synchronize()?;
-                    let cap_post = GraphCapture::begin(&self.stream)?;
-                    self.record_verify_tree_range(
-                        slot,
-                        base_pos,
-                        n,
-                        split_at..num_layers,
-                        false,
-                        all_hot,
-                        Some((tail_key, sampling)),
-                    )?;
-                    self.graphs.verify_tree_tail =
-                        Some((tail_key, CapturedDecodeGraph::Single(cap_post.finish()?)));
-                }
-                match &self
-                    .graphs
-                    .verify_tree_tail
-                    .as_ref()
-                    .expect("captured post_ple")
-                    .1
-                {
-                    CapturedDecodeGraph::Single(post_ple) => post_ple.replay(&self.stream)?,
-                    CapturedDecodeGraph::SplitPle { .. } => {
-                        unreachable!("tail graph stores post_ple as Single")
-                    }
-                }
-                tree
-            } else {
-                let tail_matches = self.graphs.verify_tree_tail.as_ref().is_some_and(|(k, g)| {
-                    *k == tail_key && matches!(g, CapturedDecodeGraph::Single(_))
-                });
-                if !tail_matches {
-                    self.stream.synchronize()?;
-                    let capture = GraphCapture::begin(&self.stream)?;
-                    self.record_verify_tree_range(
-                        slot,
-                        base_pos,
-                        n,
-                        0..num_layers,
-                        true,
-                        all_hot,
-                        Some((tail_key, sampling)),
-                    )?;
-                    self.graphs.verify_tree_tail =
-                        Some((tail_key, CapturedDecodeGraph::Single(capture.finish()?)));
-                }
-                match &self
-                    .graphs
-                    .verify_tree_tail
-                    .as_ref()
-                    .expect("captured full tree graph")
-                    .1
-                {
-                    CapturedDecodeGraph::Single(graph) => graph.replay(&self.stream)?,
-                    CapturedDecodeGraph::SplitPle { .. } => {
-                        unreachable!("non-PLE verify_tree uses Single graph")
-                    }
-                }
-                let (dfs_ids, dfs_parents) = self
-                    .dflash
-                    .as_ref()
-                    .expect("DFlash2 attached")
-                    .model
-                    .wait_tree_verify_nodes()?;
-                DraftTree::from_dfs_nodes(&dfs_ids, &dfs_parents).ok_or_else(|| {
-                    EngineError::InvalidWeight {
-                        name: "DFlash2 fused tree".into(),
-                        detail: "GPU DFS tree failed topological validation".into(),
-                    }
-                })?
-            }
-        } else {
-            let tree = if let Some(split_at) = ple_split {
-                self.record_verify_tree_range(slot, base_pos, n, 0..split_at, true, all_hot, None)?;
-                let (dfs_ids, dfs_parents) = self
-                    .dflash
-                    .as_ref()
-                    .expect("DFlash2 attached")
-                    .model
-                    .wait_tree_verify_nodes()?;
-                let tree = DraftTree::from_dfs_nodes(&dfs_ids, &dfs_parents).ok_or_else(|| {
-                    EngineError::InvalidWeight {
-                        name: "DFlash2 fused tree".into(),
-                        detail: "GPU DFS tree failed topological validation".into(),
-                    }
-                })?;
-                self.enqueue_ple_prefetch_tree(slot, &tree, true)?;
-                self.record_verify_tree_range(
-                    slot,
-                    base_pos,
-                    n,
-                    split_at..num_layers,
-                    false,
-                    all_hot,
-                    Some((tail_key, sampling)),
-                )?;
-                tree
-            } else {
-                self.record_verify_tree_range(
-                    slot,
-                    base_pos,
-                    n,
-                    0..num_layers,
-                    true,
-                    all_hot,
-                    Some((tail_key, sampling)),
-                )?;
-                let (dfs_ids, dfs_parents) = self
-                    .dflash
-                    .as_ref()
-                    .expect("DFlash2 attached")
-                    .model
-                    .wait_tree_verify_nodes()?;
-                DraftTree::from_dfs_nodes(&dfs_ids, &dfs_parents).ok_or_else(|| {
-                    EngineError::InvalidWeight {
-                        name: "DFlash2 fused tree".into(),
-                        detail: "GPU DFS tree failed topological validation".into(),
-                    }
-                })?
-            };
-            if slot == 0 {
-                self.graphs.verify_tree_warmed = true;
-            }
-            tree
-        };
-
-        let max_depth = tree.depths.iter().copied().max().unwrap_or(0) as usize;
-        let (committed, emitted) =
-            self.finish_verify_tree(slot, base_pos, &tree, sampling, greedy, use_typical)?;
-        Ok((max_depth, committed, emitted))
+            tail_key.use_typical,
+        )
     }
 
     /// Verifies a DFS-ordered [`DraftTree`] (`<= 16` nodes) in one batched target pass,
@@ -460,156 +313,150 @@ impl Qwen4Runtime {
             &self.stream,
         )?;
 
-        let num_layers = self.config.layers.len();
-        let ple_split = if self.ple_ring.is_some() || self.weights.unified_ple.is_some() {
-            self.weights.layers.iter().position(|l| l.ple.is_some())
+        let ple_split = self.tree_ple_split();
+        let all_hot = self.slots[slot].all_kv_hot(base_pos);
+        let tail_key = self.tree_tail_key(ple_split, greedy, all_hot, sampling);
+        let full_tree_graph = slot == 0 && n == MAX_TREE_NODES;
+        let capture = full_tree_graph && self.graphs.verify_tree_warmed;
+        if let Some(split_at) = ple_split {
+            self.verify_tree_pre_ple(slot, base_pos, n, all_hot, split_at, capture)?;
+        }
+        self.enqueue_ple_prefetch_tree(slot, tree, true)?;
+        self.verify_tree_tail(slot, base_pos, n, ple_split, tail_key, sampling, capture)?;
+        if full_tree_graph {
+            self.graphs.verify_tree_warmed = true;
+        }
+        let (_, committed, emitted) = self.finish_verify_tree(
+            slot,
+            base_pos,
+            Some(tree),
+            sampling,
+            greedy,
+            tail_key.use_typical,
+        )?;
+        Ok((committed, emitted))
+    }
+
+    fn tree_ple_split(&self) -> Option<usize> {
+        if self.ple_ring.is_some() || self.weights.unified_ple.is_some() {
+            self.weights
+                .layers
+                .iter()
+                .position(|layer| layer.ple.is_some())
         } else {
             None
-        };
-        let use_typical = self.use_typical_acceptance();
-        let all_hot = self.slots[slot].all_kv_hot(base_pos);
-        let kv_staged = !all_hot;
-        let stage_idx = usize::from(kv_staged);
-        let tail_key = VerifyTreeTailKey {
-            greedy,
-            temp_bits: if !greedy {
-                sampling.temperature.to_bits()
-            } else {
-                0
-            },
-            top_k: if !greedy { sampling.top_k } else { 0 },
-            top_p_bits: if !greedy { sampling.top_p.to_bits() } else { 0 },
-            use_typical,
-            kv_staged,
-        };
-
-        let full_tree_graph = slot == 0 && n == MAX_TREE_NODES;
-        if full_tree_graph && self.graphs.verify_tree_warmed {
-            if let Some(split_at) = ple_split {
-                if self.graphs.verify_tree_pre_ple[stage_idx].is_none() {
-                    self.stream.synchronize()?;
-                    let cap_pre = GraphCapture::begin(&self.stream)?;
-                    self.record_verify_tree_range(
-                        slot,
-                        base_pos,
-                        n,
-                        0..split_at,
-                        true,
-                        all_hot,
-                        None,
-                    )?;
-                    self.graphs.verify_tree_pre_ple[stage_idx] = Some(cap_pre.finish()?);
-                }
-                self.graphs.verify_tree_pre_ple[stage_idx]
-                    .as_ref()
-                    .expect("captured pre_ple")
-                    .replay(&self.stream)?;
-                self.enqueue_ple_prefetch_tree(slot, tree, true)?;
-                let tail_matches = self.graphs.verify_tree_tail.as_ref().is_some_and(|(k, g)| {
-                    *k == tail_key && matches!(g, CapturedDecodeGraph::Single(_))
-                });
-                if !tail_matches {
-                    self.stream.synchronize()?;
-                    let cap_post = GraphCapture::begin(&self.stream)?;
-                    self.record_verify_tree_range(
-                        slot,
-                        base_pos,
-                        n,
-                        split_at..num_layers,
-                        false,
-                        all_hot,
-                        Some((tail_key, sampling)),
-                    )?;
-                    self.graphs.verify_tree_tail =
-                        Some((tail_key, CapturedDecodeGraph::Single(cap_post.finish()?)));
-                }
-                match &self
-                    .graphs
-                    .verify_tree_tail
-                    .as_ref()
-                    .expect("captured post_ple")
-                    .1
-                {
-                    CapturedDecodeGraph::Single(post_ple) => post_ple.replay(&self.stream)?,
-                    CapturedDecodeGraph::SplitPle { .. } => {
-                        unreachable!("tail graph stores post_ple as Single")
-                    }
-                }
-            } else {
-                self.enqueue_ple_prefetch_tree(slot, tree, true)?;
-                let tail_matches = self.graphs.verify_tree_tail.as_ref().is_some_and(|(k, g)| {
-                    *k == tail_key && matches!(g, CapturedDecodeGraph::Single(_))
-                });
-                if !tail_matches {
-                    self.stream.synchronize()?;
-                    let capture = GraphCapture::begin(&self.stream)?;
-                    self.record_verify_tree_range(
-                        slot,
-                        base_pos,
-                        n,
-                        0..num_layers,
-                        true,
-                        all_hot,
-                        Some((tail_key, sampling)),
-                    )?;
-                    self.graphs.verify_tree_tail =
-                        Some((tail_key, CapturedDecodeGraph::Single(capture.finish()?)));
-                }
-                match &self
-                    .graphs
-                    .verify_tree_tail
-                    .as_ref()
-                    .expect("captured tree verification")
-                    .1
-                {
-                    CapturedDecodeGraph::Single(graph) => graph.replay(&self.stream)?,
-                    CapturedDecodeGraph::SplitPle { .. } => {
-                        unreachable!("non-PLE tree verify uses Single graph")
-                    }
-                }
-            }
-        } else {
-            if let Some(split_at) = ple_split {
-                self.record_verify_tree_range(slot, base_pos, n, 0..split_at, true, all_hot, None)?;
-                self.enqueue_ple_prefetch_tree(slot, tree, true)?;
-                self.record_verify_tree_range(
-                    slot,
-                    base_pos,
-                    n,
-                    split_at..num_layers,
-                    false,
-                    all_hot,
-                    Some((tail_key, sampling)),
-                )?;
-            } else {
-                self.enqueue_ple_prefetch_tree(slot, tree, true)?;
-                self.record_verify_tree_range(
-                    slot,
-                    base_pos,
-                    n,
-                    0..num_layers,
-                    true,
-                    all_hot,
-                    Some((tail_key, sampling)),
-                )?;
-            }
-            if full_tree_graph {
-                self.graphs.verify_tree_warmed = true;
-            }
         }
-        self.finish_verify_tree(slot, base_pos, tree, sampling, greedy, use_typical)
+    }
+
+    fn tree_tail_key(
+        &self,
+        ple_split: Option<usize>,
+        greedy: bool,
+        all_hot: bool,
+        sampling: &SamplingParams,
+    ) -> VerifyTreeTailKey {
+        VerifyTreeTailKey {
+            ple_split: ple_split.is_some(),
+            greedy,
+            temp_bits: if greedy {
+                0
+            } else {
+                sampling.temperature.to_bits()
+            },
+            top_k: if greedy { 0 } else { sampling.top_k },
+            top_p_bits: if greedy { 0 } else { sampling.top_p.to_bits() },
+            use_typical: self.use_typical_acceptance(),
+            kv_staged: !all_hot,
+        }
+    }
+
+    fn verify_tree_pre_ple(
+        &mut self,
+        slot: usize,
+        base_pos: usize,
+        n: usize,
+        all_hot: bool,
+        split_at: usize,
+        capture: bool,
+    ) -> Result<()> {
+        if !capture {
+            return self.record_verify_tree_range(
+                slot,
+                base_pos,
+                n,
+                0..split_at,
+                true,
+                all_hot,
+                None,
+            );
+        }
+        let stage = usize::from(!all_hot);
+        if self.graphs.verify_tree_pre_ple[stage].is_none() {
+            let capture = GraphCapture::begin(&self.stream)?;
+            self.record_verify_tree_range(slot, base_pos, n, 0..split_at, true, all_hot, None)?;
+            self.graphs.verify_tree_pre_ple[stage] = Some(capture.finish()?);
+        }
+        self.graphs.verify_tree_pre_ple[stage]
+            .as_ref()
+            .expect("captured pre-PLE verification")
+            .replay(&self.stream)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_tree_tail(
+        &mut self,
+        slot: usize,
+        base_pos: usize,
+        n: usize,
+        ple_split: Option<usize>,
+        key: VerifyTreeTailKey,
+        sampling: &SamplingParams,
+        capture: bool,
+    ) -> Result<()> {
+        let record = |rt: &Self| {
+            rt.record_verify_tree_range(
+                slot,
+                base_pos,
+                n,
+                ple_split.unwrap_or(0)..rt.config.layers.len(),
+                ple_split.is_none(),
+                !key.kv_staged,
+                Some((key, sampling)),
+            )
+        };
+        if !capture {
+            return record(self);
+        }
+        if self
+            .graphs
+            .verify_tree_tail
+            .as_ref()
+            .is_none_or(|(old, _)| *old != key)
+        {
+            let capture = GraphCapture::begin(&self.stream)?;
+            record(self)?;
+            self.graphs.verify_tree_tail = Some((key, capture.finish()?));
+        }
+        let (_, graph) = self
+            .graphs
+            .verify_tree_tail
+            .as_ref()
+            .expect("captured tree verification");
+        graph.replay(&self.stream)?;
+        Ok(())
     }
 
     fn finish_verify_tree(
         &mut self,
         slot: usize,
         base_pos: usize,
-        tree: &DraftTree,
+        tree: Option<&DraftTree>,
         sampling: &SamplingParams,
         greedy: bool,
         use_typical: bool,
-    ) -> Result<(Vec<u32>, Vec<u32>)> {
-        let n = tree.len();
+    ) -> Result<(usize, Vec<u32>, Vec<u32>)> {
+        let n = tree.map_or(MAX_TREE_NODES, DraftTree::len);
         if let Some(ring) = &mut self.ple_ring {
             ring.ple_consumed.record(&self.stream)?;
             ring.has_consumed = true;
@@ -631,6 +478,15 @@ impl Qwen4Runtime {
         let raw = &mut raw[..result.bytes()];
         self.decode_inputs
             .read_verify_result_on_stream(&result, raw, &self.stream)?;
+        let drafted;
+        let tree = if let Some(tree) = tree {
+            tree
+        } else {
+            let draft = self.dflash.as_ref().expect("DFlash2 attached");
+            let (ids, parents) = unsafe { draft.model.read_tree_verify_nodes()? };
+            drafted = valid_dflash_tree(&ids, &parents)?;
+            &drafted
+        };
         let (raw_tokens, raw_logits) = raw.split_at(token_bytes);
         let edge_logits = if use_typical {
             let mut vals = [0.0f32; 32];
@@ -660,7 +516,8 @@ impl Qwen4Runtime {
             self.slot_draw_counters[slot] =
                 self.slot_draw_counters[slot].wrapping_add(emitted.len() as u64);
         }
-        Ok((committed_tokens, emitted))
+        let max_depth = tree.depths.iter().copied().max().unwrap_or(0) as usize;
+        Ok((max_depth, committed_tokens, emitted))
     }
 
     fn enqueue_ple_prefetch_tree(
@@ -1709,6 +1566,13 @@ impl Qwen4Runtime {
         self.commit_dflash_tree(slot, base_pos, path)?;
         Ok(())
     }
+}
+
+fn valid_dflash_tree(ids: &[u32; 16], parents: &[i32; 16]) -> Result<DraftTree> {
+    DraftTree::from_dfs_nodes(ids, parents).ok_or_else(|| EngineError::InvalidWeight {
+        name: "DFlash2 fused tree".into(),
+        detail: "GPU DFS tree failed topological validation".into(),
+    })
 }
 
 /// Fills `out` with up to `max_len` chronological tokens ending at `tree.tokens[node]`

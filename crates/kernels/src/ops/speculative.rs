@@ -84,6 +84,37 @@ pub struct PleGatherGpuArgs {
 }
 
 impl KernelOps {
+    #[allow(clippy::missing_safety_doc)]
+    pub unsafe fn ple_gather_official_tree(
+        &self,
+        stream: &Stream,
+        tables: [DevicePtr; 2],
+        tree: [DevicePtr; 2],
+        mut out: DevicePtr,
+        mut prefix: u64,
+        mut heads: u32,
+    ) -> Result<()> {
+        let func = self.speculative.function(c"ion_ple_gather_official_tree")?;
+        let [mut metadata, mut lookup] = tables.map(|ptr| ptr.0);
+        let [mut tokens, mut parents] = tree.map(|ptr| ptr.0);
+        let mut params = [
+            (&raw mut metadata).cast::<c_void>(),
+            (&raw mut lookup).cast::<c_void>(),
+            (&raw mut tokens).cast::<c_void>(),
+            (&raw mut parents).cast::<c_void>(),
+            (&raw mut out.0).cast::<c_void>(),
+            (&raw mut prefix).cast::<c_void>(),
+            (&raw mut heads).cast::<c_void>(),
+        ];
+        let cfg = LaunchConfig {
+            grid: [heads.div_ceil(4), MAX_TREE_NODES as u32, 1],
+            block: [128, 1, 1],
+            shared_mem_bytes: 0,
+        };
+        unsafe { func.launch(stream, cfg, &mut params)? };
+        Ok(())
+    }
+
     /// Applies a draft-tree visibility mask to `scores[heads, tree_size, tree_size]`.
     ///
     /// # Safety

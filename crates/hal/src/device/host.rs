@@ -11,6 +11,10 @@ pub fn host_memory_bytes() -> Option<u64> {
     host_memory().map(|memory| memory.total_bytes)
 }
 
+pub fn available_host_memory_bytes() -> Option<u64> {
+    host_memory()?.available_bytes
+}
+
 /// Total and available physical memory, or `None` if the OS query fails.
 pub(crate) fn host_memory() -> Option<HostMemory> {
     imp::host_memory()

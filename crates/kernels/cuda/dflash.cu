@@ -75,6 +75,14 @@ __device__ __forceinline__ unsigned long long block_max(unsigned long long value
     __syncthreads();
     return value;
 }
+
+__device__ __forceinline__ uint32_t warp_max_key(uint32_t value) {
+#if __CUDA_ARCH__ >= 800
+    return __reduce_max_sync(0xffffffffu, value);
+#else
+    return static_cast<uint32_t>(warp_max(value));
+#endif
+}
 } // namespace
 
 extern "C" __global__ void ion_dflash_copy_tap(
@@ -389,26 +397,45 @@ extern "C" __global__ void ion_dflash_top16_tiles(
 ) {
     const int row = blockIdx.y, tile = blockIdx.x;
     logits += size_t(row) * vocab;
-    const uint32_t start = tile * tile_size + threadIdx.x;
-    unsigned long long keys[4];
+    const uint32_t start = tile * tile_size;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    uint32_t keys[4];
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        const uint32_t token = start + i * blockDim.x;
-        keys[i] = token < vocab ? ranked(__bfloat162float(logits[token]), token) : 0;
+        const uint32_t offset = threadIdx.x + i * blockDim.x;
+        const uint32_t token = start + offset;
+        keys[i] = token < vocab
+            ? (uint32_t(ranked(__bfloat162float(logits[token]), token) >> 48) << 10)
+                + tile_size - offset
+            : 0;
     }
-    const size_t dest = (row * gridDim.x + tile) * candidates;
+
+    __shared__ uint32_t warp_keys[8][candidates];
     for (int rank = 0; rank < candidates; ++rank) {
-        auto best = keys[0];
+        uint32_t best = keys[0];
         #pragma unroll
-        for (int i = 1; i < 4; ++i) if (keys[i] > best) best = keys[i];
-        const auto winner = block_max(best);
-        if (threadIdx.x == 0) {
-            const uint32_t id = ~uint32_t(winner);
-            ids[dest + rank] = id;
-            scores[dest + rank] = winner ? __bfloat162float(logits[id]) : -CUDART_INF_F;
-        }
+        for (int i = 1; i < 4; ++i) best = max(best, keys[i]);
+        const uint32_t winner = warp_max_key(best);
+        if (lane == 0) warp_keys[warp][rank] = winner;
         #pragma unroll
         for (int i = 0; i < 4; ++i) if (keys[i] == winner) keys[i] = 0;
+    }
+    __syncthreads();
+
+    if (warp != 0) return;
+    const size_t dest = (row * gridDim.x + tile) * candidates;
+    int rank = 0;
+    uint32_t key = lane < 8 ? warp_keys[lane][0] : 0;
+    for (int i = 0; i < candidates; ++i) {
+        const uint32_t winner = warp_max_key(key);
+        if (lane == 0) {
+            const uint32_t id = start + (tile_size - 1) - ((winner - 1) & (tile_size - 1));
+            ids[dest + i] = winner ? id : UINT32_MAX;
+            scores[dest + i] = winner ? __bfloat162float(logits[id]) : -CUDART_INF_F;
+        }
+        if (winner != 0 && key == winner && i + 1 < candidates) {
+            key = warp_keys[lane][++rank];
+        }
     }
 }
 

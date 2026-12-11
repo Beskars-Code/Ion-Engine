@@ -1,5 +1,7 @@
 //! Host-side BF16 conversion and zero-copy PLE / Engram n-gram row gathering.
 
+use ion_hal::{DevicePtr, DiscreteVramArena, MemoryBackend, ReadOnlyHostMapping, Region};
+use ion_kernels::KernelOps;
 use ion_model::{Dtype, Model};
 
 use super::dequant::fp8_e4m3fn_to_f32;
@@ -204,7 +206,137 @@ pub struct OfficialPleLookup {
     preloaded: bool,
 }
 
+pub(crate) struct GpuOfficialPle {
+    mappings: Vec<ReadOnlyHostMapping>,
+    metadata: Region,
+    lookup: Region,
+    heads: u32,
+    eos: u32,
+}
+
+impl GpuOfficialPle {
+    pub(crate) fn pinned_bytes(&self) -> usize {
+        self.mappings.iter().map(ReadOnlyHostMapping::bytes).sum()
+    }
+
+    pub(crate) unsafe fn gather_tree(
+        &self,
+        ops: &KernelOps,
+        stream: &ion_hal::Stream,
+        tree: [DevicePtr; 2],
+        out: DevicePtr,
+        prefix: &[u32],
+    ) -> Result<()> {
+        let mut tail = prefix.iter().rev().copied();
+        let previous = tail.next().unwrap_or(self.eos);
+        let older = tail.next().unwrap_or(self.eos);
+        unsafe {
+            ops.ple_gather_official_tree(
+                stream,
+                [self.metadata.device_ptr(), self.lookup.device_ptr()],
+                tree,
+                out,
+                u64::from(previous) | (u64::from(older) << 32),
+                self.heads,
+            )?;
+        }
+        Ok(())
+    }
+}
+
 impl OfficialPleLookup {
+    pub(crate) unsafe fn pin_for_tree(&self, model: &Model) -> Option<GpuOfficialPle> {
+        let lookup = self.fp8_to_bf16.as_ref()?;
+        let heads = self.heads_per_ngram.checked_mul(2)?;
+        if self.ngram_size != 3 || self.head_dim % 4 != 0 || heads != self.head_offsets.len() {
+            return None;
+        }
+        let shards = self
+            .shard_names
+            .iter()
+            .map(|name| {
+                let (info, bytes) = model.weights.tensor(name)?;
+                (info.dtype == Dtype::F8E4M3 && info.shape[1] == self.head_dim as u64)
+                    .then_some(bytes)
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let bytes = usize::try_from(self.total_rows)
+            .ok()?
+            .checked_mul(self.head_dim)?;
+        let reserve = (8u64 << 30).max(ion_hal::host_memory_bytes()? / 8);
+        if ion_hal::available_host_memory_bytes()? < (bytes as u64).checked_add(reserve)?
+            || shards.iter().map(|shard| shard.len()).sum::<usize>() != bytes
+        {
+            return None;
+        }
+        let mut ordered: Vec<_> = shards.iter().copied().enumerate().collect();
+        ordered.sort_unstable_by_key(|(_, shard)| shard.as_ptr().addr());
+        let mut mappings = Vec::new();
+        let mut addresses = vec![0; shards.len()];
+        let mut first = 0;
+        while first < ordered.len() {
+            let ptr = ordered[first].1.as_ptr();
+            let mut len = ordered[first].1.len();
+            let mut next = first + 1;
+            while let Some((_, shard)) = ordered.get(next)
+                && shard.as_ptr().addr() == ptr.addr() + len
+            {
+                len += shard.len();
+                next += 1;
+            }
+            let mapping = unsafe { ReadOnlyHostMapping::new(ptr, len).ok()? };
+            for &(index, shard) in &ordered[first..next] {
+                addresses[index] = mapping
+                    .device_ptr()
+                    .offset(shard.as_ptr().addr() - ptr.addr())
+                    .0;
+            }
+            mappings.push(mapping);
+            first = next;
+        }
+
+        let metadata_bytes: Vec<_> = self
+            .layer_multipliers
+            .iter()
+            .copied()
+            .chain([
+                self.heads_per_ngram as i64,
+                i64::from(self.eos_token_id),
+                self.head_dim as i64,
+                self.total_rows as i64,
+                shards.len() as i64,
+            ])
+            .chain(self.head_offsets.iter().copied())
+            .chain(
+                self.head_vocab_sizes
+                    .iter()
+                    .take(heads)
+                    .map(|&size| size.max(1)),
+            )
+            .chain(self.shard_row_starts.iter().map(|&start| start as i64))
+            .chain(addresses.into_iter().map(|address| address as i64))
+            .flat_map(i64::to_le_bytes)
+            .collect();
+        let lookup_bytes: Vec<_> = lookup
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        let mut arena =
+            DiscreteVramArena::new(metadata_bytes.len().next_multiple_of(256) + lookup_bytes.len())
+                .ok()?;
+        let metadata = arena.reserve(metadata_bytes.len(), 256).ok()?;
+        let lookup = arena.reserve(lookup_bytes.len(), 256).ok()?;
+        metadata.write_from_host(&metadata_bytes).ok()?;
+        lookup.write_from_host(&lookup_bytes).ok()?;
+        Some(GpuOfficialPle {
+            mappings,
+            metadata,
+            lookup,
+            heads: heads as u32,
+            eos: self.eos_token_id,
+        })
+    }
+
     /// Discovers official sharded PLE metadata under `{prefix}layers.{layer}.ple.ple_embedding.*`.
     /// Returns `Ok(None)` when the checkpoint uses the legacy single-tensor `engram.table.weight`.
     pub fn discover(

@@ -392,16 +392,6 @@ impl Dflash {
         Ok((ids, parents))
     }
 
-    /// Launches the fused DFlash2 draft + SAM branch merge + DFS + target `TreeVerifyMeta`
-    /// graph and queues an asynchronous 128-byte D2H readout of `(dfs_tokens, dfs_parents)`
-    /// with ZERO host synchronization, so target `pre_ple` (Layers 0..ple_split) can launch
-    /// immediately on the same stream.
-    ///
-    /// Call [`Self::wait_tree_verify_nodes`] after launching target `pre_ple` to retrieve
-    /// `(dfs_tokens, dfs_parents)` for host PLE gathering while Layer 0..1 run on GPU.
-    ///
-    /// # Safety
-    /// All target device pointers must remain live on `stream` through the target verify step.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn propose_tree_verify_async(
         &mut self,
@@ -480,18 +470,23 @@ impl Dflash {
                 )?;
             }
         }
+        Ok(())
+    }
+
+    pub fn enqueue_tree_verify_readback(&self, stream: &Stream, early: bool) -> Result<()> {
         const IDS_BYTES: usize = size_of::<[u32; 16]>();
         const { assert!(offset_of!(Buffers, tree_parents) == offset_of!(Buffers, tree_ids) + IDS_BYTES) };
         let src_tree = self.buffers.subregion(
             offset_of!(Buffers, tree_ids),
             IDS_BYTES + size_of::<[i32; 16]>(),
         )?;
-        // SAFETY: `tree_host_pinned` is page-locked and only read after `tree_ready` completes.
         unsafe {
             self.tree_host_pinned
                 .copy_from_region_async(&src_tree, src_tree.bytes(), stream)?;
         }
-        self.tree_ready.record(stream)?;
+        if early {
+            self.tree_ready.record(stream)?;
+        }
         Ok(())
     }
 
@@ -499,9 +494,12 @@ impl Dflash {
     /// and decodes the DFS-ordered `(tokens, parents)` from pinned host RAM.
     pub fn wait_tree_verify_nodes(&self) -> Result<([u32; 16], [i32; 16])> {
         self.tree_ready.synchronize()?;
+        unsafe { self.read_tree_verify_nodes() }
+    }
+
+    pub(super) unsafe fn read_tree_verify_nodes(&self) -> Result<([u32; 16], [i32; 16])> {
         const IDS_BYTES: usize = size_of::<[u32; 16]>();
         let mut raw_tree = [0u8; IDS_BYTES + size_of::<[i32; 16]>()];
-        // SAFETY: `tree_ready` completed so no GPU copy writes `tree_host_pinned`.
         unsafe {
             self.tree_host_pinned.read_host_mapped(&mut raw_tree)?;
         }

@@ -35,6 +35,8 @@ pub const CU_EVENT_DISABLE_TIMING: c_uint = 0x2;
 pub const CU_STREAM_CAPTURE_MODE_THREAD_LOCAL: c_int = 1;
 pub const CU_MEMHOSTALLOC_PORTABLE: c_uint = 0x1;
 pub const CU_MEMHOSTALLOC_DEVICEMAP: c_uint = 0x2;
+pub const CU_MEMHOSTREGISTER_DEVICEMAP: c_uint = 0x2;
+pub const CU_MEMHOSTREGISTER_READ_ONLY: c_uint = 0x8;
 pub const CU_MEM_ATTACH_GLOBAL: c_uint = 0x1;
 
 #[cfg_attr(windows, link(name = "nvcuda", kind = "raw-dylib"))]
@@ -66,6 +68,8 @@ unsafe extern "C" {
         flags: c_uint,
     ) -> CUresult;
     pub fn cuMemFreeHost(ptr: *mut c_void) -> CUresult;
+    pub fn cuMemHostRegister_v2(host: *mut c_void, bytes: usize, flags: c_uint) -> CUresult;
+    pub fn cuMemHostUnregister(host: *mut c_void) -> CUresult;
     pub fn cuMemcpyDtoH_v2(dst: *mut c_void, src: CUdeviceptr, bytes: usize) -> CUresult;
     pub fn cuMemcpyDtoHAsync_v2(
         dst: *mut c_void,

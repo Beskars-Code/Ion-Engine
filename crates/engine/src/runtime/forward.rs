@@ -421,6 +421,7 @@ enum CapturedDecodeGraph {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct VerifyTreeTailKey {
+    ple_split: bool,
     pub(super) greedy: bool,
     pub(super) temp_bits: u32,
     pub(super) top_k: u32,
@@ -437,7 +438,7 @@ struct DecodeGraphCache {
     verify: [Option<CudaGraph>; 2],
     verify_warmed: bool,
     verify_tree_pre_ple: [Option<CudaGraph>; 2],
-    verify_tree_tail: Option<(VerifyTreeTailKey, CapturedDecodeGraph)>,
+    verify_tree_tail: Option<(VerifyTreeTailKey, CudaGraph)>,
     verify_tree_warmed: bool,
 }
 
@@ -1075,10 +1076,10 @@ impl Qwen4Runtime {
         let prefill_upload_bytes: usize =
             self.prefill_inputs.iter().map(PinnedU32Upload::bytes).sum();
         self.weights.pinned_used_bytes()
-            + self
-                .dflash
-                .as_ref()
-                .map_or(0, |df| df.model.pinned_bytes() as usize)
+            + self.dflash.as_ref().map_or(0, |df| {
+                df.model.pinned_bytes() as usize
+                    + df.tree_ple.as_ref().map_or(0, |ple| ple.pinned_bytes())
+            })
             + self
                 .expert_cache
                 .as_ref()

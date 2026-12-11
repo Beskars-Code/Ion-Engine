@@ -12,7 +12,7 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 
 pub use discrete::DiscreteVramArena;
-pub use tiered_host::TieredHostOffload;
+pub use tiered_host::{ReadOnlyHostMapping, TieredHostOffload};
 pub use unified::UnifiedCoherentArena;
 
 use crate::error::{HalError, Result, check};
