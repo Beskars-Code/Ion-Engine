@@ -4,7 +4,8 @@ use std::time::{Duration, Instant};
 
 use ion_engine::{
     ContinuousScheduler, DecodeStrategy, ExpertCacheStats, GenerationRequest, HybridCacheManager,
-    KV_PAGE_TOKENS, PagedHybridCache, ScheduledBatch, Scheduler, SequenceId, SpeculativeStats,
+    KV_PAGE_TOKENS, PagedHybridCache, PrefillChunk, SamplingParams, ScheduledBatch, Scheduler,
+    SequenceId, SpeculativeStats,
 };
 use ion_model::Tokenizer;
 use tokio::runtime::Handle;
@@ -116,7 +117,8 @@ pub(super) fn init_worker(
         ..Default::default()
     };
     let (autotune, _) = session.ensure_autotune();
-    let (context, strategy) = session.into_strategy(max_context as u64, &autotune)?;
+    let (context, mut strategy) = session.into_strategy(max_context as u64, &autotune)?;
+    warm_up(strategy.as_mut(), max_context, &tokenizer)?;
     let max_batch = strategy.max_batch();
     let max_snapshots = strategy.max_snapshots();
     let total_kv_blocks = strategy.total_kv_blocks().max(1);
@@ -143,6 +145,53 @@ pub(super) fn init_worker(
         recorder,
         _context: context,
     })
+}
+
+fn warm_up(
+    strategy: &mut dyn DecodeStrategy,
+    max_context: usize,
+    tokenizer: &Tokenizer,
+) -> anyhow::Result<()> {
+    let mut prompt = tokenizer.encode("List the numbers from one to ten.");
+    prompt.truncate(max_context / 2);
+    if prompt.is_empty() {
+        return Ok(());
+    }
+    let prompt_len = prompt.len();
+    let max_new_tokens = (max_context - prompt_len).min(32);
+    let id = SequenceId(0);
+    strategy.register_sequence(GenerationRequest {
+        id,
+        prompt,
+        max_new_tokens: max_new_tokens as u32,
+        sampling: SamplingParams::greedy(),
+        stop_tokens: Vec::new(),
+    })?;
+    let result = (|| {
+        let mut batch = ScheduledBatch {
+            prefill: vec![PrefillChunk {
+                id,
+                tokens: 0..prompt_len,
+            }],
+            decode: Vec::new(),
+        };
+        let mut generated = 0;
+        while generated < max_new_tokens {
+            let output = strategy.step(&batch)?;
+            let emitted: usize = output.tokens.iter().map(|(_, tokens)| tokens.len()).sum();
+            anyhow::ensure!(emitted > 0, "server warmup emitted no tokens");
+            generated += emitted;
+            if batch.decode.is_empty() {
+                batch.prefill.clear();
+                batch.decode.push(id);
+            }
+        }
+        Ok(())
+    })();
+    strategy.release_sequence(id);
+    strategy.reset_expert_cache_stats();
+    strategy.reset_speculative_stats();
+    result
 }
 
 pub(super) fn run_worker_thread(
