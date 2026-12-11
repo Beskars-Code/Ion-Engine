@@ -1,5 +1,5 @@
 #include "pack_a4.cuh"
-#include "w3_palette.cuh"
+#include "w3_tiles.cuh"
 
 // Map a verified source token to its selected route for this expert.
 static __device__ __forceinline__ int route_for(unsigned token, unsigned low, unsigned high) {
@@ -804,44 +804,6 @@ extern "C" __global__ void tc_down_w2_m16_compact(COMPACT_M16_ARGS) {
 // chunks are W2. In `gate_up`, each CTA owns 16 rows (`rt = blockIdx.x & 31`), so the entire CTA
 // is uniformly W3 (`rt < 4*s`) or W2 (`rt >= 4*s`). In `down`, each warp iterates K-chunks
 // `j in 0..7` uniformly across all 32 lanes (`j < s` -> W3 v2, `j >= s` -> W2). Zero divergence.
-static __device__ __forceinline__ void load_w3v2_tile(const unsigned *__restrict__ w3,
-                                                      const unsigned char *__restrict__ sc3,
-                                                      unsigned ti, unsigned lane, unsigned grp,
-                                                      unsigned part, unsigned &a, unsigned &b,
-                                                      unsigned &c, unsigned &d, unsigned &sa) {
-    const unsigned *lw = w3 + static_cast<size_t>(ti) * 96u + lane;
-    const unsigned p0 = __ldg(lw), p1 = __ldg(lw + 32), p2 = __ldg(lw + 64);
-    const unsigned m0 = __ldg(sc3 + static_cast<size_t>(ti) * 16u + grp);
-    const unsigned m1 = __ldg(sc3 + static_cast<size_t>(ti) * 16u + grp + 8u);
-    const unsigned pal0 = (m0 >> 7) * 0x11111111u;
-    const unsigned pal1 = (m1 >> 7) * 0x11111111u;
-    a = w3_expand<true>(p0 & 0xeeeeeeeeu, pal0);
-    b = w3_expand<true>(p1 & 0xeeeeeeeeu, pal1);
-    c = w3_expand<true>(p2 & 0xeeeeeeeeu, pal0);
-    d = w3_expand<true>(((p0 & 0x11111111u) << 1) | ((p1 & 0x11111111u) << 2) |
-                            ((p2 & 0x11111111u) << 3),
-                        pal1);
-    sa = ((part == 0u ? m0 : m1) & 127u) * 0x01010101u;
-}
-
-static __device__ __forceinline__ void load_w2_tile(const unsigned *__restrict__ w2,
-                                                    const unsigned char *__restrict__ sc2,
-                                                    unsigned ti, unsigned lane, unsigned grp,
-                                                    unsigned part, unsigned &a, unsigned &b,
-                                                    unsigned &c, unsigned &d, unsigned &sa) {
-    const unsigned *lw = w2 + static_cast<size_t>(ti) * 64u + lane;
-    const unsigned p0 = __ldg(lw), p1 = __ldg(lw + 32);
-    const unsigned m0 = __ldg(sc2 + static_cast<size_t>(ti) * 16u + grp);
-    const unsigned m1 = __ldg(sc2 + static_cast<size_t>(ti) * 16u + grp + 8u);
-    const unsigned pal0 = (m0 >> 7) * 0x11111111u;
-    const unsigned pal1 = (m1 >> 7) * 0x11111111u;
-    a = w2_expand(p0 & 0x33333333u, pal0);
-    b = w2_expand(p1 & 0x33333333u, pal1);
-    c = w2_expand((p0 >> 2) & 0x33333333u, pal0);
-    d = w2_expand((p1 >> 2) & 0x33333333u, pal1);
-    sa = ((part == 0u ? m0 : m1) & 127u) * 0x01010101u;
-}
-
 template <bool GateUp, bool V3 = false>
 static __device__ __forceinline__ void routed_ns(const unsigned long long *__restrict__ data,
                                                  const unsigned char *__restrict__ splits,
@@ -1548,58 +1510,7 @@ static __device__ __forceinline__ void swiglu_pack_a4r_impl(const __nv_bfloat16 
         ion_hadamard_64_warp(v, lane);
     }
 
-    float max_abs = fmaxf(fabsf(v.x), fabsf(v.y));
-#pragma unroll
-    for (unsigned w = 16u; w; w >>= 1)
-        max_abs = fmaxf(max_abs, __shfl_down_sync(0xffffffffu, max_abs, w));
-    if (lane == 0u)
-        warp_max[group] = max_abs;
-    __syncthreads();
-    if (group == 0u) {
-        max_abs = lane < 8u ? warp_max[lane] : 0.0f;
-#pragma unroll
-        for (unsigned w = 4u; w; w >>= 1)
-            max_abs = fmaxf(max_abs, __shfl_down_sync(0xffffffffu, max_abs, w));
-        if (lane == 0u) {
-            float scale = max_abs == 0.0f ? 1.0f : fmaxf(max_abs * (1.0f / 2688.0f), 1e-35f);
-            row_scale[row] = scale;
-            warp_max[0] = 1.0f / scale;
-        }
-    }
-    __syncthreads();
-    float inv = warp_max[0];
-    v.x *= inv;
-    v.y *= inv;
-
-    constexpr unsigned k = 512u;
-    values += (size_t)row * (k / 8u);
-    scales += (size_t)row * (k / 16u);
-#pragma unroll
-    for (unsigned pass = 0u; pass < 2u; ++pass) {
-        float mx = fmaxf(fabsf(v.x), fabsf(v.y));
-#pragma unroll
-        for (unsigned w = 4u; w; w >>= 1)
-            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, w, 8));
-        unsigned char sb = __nv_fp8_e4m3(mx * (1.0f / 6.0f)).__x;
-        float sf = positive_scale(sb);
-        float ri = sf > 0.0f ? 1.0f / sf : 0.0f;
-        unsigned a = __nv_cvt_float2_to_fp4x2(make_float2(v.x * ri, v.y * ri), __NV_E2M1,
-                                              cudaRoundNearest);
-        if (pass == 0u) {
-            __half2_raw dq = __nv_cvt_fp4x2_to_halfraw2(a, __NV_E2M1);
-            float2 f = __half22float2(*reinterpret_cast<__half2 *>(&dq));
-            v.x -= sf * f.x;
-            v.y -= sf * f.y;
-        }
-        unsigned shift = (lane & 3u) * 8u;
-        unsigned p = a << shift;
-        p |= __shfl_xor_sync(0xffffffffu, p, 1, 4);
-        p |= __shfl_xor_sync(0xffffffffu, p, 2, 4);
-        if ((lane & 3u) == 0u)
-            values[pass * (size_t)m * (k / 8u) + (t >> 2)] = p;
-        if ((lane & 7u) == 0u)
-            scales[pass * (size_t)m * (k / 16u) + (t >> 3)] = sb;
-    }
+    pack_a4r_512(v, values, scales, row_scale, m, row, t, lane, group, warp_max);
 }
 
 extern "C" __global__ void tc_swiglu_pack_a4r(const __nv_bfloat16 *z, unsigned *values,

@@ -1,5 +1,10 @@
 //! Safe RAII wrapper around `cuBLASLt` for BF16 matrix multiplications.
 
+mod fp4;
+
+#[cfg(ion_cublaslt)]
+use fp4::Fp4MatmulPlan;
+
 #[cfg(ion_cublaslt)]
 use std::{
     cell::RefCell,
@@ -36,6 +41,8 @@ pub struct CublasLt {
     plans: RefCell<HashMap<PlanKey, MatmulPlan>>,
     #[cfg(ion_cublaslt)]
     fp8_plans: RefCell<HashMap<PlanKey, Option<Fp8MatmulPlan>>>,
+    #[cfg(ion_cublaslt)]
+    fp4_plans: RefCell<HashMap<PlanKey, Option<Fp4MatmulPlan>>>,
 }
 
 impl CublasLt {
@@ -55,6 +62,7 @@ impl CublasLt {
                 workspace,
                 plans: RefCell::default(),
                 fp8_plans: RefCell::default(),
+                fp4_plans: RefCell::default(),
             })
         }
         #[cfg(not(ion_cublaslt))]
@@ -316,6 +324,7 @@ impl Drop for CublasLt {
     fn drop(&mut self) {
         self.plans.get_mut().clear();
         self.fp8_plans.get_mut().clear();
+        self.fp4_plans.get_mut().clear();
         // SAFETY: `handle` came from cublasLtCreate and is destroyed once.
         unsafe { cublaslt::cublasLtDestroy(self.handle) };
     }

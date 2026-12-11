@@ -2,7 +2,6 @@
 //! linear backend (`Nvfp4Gemv`, M3):
 //! - `tokens == 1`: specialized 8-warp shared-memory decode GEMV (`ion_nvfp4_gemv_m1`)
 //! - `2..16` tokens: 4-token weight-reused warp GEMV (`ion_nvfp4_gemv`)
-//! - `tokens >= 16`: fast BF16 dequantization + `cuBLASLt` Tensor-Core GEMM
 
 use std::cell::OnceCell;
 use std::ffi::c_void;
@@ -11,8 +10,8 @@ use ion_hal::{DevicePtr, LaunchConfig, Module, Stream};
 
 use super::residual_fp4::ResidualFp4;
 use super::{
-    DEQUANT_SCRATCH_BYTES, DequantGemm, LinearBackend, LinearWeights, PREFILL_GEMM_MIN_TOKENS,
-    SharedDequantGemm, WeightFormat,
+    DEQUANT_SCRATCH_BYTES, DequantGemm, LinearBackend, LinearLayout, LinearWeights,
+    PREFILL_GEMM_MIN_TOKENS, SharedDequantGemm, WeightFormat,
 };
 use crate::error::Result;
 use crate::images;
@@ -23,6 +22,7 @@ use crate::images;
 pub struct Nvfp4Gemv {
     residual: Option<ResidualFp4>,
     module: OnceCell<Module>,
+    prefill_module: OnceCell<Option<Module>>,
     prefill: SharedDequantGemm,
     direct_only: bool,
 }
@@ -68,6 +68,156 @@ impl Nvfp4Gemv {
 
     fn prefill_gemm(&self) -> Option<&DequantGemm> {
         self.prefill.get_or_init()
+    }
+
+    unsafe fn try_fp4_prefill(
+        &self,
+        stream: &Stream,
+        weights: &LinearWeights,
+        x: DevicePtr,
+        y: DevicePtr,
+        tokens: usize,
+        pg: &DequantGemm,
+    ) -> Result<bool> {
+        let m = tokens as u32;
+        let n = weights.out_features as u32;
+        let k = weights.in_features as u32;
+        let w = weights.data;
+        let ws = weights.scales.unwrap_or(DevicePtr(0));
+        let tiled = weights.layout != LinearLayout::RowMajor;
+        const PASSES: usize = 2;
+        if tokens < 256
+            || k < 2048
+            || k % 64 != 0
+            || n < 2048
+            || n % 128 != 0
+            || w.0 % 16 != 0
+            || x.0 % 4 != 0
+            || y.0 % 4 != 0
+            || (tiled && ws.0 % 2 != 0)
+            || (ws.0 == 0 && weights.layout != LinearLayout::Nvfp4TileInterleaved)
+            || weights.tensor_scale != weights.tensor_scale_hi
+        {
+            return Ok(false);
+        }
+        let k_usize = weights.in_features;
+        let out_features = weights.out_features;
+        let row_values_bytes = tokens * k_usize / 2;
+        let input_scales_bytes = tokens.next_multiple_of(128) * k_usize / 16;
+        let weight_values_bytes = if tiled { out_features * k_usize / 2 } else { 0 };
+        let weight_scales_bytes = out_features * k_usize / 16;
+        let row_scale_bytes = (tokens * size_of::<f32>()).next_multiple_of(16);
+        let scratch_bytes = weight_values_bytes
+            + weight_scales_bytes
+            + PASSES * (row_values_bytes + input_scales_bytes)
+            + row_scale_bytes
+            + tokens * out_features * size_of::<f32>();
+        if scratch_bytes > pg.bf16_buf.bytes() {
+            return Ok(false);
+        }
+        if self.prefill_module.get().is_none() {
+            let _ = self
+                .prefill_module
+                .set(images::optional_arch_module("fp4_prefill")?);
+        }
+        let Some(Some(module)) = self.prefill_module.get() else {
+            return Ok(false);
+        };
+        let scratch = pg.bf16_buf.device_ptr();
+        let weight_values = if tiled { scratch } else { w };
+        let weight_scales = scratch.offset(weight_values_bytes);
+        let values = weight_scales.offset(weight_scales_bytes);
+        let scales = values.offset(PASSES * row_values_bytes);
+        let row_scales = scales.offset(PASSES * input_scales_bytes);
+        let accum = row_scales.offset(row_scale_bytes);
+        let tensor_scale = weights.tensor_scale;
+        let scale_cols = k / 16;
+        let mut pack = [
+            (&raw const x.0).cast_mut().cast::<c_void>(),
+            (&raw const values.0).cast_mut().cast(),
+            (&raw const scales.0).cast_mut().cast(),
+            (&raw const row_scales.0).cast_mut().cast(),
+            (&raw const m).cast_mut().cast(),
+            (&raw const k).cast_mut().cast(),
+        ];
+        let mut finish = [
+            (&raw const accum.0).cast_mut().cast::<c_void>(),
+            (&raw const row_scales.0).cast_mut().cast(),
+            (&raw const tensor_scale).cast_mut().cast(),
+            (&raw const y.0).cast_mut().cast(),
+            (&raw const n).cast_mut().cast(),
+        ];
+        unsafe {
+            if tiled {
+                let mut repack = [
+                    (&raw const w.0).cast_mut().cast::<c_void>(),
+                    (&raw const ws.0).cast_mut().cast(),
+                    (&raw const weight_values.0).cast_mut().cast(),
+                    (&raw const weight_scales.0).cast_mut().cast(),
+                    (&raw const k).cast_mut().cast(),
+                ];
+                module.function(c"ion_fp4_prefill_repack")?.launch(
+                    stream,
+                    LaunchConfig {
+                        grid: [(k / 32).div_ceil(4), n / 16, 1],
+                        block: [128, 1, 1],
+                        shared_mem_bytes: 0,
+                    },
+                    &mut repack,
+                )?;
+            } else {
+                let mut swizzle = [
+                    (&raw const ws.0).cast_mut().cast::<c_void>(),
+                    (&raw const weight_scales.0).cast_mut().cast(),
+                    (&raw const n).cast_mut().cast(),
+                    (&raw const scale_cols).cast_mut().cast(),
+                ];
+                module.function(c"ion_fp4_prefill_swizzle")?.launch(
+                    stream,
+                    LaunchConfig {
+                        grid: [scale_cols.div_ceil(128), n, 1],
+                        block: [128, 1, 1],
+                        shared_mem_bytes: 0,
+                    },
+                    &mut swizzle,
+                )?;
+            }
+            module.function(c"ion_fp4_prefill_pack")?.launch(
+                stream,
+                LaunchConfig {
+                    grid: [m.next_multiple_of(128), 1, 1],
+                    block: [256, 1, 1],
+                    shared_mem_bytes: 0,
+                },
+                &mut pack,
+            )?;
+            for pass in 0..PASSES {
+                if !pg.cublas.try_gemm_nvfp4_tn(
+                    stream,
+                    out_features,
+                    tokens,
+                    k_usize,
+                    weight_values,
+                    values.offset(pass * row_values_bytes),
+                    weight_scales,
+                    scales.offset(pass * input_scales_bytes),
+                    accum,
+                    pass != 0,
+                )? {
+                    return Ok(false);
+                }
+            }
+            module.function(c"ion_fp4_prefill_epilogue")?.launch(
+                stream,
+                LaunchConfig {
+                    grid: [(n / 2).div_ceil(256), m, 1],
+                    block: [256, 1, 1],
+                    shared_mem_bytes: 0,
+                },
+                &mut finish,
+            )?;
+        }
+        Ok(true)
     }
 }
 
@@ -143,7 +293,6 @@ impl LinearBackend for Nvfp4Gemv {
             return Ok(());
         }
 
-        // 2. Prefill (`tokens >= 16`): dequantize into BF16 scratch + cuBLASLt Tensor-Core GEMM.
         let bf16_bytes = weights
             .out_features
             .saturating_mul(weights.in_features)
@@ -154,6 +303,11 @@ impl LinearBackend for Nvfp4Gemv {
             && bf16_bytes <= DEQUANT_SCRATCH_BYTES
             && let Some(pg) = self.prefill_gemm()
         {
+            if self.prefill.fp4_prefill_enabled()
+                && unsafe { self.try_fp4_prefill(stream, weights, x, y, tokens, pg)? }
+            {
+                return Ok(());
+            }
             let (deq_name, cfg) = if tiled && n % 16 == 0 && k % 32 == 0 {
                 let k_tiles = k >> 5;
                 (

@@ -1,7 +1,7 @@
 //! W3 E2M1 G64 routed projections. Gate and up are consecutive tiled banks in
 //! each expert record. Scale bytes reside inside those banks, including when
 //! the expert table points into mapped host memory instead of resident VRAM.
-use super::{KernelOps, MoeGroupedDownQuantArgs, MoeGroupedGateUpQuantArgs};
+use super::{KernelOps, MoeBuildTilesArgs, MoeGroupedDownQuantArgs, MoeGroupedGateUpQuantArgs};
 use crate::error::{KernelError, Result};
 use crate::images;
 use ion_hal::{DevicePtr, LaunchConfig, Module, Region, Stream};
@@ -38,6 +38,7 @@ pub fn w3_workspace_bytes(tokens: usize, residual_verify: bool) -> usize {
 pub(super) struct W3Kernels {
     bf16: Module,
     fp4: Option<Module>,
+    prefill: Option<Module>,
 }
 
 /// Pre-built compacted per-expert tiles (`len <= 16`) for M=16 W2/W3 verification.
@@ -60,6 +61,11 @@ impl KernelOps {
             } else {
                 None
             },
+            prefill: if residual_verify {
+                images::optional_arch_module("moe_prefill")?
+            } else {
+                None
+            },
         });
         Ok(())
     }
@@ -67,6 +73,124 @@ impl KernelOps {
     /// Returns true when the Blackwell FP4 Tensor-Core W2/W3 module is loaded.
     pub fn has_w3_fp4(&self) -> bool {
         self.w3.as_ref().is_some_and(|k| k.fp4.is_some())
+    }
+
+    pub fn w3_prefill_fits(&self, tokens: usize, workspace_bytes: usize) -> bool {
+        let (values, scales, row_scales) = packed_layout(tokens);
+        let projections = tokens * TOPK * HIDDEN * size_of::<u16>();
+        self.w3.as_ref().is_some_and(|k| k.prefill.is_some())
+            && projections + values + scales + row_scales <= workspace_bytes
+    }
+
+    #[allow(clippy::missing_safety_doc)]
+    pub unsafe fn w3_moe_prefill(
+        &self,
+        stream: &Stream,
+        gate: &MoeGroupedGateUpQuantArgs,
+        down: &MoeGroupedDownQuantArgs,
+        tiles: MoeBuildTilesArgs,
+        workspace: &Region,
+    ) -> Result<()> {
+        let module = self
+            .w3
+            .as_ref()
+            .and_then(|k| k.prefill.as_ref())
+            .ok_or(KernelError::InvalidW3("moe_prefill module not initialized"))?;
+        let tokens = down.tokens;
+        let rows = tokens as usize;
+        let routes = tokens * TOPK as u32;
+        let projection_bytes = routes as usize * HIDDEN * size_of::<u16>();
+        let (packed_values, packed_scales, row_scale_bytes) = packed_layout(rows);
+        let scratch = workspace.subregion(
+            0,
+            projection_bytes + packed_values + packed_scales + row_scale_bytes,
+        )?;
+        let projections = scratch.device_ptr();
+        let values = projections.offset(projection_bytes);
+        let scales = values.offset(packed_values);
+        let row_scales = scales.offset(packed_scales);
+        let max_tiles = routes.min(tiles.num_experts + routes / 16);
+        let tile_ptrs = [
+            tiles.sorted_routes,
+            tiles.tile_experts,
+            tiles.tile_starts,
+            tiles.tile_lens,
+            tiles.tile_count,
+        ];
+        let (gate_splits, gate_scales) =
+            w3_prefill_bank(gate.expert_splits, gate.expert_tensor_scales)?;
+        let (down_splits, down_scales) =
+            w3_prefill_bank(down.expert_splits, down.expert_tensor_scales)?;
+        let matrix_args = |data, splits, scales_ptr, output| {
+            [
+                data,
+                splits,
+                scales_ptr,
+                values,
+                scales,
+                row_scales,
+                tile_ptrs[0],
+                tile_ptrs[1],
+                tile_ptrs[2],
+                tile_ptrs[3],
+                tile_ptrs[4],
+                down.topk_weights,
+                output,
+            ]
+        };
+        let width = HIDDEN as u32;
+        let mut pack_gate = [
+            (&raw const gate.x_norm.0).cast_mut().cast::<c_void>(),
+            (&raw const values.0).cast_mut().cast(),
+            (&raw const scales.0).cast_mut().cast(),
+            (&raw const row_scales.0).cast_mut().cast(),
+            (&raw const tokens).cast_mut().cast(),
+            (&raw const width).cast_mut().cast(),
+        ];
+        let mut pack_down = [
+            (&raw const gate.exp_act.0).cast_mut().cast::<c_void>(),
+            (&raw const down.topk_weights.0).cast_mut().cast(),
+            (&raw const values.0).cast_mut().cast(),
+            (&raw const scales.0).cast_mut().cast(),
+            (&raw const row_scales.0).cast_mut().cast(),
+            (&raw const routes).cast_mut().cast(),
+        ];
+        unsafe {
+            self.moe_build_expert_tiles_m16(stream, tiles)?;
+            module.function(c"ion_pack_a4r_h2048")?.launch(
+                stream,
+                launch(tokens, 1, 256, 0),
+                &mut pack_gate,
+            )?;
+            w3_prefill_matmul(
+                module,
+                stream,
+                c"ion_w3_prefill_gate",
+                launch(INTER as u32 / 16, max_tiles, 128, 0),
+                matrix_args(
+                    gate.expert_data_ptrs,
+                    gate_splits,
+                    gate_scales,
+                    gate.exp_act,
+                ),
+                tokens,
+            )?;
+            module.function(c"ion_w3_prefill_pack_down")?.launch(
+                stream,
+                launch(routes, 1, 256, 0),
+                &mut pack_down,
+            )?;
+            w3_prefill_matmul(
+                module,
+                stream,
+                c"ion_w3_prefill_down",
+                launch(width / 64, max_tiles, 128, 0),
+                matrix_args(down.expert_data_ptrs, down_splits, down_scales, projections),
+                tokens,
+            )?;
+            self.finish_short_moe_down(stream, down, projections)?;
+        }
+        Ok(())
     }
 
     /// Maximum tokens per sub-batch for `w3_moe_tiled` that fit inside `workspace_bytes`.
@@ -543,6 +667,31 @@ fn launch(x: u32, y: u32, threads: u32, shared: u32) -> LaunchConfig {
         block: [threads, 1, 1],
         shared_mem_bytes: shared,
     }
+}
+
+fn w3_prefill_bank(
+    splits: Option<DevicePtr>,
+    scales: Option<DevicePtr>,
+) -> Result<(DevicePtr, DevicePtr)> {
+    splits.zip(scales).ok_or(KernelError::InvalidW3(
+        "neuron-split v3 prefill requires splits and bank scales",
+    ))
+}
+
+unsafe fn w3_prefill_matmul(
+    module: &Module,
+    stream: &Stream,
+    name: &CStr,
+    config: LaunchConfig,
+    addresses: [DevicePtr; 13],
+    tokens: u32,
+) -> Result<()> {
+    let mut params = std::array::from_fn::<_, 14, _>(|i| match i {
+        13 => (&raw const tokens).cast_mut().cast::<c_void>(),
+        _ => (&raw const addresses[i].0).cast_mut().cast(),
+    });
+    unsafe { module.function(name)?.launch(stream, config, &mut params)? };
+    Ok(())
 }
 
 unsafe fn pointers<const N: usize>(

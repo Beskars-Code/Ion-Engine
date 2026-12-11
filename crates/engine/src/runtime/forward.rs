@@ -3581,6 +3581,10 @@ impl Qwen4Runtime {
         mut capture: Option<&mut Vec<CapturedTensor>>,
         mut moe_capture: Option<MoeCaptureCallback<'_>>,
     ) -> Result<()> {
+        let _fp4_prefill = self
+            .linear
+            .shared_gemm
+            .scope_fp4_prefill(matches!(output, PrefillOutput::State));
         let t = tokens.len();
         let t_u32 = t as u32;
         let h = self.config.hidden_size;
@@ -6031,6 +6035,14 @@ fn run_moe_ffn(
         0
     };
     let use_w3_tiled = w3_tiled_max >= 16;
+    let gate_format = moe.expert_format.kernel_tag();
+    let down_format = moe.down_format.kernel_tag();
+    let use_w3_prefill = use_w3_tiled
+        && !verify
+        && t > 16
+        && gate_format == 68
+        && down_format == 68
+        && ops.w3_prefill_fits(t, scratch.logits.bytes());
     let use_tiles = tile_shape && !matches!(moe.expert_format, super::weights::RoutedFormat::W3(_));
     let use_prefill_hist =
         tile_shape && expert_cache.is_some_and(TieredExpertCache::has_prefill_hist);
@@ -6072,14 +6084,9 @@ fn run_moe_ffn(
         false
     };
 
-    let gate_format = moe.expert_format.kernel_tag();
     let up_format = moe.up_format.map(|format| format as u32);
-    let down_format = moe.down_format.kernel_tag();
-    // 4. Routed experts: grouped-token 8-token tiled kernels for prefill / speculative verify
-    // (`t >= 4`, reading each active expert once across all tokens routed to it), or
-    // 8-warp shared-memory vectorized GEMV for batch 1..3 decode.
     let total_items = t_u32 * active_experts;
-    if use_tiles || use_prefill_hist {
+    if use_tiles || (use_prefill_hist && !use_w3_prefill) {
         let out_expert_counts = if use_prefill_hist {
             expert_cache.and_then(|c| c.prefill_hist_layer_ptr(layer_idx))
         } else {
@@ -6210,7 +6217,30 @@ fn run_moe_ffn(
             let down_bytes = t * active_experts as usize * h as usize * 2;
             let iq_scratch =
                 down_bytes + t * active_experts as usize * expert_inter as usize / 32 * 36;
-            if use_w3_tiled {
+            if use_w3_prefill {
+                let out_expert_counts = if use_prefill_hist {
+                    expert_cache.and_then(|cache| cache.prefill_hist_layer_ptr(layer_idx))
+                } else {
+                    None
+                };
+                ops.w3_moe_prefill(
+                    stream,
+                    &gate_up,
+                    &down,
+                    MoeBuildTilesArgs {
+                        topk_ids: scratch.topk_ids.device_ptr(),
+                        sorted_routes: scratch.moe_sorted_routes.device_ptr(),
+                        tile_experts: scratch.moe_tile_experts.device_ptr(),
+                        tile_starts: scratch.moe_tile_starts.device_ptr(),
+                        tile_lens: scratch.moe_tile_lens.device_ptr(),
+                        tile_count: scratch.moe_tile_count.device_ptr(),
+                        out_expert_counts,
+                        total_items,
+                        num_experts: routed_experts,
+                    },
+                    &scratch.logits,
+                )?;
+            } else if use_w3_tiled {
                 for start in (0..t).step_by(w3_tiled_max) {
                     let sub_t = (t - start).min(w3_tiled_max);
                     let sub_t_u32 = sub_t as u32;

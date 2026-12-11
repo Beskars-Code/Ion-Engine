@@ -115,7 +115,10 @@ fn compile_all(
             .arg(source)
             .arg("-o")
             .arg(&fatbin);
-        if matches!(name.as_str(), "w3_fp4" | "dense_a4") {
+        if matches!(
+            name.as_str(),
+            "w3_fp4" | "dense_a4" | "fp4_prefill" | "moe_prefill"
+        ) {
             // Block-scaled MMA is architecture-specific. Never emit a generic
             // PTX image for it; portable BF16 implementations remain available.
             if !archs.iter().any(|a| matches!(a, 120 | 121)) {

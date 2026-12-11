@@ -16,7 +16,7 @@ pub use media::{LoraBranch, MediaLinearRunner, MediaLinearWeight, MediaWeightEnc
 pub use nvfp4::Nvfp4Gemv;
 pub use residual_fp4::DENSE_RESIDUAL_WORKSPACE_BYTES;
 
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::rc::Rc;
 
 use ion_hal::{
@@ -52,20 +52,49 @@ impl DequantGemm {
 /// Shared single-thread `DequantGemm` handle allowing mixed quantized backends
 /// (`Nvfp4Gemv` + `Fp8Blockwise`) to reuse one 32 MiB BF16 scratch buffer and one `cuBLASLt` handle.
 #[derive(Clone, Default)]
-pub struct SharedDequantGemm(Rc<OnceCell<DequantGemm>>);
+pub struct SharedDequantGemm(Rc<DequantGemmState>);
+
+#[derive(Default)]
+struct DequantGemmState {
+    gemm: OnceCell<DequantGemm>,
+    fp4_prefill: Cell<bool>,
+}
+
+struct Fp4PrefillScope {
+    state: Rc<DequantGemmState>,
+    previous: bool,
+}
+
+impl Drop for Fp4PrefillScope {
+    fn drop(&mut self) {
+        self.state.fp4_prefill.set(self.previous);
+    }
+}
 
 impl SharedDequantGemm {
     pub fn new() -> Self {
         Self::default()
     }
 
+    #[must_use]
+    pub fn scope_fp4_prefill(&self, enabled: bool) -> impl Drop + use<> {
+        Fp4PrefillScope {
+            state: self.0.clone(),
+            previous: self.0.fp4_prefill.replace(enabled),
+        }
+    }
+
+    pub(crate) fn fp4_prefill_enabled(&self) -> bool {
+        self.0.fp4_prefill.get()
+    }
+
     pub(crate) fn get_or_init(&self) -> Option<&DequantGemm> {
-        if let Some(pg) = self.0.get() {
+        if let Some(pg) = self.0.gemm.get() {
             return Some(pg);
         }
         let created = DequantGemm::new().ok()?;
-        let _ = self.0.set(created);
-        self.0.get()
+        let _ = self.0.gemm.set(created);
+        self.0.gemm.get()
     }
 }
 
