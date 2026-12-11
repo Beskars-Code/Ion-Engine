@@ -14,9 +14,14 @@ The prompt set is six prompts with thinking off: an LRU cache class, an explanat
 | Decode, greedy, 512K context | 487.9 tok/s | not run | not run | not run |
 | First token, short prompts (median of 4) | 49 ms | 178 ms | 500 ms | 586 ms |
 | First token, 8,653-token document | 1.47 s | 3.37 s | 14.38 s | 16.34 s |
-| 12,061-token needle, full answer | 2.08 s | 6.39 s | 11.42 s | not run |
-| 48,061-token needle, full answer | 7.80 s | 22.19 s | 41.84 s | not run |
-| 96,061-token needle, full answer | 15.41 s | 43.87 s | 98.85 s | not run |
+| 12,061-token needle, full answer | 2.08 s | 6.39 s | 11.42 s | 16.57 s |
+| 48,061-token needle, full answer | 7.80 s | 22.19 s | 41.84 s | 53.69 s |
+| 96,061-token needle, full answer | 15.41 s | 43.87 s | 84.51 s | 108.02 s |
+| Prompt reading at 96K | 6,233 tok/s | 2,190 | 1,137 | 889 |
+| Four chats at once, generated tokens per wall second, best setup per engine | 367.9 tok/s | 214.6 | 129.3 | 87.1 |
+| GPU energy per generated token, one chat | 0.57 J | 1.11 J | 1.61 J | 1.90 J |
+| Same top token as BF16, Basalt wide, 9,856 positions | 90.0% | 91.7% | 94.5% | 95.5% |
+| Mean grouped KL from BF16, Basalt wide (nats) | 0.217 | 0.121 | 0.060 | 0.047 |
 | HumanEval, 164 body-only tasks | 144 | 138 | 139 | 137 |
 | GSM8K holdout, 48 rows, thinking on | 45 | 46 | 45 | not run |
 | Panel, 16 items, thinking on | 14 | 14 | 14 | not run |
@@ -24,13 +29,14 @@ The prompt set is six prompts with thinking off: an LRU cache class, an explanat
 
 Notes:
 
-- The quality sets are small. A gap of 5 to 7 tasks out of 164 is one to two standard errors, so these rows show no loss against the GGUF packs rather than a gain. Token-level fidelity against the original model was not compared across engines.
+- The quality sets are small. A gap of 5 to 7 tasks out of 164 is one to two standard errors, so these rows show no loss against the GGUF packs rather than a gain. At the token level `ion-v1` is the furthest of the four from BF16 (90.0% top-token agreement against 91.7% to 95.5%). llama.cpp was scored through `/completion` with `n_probs 1000`; its server returns no probabilities when the top token ends inside a multi-byte character, so 11 to 13 of its 9,856 positions are skipped. On the 71 prompts with no skipped position (9,088 positions) the gaps are the same: 90.2%, 92.1%, 94.6%, 95.6%.
 - At a 512K context the engine plans 14.63 GiB of VRAM. With 1.6 GB held by desktop applications the total passed 16 GB, Windows moved GPU memory to system RAM and decode fell to 70 to 79 tok/s. With 0.8 GB held by the desktop the same run read 487.9 tok/s. The 131K context plans 13.93 GiB and was unaffected.
 - The command on the model page (`-ot per_layer_token_embd=CPU`) disables llama.cpp's automatic fitting. With the 19.4 GB pack on this card that gave 10 tok/s, so it was not used. llama.cpp's DFlash drafter was slower than its MTP head at every depth tried.
-- The long-prompt rows for `UD-Q3_K_XL` use `-c 131072` with automatic fitting (12K and 48K rows) and with `--cpu-moe --moe-cache-mib 8000` (96K row).
+- The long-prompt rows for `UD-Q3_K_XL` and `UD-Q4_K_M` use `-c 131072` with automatic fitting, which read faster than `--cpu-moe --moe-cache-mib 8000` (98.85 s and 122.05 s at 96K).
+- Four chats: Ion runs `--max-batch 4 --context 16384` with speculation, which steps one chat at a time, so the total stays near the single-chat speed. llama.cpp runs `-np 4 -c 65536` without a draft, which was faster than MTP at four chats for all three packs. Energy is mean `nvidia-smi` board power times wall time over generated tokens, prompt reading included; at four chats Ion and the 2-bit pack are level (0.60 J and 0.59 J per token).
 - An earlier session measured a different 2-bit pack (ISTA-DASLab GSQ-RCO IQ2_S on `b13104`) at 210 tok/s pooled greedy on another prompt set; see the older comparison below. It was not rerun.
 
-Raw outputs, commands and the chart are under `Z:/llm-compare/` (`RESULTS.md`, `runs/`, `chart/`).
+Raw outputs, commands and the charts are under `Z:/llm-compare/` (`RESULTS.md`, `runs/`, `chart/ion-vs-llamacpp-rtx5080-scorecard.png`).
 
 ## Overnight 2026-12-11
 
