@@ -48,13 +48,15 @@ use crate::error::Result;
 use crate::images;
 use ion_hal::{DevicePtr, DiscreteVramArena, Event, MemoryBackend, Module, Region, Stream};
 
+const SAGE_MAX_REDUCTION_CHUNKS: usize = 16;
+
 /// Reusable scratch buffers for Blackwell/Ada FP8 SageAttention (`head_dim = 128`).
 pub(crate) struct SageScratch {
     _arena: DiscreteVramArena,
     pub(crate) k_fp8: Region,
     pub(crate) v_fp8_t: Region,
     pub(crate) k_scales: Region,
-    pub(crate) k_mean: Region,
+    pub(crate) k_mean_partials: Region,
     pub(crate) v_amax: Region,
     pub(crate) cap_kv_tiles_total: usize,
     pub(crate) cap_heads: usize,
@@ -68,21 +70,21 @@ impl SageScratch {
         let k_fp8_bytes = kv_tiles_total.saturating_mul(4096);
         let v_fp8_bytes = kv_tiles_total.saturating_mul(4096);
         let k_scales_bytes = kv_tiles_total.saturating_mul(4).next_multiple_of(256);
-        let k_mean_bytes = kv_heads.saturating_mul(128 * 4).next_multiple_of(256);
+        let k_mean_bytes = kv_heads.saturating_mul(SAGE_MAX_REDUCTION_CHUNKS * 128 * 4);
         let v_amax_bytes = kv_heads.saturating_mul(128 * 4).next_multiple_of(256);
         let total = k_fp8_bytes + v_fp8_bytes + k_scales_bytes + k_mean_bytes + v_amax_bytes + 4096;
         let mut arena = DiscreteVramArena::new(total)?;
         let k_fp8 = arena.reserve(k_fp8_bytes, 256)?;
         let v_fp8_t = arena.reserve(v_fp8_bytes, 256)?;
         let k_scales = arena.reserve(k_scales_bytes, 256)?;
-        let k_mean = arena.reserve(k_mean_bytes, 256)?;
+        let k_mean_partials = arena.reserve(k_mean_bytes, 256)?;
         let v_amax = arena.reserve(v_amax_bytes, 256)?;
         Ok(Self {
             _arena: arena,
             k_fp8,
             v_fp8_t,
             k_scales,
-            k_mean,
+            k_mean_partials,
             v_amax,
             cap_kv_tiles_total: kv_tiles_total,
             cap_heads: kv_heads,
@@ -100,7 +102,7 @@ impl SageScratch {
             self.k_fp8.device_ptr(),
             self.v_fp8_t.device_ptr(),
             self.k_scales.device_ptr(),
-            self.k_mean.device_ptr(),
+            self.k_mean_partials.device_ptr(),
             self.v_amax.device_ptr(),
         )
     }

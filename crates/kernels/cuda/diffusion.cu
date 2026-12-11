@@ -1292,11 +1292,9 @@ __device__ __forceinline__ void mma_m16n8k32_e4m3(
     );
 }
 
-// Pass 1a: Per-head channel mean of K[kv_len, kv_heads, 128] into pre-zeroed `k_mean[kv_heads, 128]`.
-// Grid: (kv_heads, num_chunks, 1), blockDim: 128.
 extern "C" __global__ void ion_sage_k_mean_d128(
     const __nv_bfloat16* __restrict__ k,
-    float* __restrict__ k_mean,
+    float* __restrict__ k_mean_partials,
     uint32_t kv_len,
     uint32_t kv_heads
 ) {
@@ -1317,22 +1315,19 @@ extern "C" __global__ void ion_sage_k_mean_d128(
     for (uint32_t r = r0; r < r1; ++r) {
         sum += __bfloat162float(k[static_cast<uint64_t>(r) * kv_stride + col_off]);
     }
-    if (r0 < r1) {
-        atomicAdd(&k_mean[col_off], sum / static_cast<float>(kv_len));
-    }
+    k_mean_partials[static_cast<uint64_t>(chunk) * kv_stride + col_off] =
+        sum / static_cast<float>(kv_len);
 }
 
-// Pass 1b: Smooth K by subtracting `k_mean[h, d]` and quantize each 32-key tile to FP8 E4M3
-// in head-contiguous layout `k_fp8[kv_heads, num_tiles, 32, 128]` with `k_scales[kv_heads, num_tiles]`.
-// Grid: (num_tiles, kv_heads, 1), blockDim: 256.
 extern "C" __global__ void ion_sage_quantize_k_fp8_d128(
     const __nv_bfloat16* __restrict__ k,
-    const float* __restrict__ k_mean,
+    const float* __restrict__ k_mean_partials,
     uint8_t* __restrict__ k_fp8,
     float* __restrict__ k_scales,
     uint32_t kv_len,
     uint32_t kv_heads,
-    uint32_t num_tiles
+    uint32_t num_tiles,
+    uint32_t chunks
 ) {
     uint32_t tile = blockIdx.x;
     uint32_t h = blockIdx.y;
@@ -1342,7 +1337,12 @@ extern "C" __global__ void ion_sage_quantize_k_fp8_d128(
     __shared__ float s_mean[128];
     __shared__ float s_warp_max[8];
     if (tid < 128u) {
-        s_mean[tid] = k_mean[static_cast<uint64_t>(h) * 128ull + tid];
+        float mean = 0.0f;
+        for (uint32_t chunk = 0; chunk < chunks; ++chunk) {
+            uint64_t channel = (static_cast<uint64_t>(chunk) * kv_heads + h) * 128ull + tid;
+            mean += k_mean_partials[channel];
+        }
+        s_mean[tid] = mean;
     }
     __syncthreads();
 

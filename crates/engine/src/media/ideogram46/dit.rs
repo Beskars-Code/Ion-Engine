@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use ion_hal::{DevicePtr, Stream};
 use ion_kernels::KernelOps;
+use ion_kernels::linear::media::ScaledMediaWeight;
 use ion_kernels::linear::{MediaLinearRunner, MediaLinearWeight};
 use ion_kernels::ops::{
     AdalnGateAddArgs, AttentionMaskMode, DenseSdpaArgs, LayerNormArgs, RmsNormArgs, RopeTableArgs,
@@ -18,6 +19,9 @@ use ion_kernels::ops::{
 use ion_model::{Ideogram46Config, WeightIndex};
 
 use crate::error::{EngineError, Result};
+use crate::media::flux2::dit::{
+    TransformerLinear, check_streamable_transformer, load_transformer_linear,
+};
 use crate::media::ideogram46::lora::{BlockLora, DiTLora};
 use crate::media::ideogram46::workspace::allocate_workspace;
 use crate::media::streaming::{
@@ -61,16 +65,16 @@ struct ResidentBlock {
     ffn_norm2: GpuBuffer,
     norm_q: GpuBuffer,
     norm_k: GpuBuffer,
-    adaln_mod: LoadedLinear,
-    qkv: LoadedLinear,
-    o_proj: LoadedLinear,
-    w1: LoadedLinear,
-    w2: LoadedLinear,
-    w3: LoadedLinear,
+    adaln_mod: TransformerLinear,
+    qkv: TransformerLinear,
+    o_proj: TransformerLinear,
+    w1: TransformerLinear,
+    w2: TransformerLinear,
+    w3: TransformerLinear,
 }
 
 impl ResidentBlock {
-    fn as_view(&self) -> BlockView<'_> {
+    fn as_view(&self) -> BlockView {
         BlockView {
             attn_norm1: self.attn_norm1.ptr(),
             attn_norm2: self.attn_norm2.ptr(),
@@ -78,12 +82,12 @@ impl ResidentBlock {
             ffn_norm2: self.ffn_norm2.ptr(),
             norm_q: self.norm_q.ptr(),
             norm_k: self.norm_k.ptr(),
-            adaln_mod: &self.adaln_mod.weight,
-            qkv: &self.qkv.weight,
-            o_proj: &self.o_proj.weight,
-            w1: &self.w1.weight,
-            w2: &self.w2.weight,
-            w3: &self.w3.weight,
+            adaln_mod: self.adaln_mod.as_weight(),
+            qkv: self.qkv.as_weight(),
+            o_proj: self.o_proj.as_weight(),
+            w1: self.w1.as_weight(),
+            w2: self.w2.as_weight(),
+            w3: self.w3.as_weight(),
         }
     }
 }
@@ -104,7 +108,7 @@ struct StagedBlock {
 }
 
 impl StagedBlock {
-    fn as_view(&self) -> BlockView<'_> {
+    fn as_view(&self) -> BlockView {
         BlockView {
             attn_norm1: self.attn_norm1,
             attn_norm2: self.attn_norm2,
@@ -112,29 +116,29 @@ impl StagedBlock {
             ffn_norm2: self.ffn_norm2,
             norm_q: self.norm_q,
             norm_k: self.norm_k,
-            adaln_mod: &self.adaln_mod,
-            qkv: &self.qkv,
-            o_proj: &self.o_proj,
-            w1: &self.w1,
-            w2: &self.w2,
-            w3: &self.w3,
+            adaln_mod: (&self.adaln_mod).into(),
+            qkv: (&self.qkv).into(),
+            o_proj: (&self.o_proj).into(),
+            w1: (&self.w1).into(),
+            w2: (&self.w2).into(),
+            w3: (&self.w3).into(),
         }
     }
 }
 
-struct BlockView<'a> {
+struct BlockView {
     attn_norm1: DevicePtr,
     attn_norm2: DevicePtr,
     ffn_norm1: DevicePtr,
     ffn_norm2: DevicePtr,
     norm_q: DevicePtr,
     norm_k: DevicePtr,
-    adaln_mod: &'a MediaLinearWeight,
-    qkv: &'a MediaLinearWeight,
-    o_proj: &'a MediaLinearWeight,
-    w1: &'a MediaLinearWeight,
-    w2: &'a MediaLinearWeight,
-    w3: &'a MediaLinearWeight,
+    adaln_mod: ScaledMediaWeight,
+    qkv: ScaledMediaWeight,
+    o_proj: ScaledMediaWeight,
+    w1: ScaledMediaWeight,
+    w2: ScaledMediaWeight,
+    w3: ScaledMediaWeight,
 }
 
 impl Ideogram46DiT {
@@ -197,7 +201,8 @@ impl Ideogram46DiT {
 
         const ACT_RESERVE_FULL: u64 = 2_400_000_000;
         const ACT_RESERVE_STREAM: u64 = 2_600_000_000;
-        let fully_fits = free_vram_bytes > global_bytes + all_blocks_bytes + ACT_RESERVE_FULL;
+        let resident_bytes = global_bytes + all_blocks_bytes + ACT_RESERVE_FULL;
+        let fully_fits = free_vram_bytes >= resident_bytes;
 
         let mut resident_blocks = Vec::new();
         if fully_fits {
@@ -205,6 +210,7 @@ impl Ideogram46DiT {
                 resident_blocks.push(load_resident_block(&weights, &cfg, i)?);
             }
         } else {
+            check_streamable_transformer(&weights, resident_bytes, free_vram_bytes)?;
             let stage_pair = 2 * slot_bytes;
             let mut budget =
                 free_vram_bytes.saturating_sub(global_bytes + stage_pair + ACT_RESERVE_STREAM);
@@ -615,7 +621,7 @@ fn dispatch_block(
     ops: &KernelOps,
     linear: &MediaLinearRunner,
     stream: &Stream,
-    blk: &BlockView<'_>,
+    blk: &BlockView,
     ws: &BlockWorkspace,
     lora: BlockLora<'_>,
 ) -> Result<()> {
@@ -908,17 +914,17 @@ fn load_resident_block(
         ffn_norm2: load_bf16_vec_checked(weights, &format!("{p}.ffn_norm2.weight"), dim)?,
         norm_q: load_bf16_vec_checked(weights, &format!("{p}.attention.norm_q.weight"), hd)?,
         norm_k: load_bf16_vec_checked(weights, &format!("{p}.attention.norm_k.weight"), hd)?,
-        adaln_mod: LoadedLinear::load_checked(
+        adaln_mod: load_transformer_linear(
             weights,
             &format!("{p}.adaln_modulation"),
             4 * dim,
             cfg.adanln_dim,
         )?,
-        qkv: LoadedLinear::load_checked(weights, &format!("{p}.attention.qkv"), 3 * dim, dim)?,
-        o_proj: LoadedLinear::load_checked(weights, &format!("{p}.attention.o"), dim, dim)?,
-        w1: LoadedLinear::load_checked(weights, &format!("{p}.feed_forward.w1"), inter, dim)?,
-        w2: LoadedLinear::load_checked(weights, &format!("{p}.feed_forward.w2"), dim, inter)?,
-        w3: LoadedLinear::load_checked(weights, &format!("{p}.feed_forward.w3"), inter, dim)?,
+        qkv: load_transformer_linear(weights, &format!("{p}.attention.qkv"), 3 * dim, dim)?,
+        o_proj: load_transformer_linear(weights, &format!("{p}.attention.o"), dim, dim)?,
+        w1: load_transformer_linear(weights, &format!("{p}.feed_forward.w1"), inter, dim)?,
+        w2: load_transformer_linear(weights, &format!("{p}.feed_forward.w2"), dim, inter)?,
+        w3: load_transformer_linear(weights, &format!("{p}.feed_forward.w3"), inter, dim)?,
     })
 }
 

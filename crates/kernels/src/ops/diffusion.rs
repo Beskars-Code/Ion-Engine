@@ -652,18 +652,16 @@ All pointers must remain valid for the given rows and dimension until the stream
         f_fa: Function<'_>,
         scratch: &SageScratch,
     ) -> Result<()> {
-        let (k_fp8, v_fp8_t, k_scales, k_mean, v_amax) = scratch.ptrs();
+        let (k_fp8, v_fp8_t, k_scales, k_mean_partials, v_amax) = scratch.ptrs();
         let mut num_tiles = args.kv_len.div_ceil(32);
 
-        let mean_bytes = args.kv_heads as usize * 128 * 4;
         unsafe {
-            k_mean.zero_async(mean_bytes, stream)?;
-            v_amax.zero_async(mean_bytes, stream)?;
+            v_amax.zero_async(args.kv_heads as usize * 128 * 4, stream)?;
         }
 
         let (mut q, mut k, mut v, mut out) = (args.q.0, args.k.0, args.v.0, args.out.0);
         let (mut k_fp8_p, mut v_fp8_p, mut k_sc_p, mut k_mean_p, mut v_amax_p) =
-            (k_fp8.0, v_fp8_t.0, k_scales.0, k_mean.0, v_amax.0);
+            (k_fp8.0, v_fp8_t.0, k_scales.0, k_mean_partials.0, v_amax.0);
         let (mut ql, mut kvl, mut qh, mut kvh, mut scale) = (
             args.q_len,
             args.kv_len,
@@ -671,9 +669,11 @@ All pointers must remain valid for the given rows and dimension until the stream
             args.kv_heads,
             args.scale,
         );
-        let chunks = args.kv_len.div_ceil(2048).clamp(1, 16);
+        let mut chunks = args
+            .kv_len
+            .div_ceil(2048)
+            .clamp(1, super::SAGE_MAX_REDUCTION_CHUNKS as u32);
 
-        // Pass 1a: K channel mean
         let f_kmean = self.diffusion.function(c"ion_sage_k_mean_d128")?;
         let mut p_kmean = [
             (&raw mut k).cast::<c_void>(),
@@ -693,7 +693,6 @@ All pointers must remain valid for the given rows and dimension until the stream
             )?;
         }
 
-        // Pass 1b: K smooth + per-32-key-tile FP8 quantize
         let f_kq = self.diffusion.function(c"ion_sage_quantize_k_fp8_d128")?;
         let mut p_kq = [
             (&raw mut k).cast::<c_void>(),
@@ -703,6 +702,7 @@ All pointers must remain valid for the given rows and dimension until the stream
             (&raw mut kvl).cast::<c_void>(),
             (&raw mut kvh).cast::<c_void>(),
             (&raw mut num_tiles).cast::<c_void>(),
+            (&raw mut chunks).cast::<c_void>(),
         ];
         unsafe {
             f_kq.launch(

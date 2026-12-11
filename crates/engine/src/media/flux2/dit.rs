@@ -17,12 +17,13 @@ use std::path::{Path, PathBuf};
 
 use ion_hal::{DevicePtr, Stream};
 use ion_kernels::KernelOps;
+use ion_kernels::linear::media::ScaledMediaWeight;
 use ion_kernels::linear::{LoraBranch, MediaLinearRunner, MediaLinearWeight, MediaWeightEncoding};
 use ion_kernels::ops::{
     AdalnGateAddArgs, AttentionMaskMode, DenseSdpaArgs, DiTSdpaWorkspace, LayerNormArgs,
     RopeTableArgs,
 };
-use ion_model::{Flux2TransformerConfig, WeightIndex};
+use ion_model::{Dtype, Flux2TransformerConfig, WeightIndex};
 
 use crate::error::{EngineError, Result};
 use crate::media::ideogram46::lora::{BlockLora, DiTLora};
@@ -65,39 +66,39 @@ struct ResidentDoubleBlock {
     norm_k: GpuBuffer,
     norm_added_q: GpuBuffer,
     norm_added_k: GpuBuffer,
-    to_q: LoadedLinear,
-    to_k: LoadedLinear,
-    to_v: LoadedLinear,
-    to_out: LoadedLinear,
-    add_q: LoadedLinear,
-    add_k: LoadedLinear,
-    add_v: LoadedLinear,
-    to_add_out: LoadedLinear,
-    ff_in: LoadedLinear,
-    ff_out: LoadedLinear,
-    ff_ctx_in: LoadedLinear,
-    ff_ctx_out: LoadedLinear,
+    to_q: TransformerLinear,
+    to_k: TransformerLinear,
+    to_v: TransformerLinear,
+    to_out: TransformerLinear,
+    add_q: TransformerLinear,
+    add_k: TransformerLinear,
+    add_v: TransformerLinear,
+    to_add_out: TransformerLinear,
+    ff_in: TransformerLinear,
+    ff_out: TransformerLinear,
+    ff_ctx_in: TransformerLinear,
+    ff_ctx_out: TransformerLinear,
 }
 
 impl ResidentDoubleBlock {
-    fn as_view(&self) -> DoubleBlockView<'_> {
+    fn as_view(&self) -> DoubleBlockView {
         DoubleBlockView {
             norm_q: self.norm_q.ptr(),
             norm_k: self.norm_k.ptr(),
             norm_added_q: self.norm_added_q.ptr(),
             norm_added_k: self.norm_added_k.ptr(),
-            to_q: &self.to_q.weight,
-            to_k: &self.to_k.weight,
-            to_v: &self.to_v.weight,
-            to_out: &self.to_out.weight,
-            add_q: &self.add_q.weight,
-            add_k: &self.add_k.weight,
-            add_v: &self.add_v.weight,
-            to_add_out: &self.to_add_out.weight,
-            ff_in: &self.ff_in.weight,
-            ff_out: &self.ff_out.weight,
-            ff_ctx_in: &self.ff_ctx_in.weight,
-            ff_ctx_out: &self.ff_ctx_out.weight,
+            to_q: self.to_q.as_weight(),
+            to_k: self.to_k.as_weight(),
+            to_v: self.to_v.as_weight(),
+            to_out: self.to_out.as_weight(),
+            add_q: self.add_q.as_weight(),
+            add_k: self.add_k.as_weight(),
+            add_v: self.add_v.as_weight(),
+            to_add_out: self.to_add_out.as_weight(),
+            ff_in: self.ff_in.as_weight(),
+            ff_out: self.ff_out.as_weight(),
+            ff_ctx_in: self.ff_ctx_in.as_weight(),
+            ff_ctx_out: self.ff_ctx_out.as_weight(),
         }
     }
 }
@@ -122,61 +123,61 @@ struct StagedDoubleBlock {
 }
 
 impl StagedDoubleBlock {
-    fn as_view(&self) -> DoubleBlockView<'_> {
+    fn as_view(&self) -> DoubleBlockView {
         DoubleBlockView {
             norm_q: self.norm_q,
             norm_k: self.norm_k,
             norm_added_q: self.norm_added_q,
             norm_added_k: self.norm_added_k,
-            to_q: &self.to_q,
-            to_k: &self.to_k,
-            to_v: &self.to_v,
-            to_out: &self.to_out,
-            add_q: &self.add_q,
-            add_k: &self.add_k,
-            add_v: &self.add_v,
-            to_add_out: &self.to_add_out,
-            ff_in: &self.ff_in,
-            ff_out: &self.ff_out,
-            ff_ctx_in: &self.ff_ctx_in,
-            ff_ctx_out: &self.ff_ctx_out,
+            to_q: (&self.to_q).into(),
+            to_k: (&self.to_k).into(),
+            to_v: (&self.to_v).into(),
+            to_out: (&self.to_out).into(),
+            add_q: (&self.add_q).into(),
+            add_k: (&self.add_k).into(),
+            add_v: (&self.add_v).into(),
+            to_add_out: (&self.to_add_out).into(),
+            ff_in: (&self.ff_in).into(),
+            ff_out: (&self.ff_out).into(),
+            ff_ctx_in: (&self.ff_ctx_in).into(),
+            ff_ctx_out: (&self.ff_ctx_out).into(),
         }
     }
 }
 
-struct DoubleBlockView<'a> {
+struct DoubleBlockView {
     norm_q: DevicePtr,
     norm_k: DevicePtr,
     norm_added_q: DevicePtr,
     norm_added_k: DevicePtr,
-    to_q: &'a MediaLinearWeight,
-    to_k: &'a MediaLinearWeight,
-    to_v: &'a MediaLinearWeight,
-    to_out: &'a MediaLinearWeight,
-    add_q: &'a MediaLinearWeight,
-    add_k: &'a MediaLinearWeight,
-    add_v: &'a MediaLinearWeight,
-    to_add_out: &'a MediaLinearWeight,
-    ff_in: &'a MediaLinearWeight,
-    ff_out: &'a MediaLinearWeight,
-    ff_ctx_in: &'a MediaLinearWeight,
-    ff_ctx_out: &'a MediaLinearWeight,
+    to_q: ScaledMediaWeight,
+    to_k: ScaledMediaWeight,
+    to_v: ScaledMediaWeight,
+    to_out: ScaledMediaWeight,
+    add_q: ScaledMediaWeight,
+    add_k: ScaledMediaWeight,
+    add_v: ScaledMediaWeight,
+    to_add_out: ScaledMediaWeight,
+    ff_in: ScaledMediaWeight,
+    ff_out: ScaledMediaWeight,
+    ff_ctx_in: ScaledMediaWeight,
+    ff_ctx_out: ScaledMediaWeight,
 }
 
 struct ResidentSingleBlock {
     norm_q: GpuBuffer,
     norm_k: GpuBuffer,
-    to_qkv_mlp_proj: LoadedLinear,
-    to_out: LoadedLinear,
+    to_qkv_mlp_proj: TransformerLinear,
+    to_out: TransformerLinear,
 }
 
 impl ResidentSingleBlock {
-    fn as_view(&self) -> SingleBlockView<'_> {
+    fn as_view(&self) -> SingleBlockView {
         SingleBlockView {
             norm_q: self.norm_q.ptr(),
             norm_k: self.norm_k.ptr(),
-            to_qkv_mlp_proj: &self.to_qkv_mlp_proj.weight,
-            to_out: &self.to_out.weight,
+            to_qkv_mlp_proj: self.to_qkv_mlp_proj.as_weight(),
+            to_out: self.to_out.as_weight(),
         }
     }
 }
@@ -189,21 +190,21 @@ struct StagedSingleBlock {
 }
 
 impl StagedSingleBlock {
-    fn as_view(&self) -> SingleBlockView<'_> {
+    fn as_view(&self) -> SingleBlockView {
         SingleBlockView {
             norm_q: self.norm_q,
             norm_k: self.norm_k,
-            to_qkv_mlp_proj: &self.to_qkv_mlp_proj,
-            to_out: &self.to_out,
+            to_qkv_mlp_proj: (&self.to_qkv_mlp_proj).into(),
+            to_out: (&self.to_out).into(),
         }
     }
 }
 
-struct SingleBlockView<'a> {
+struct SingleBlockView {
     norm_q: DevicePtr,
     norm_k: DevicePtr,
-    to_qkv_mlp_proj: &'a MediaLinearWeight,
-    to_out: &'a MediaLinearWeight,
+    to_qkv_mlp_proj: ScaledMediaWeight,
+    to_out: ScaledMediaWeight,
 }
 
 impl Flux2DiT {
@@ -309,7 +310,8 @@ impl Flux2DiT {
         // Leave >= 2.6 GiB for activations, SageAttention scratch, and CUDA context when fully
         // resident; if streaming is needed, also reserve space for the 2 async staging slots.
         const ACT_RESERVE_FULL: u64 = 2_600_000_000;
-        let fully_fits = free_vram_bytes > global_bytes + all_blocks_bytes + ACT_RESERVE_FULL;
+        let resident_bytes = global_bytes + all_blocks_bytes + ACT_RESERVE_FULL;
+        let fully_fits = free_vram_bytes >= resident_bytes;
 
         let mut resident_double = Vec::new();
         let mut resident_single = Vec::new();
@@ -322,6 +324,7 @@ impl Flux2DiT {
                 resident_single.push(load_resident_single_block(&weights, &cfg, i)?);
             }
         } else {
+            check_streamable_transformer(&weights, resident_bytes, free_vram_bytes)?;
             // Check whether all double blocks fit so staging only needs single-block slots (~920 MB
             // instead of ~1.85 GB), maximizing the number of resident blocks on 16 GB GPUs.
             let single_stage_pair = 2 * single_slot_bytes;
@@ -896,7 +899,7 @@ fn dispatch_double_block(
     ops: &KernelOps,
     linear: &MediaLinearRunner,
     stream: &Stream,
-    blk: &DoubleBlockView<'_>,
+    blk: &DoubleBlockView,
     ws: &ForwardWorkspace,
     mods: &DoubleMods,
     lora: BlockLora<'_>,
@@ -1229,7 +1232,7 @@ fn dispatch_single_block(
     ops: &KernelOps,
     linear: &MediaLinearRunner,
     stream: &Stream,
-    blk: &SingleBlockView<'_>,
+    blk: &SingleBlockView,
     ws: &ForwardWorkspace,
     shift: DevicePtr,
     scale_mod: DevicePtr,
@@ -1278,13 +1281,13 @@ fn dispatch_single_block(
             stream,
             ws.norm_joint,
             ws.total_len,
-            &w_q,
+            w_q,
             ws.q_joint,
             q_lora.as_slice(),
-            &w_k,
+            w_k,
             ws.k_joint,
             k_lora.as_slice(),
-            &w_v,
+            w_v,
             ws.v_joint,
             v_lora.as_slice(),
         )?;
@@ -1359,7 +1362,7 @@ fn dispatch_single_block(
             linear.forward(
                 ops,
                 stream,
-                &w_mlp_in,
+                w_mlp_in,
                 ws.norm_joint.offset(byte_off),
                 ws.mlp_gu_buf,
                 chunk,
@@ -1410,18 +1413,17 @@ fn dispatch_single_block(
     Ok(())
 }
 
-/// Zero-copy row slicing of fused `to_qkv_mlp_proj [3 * inner + 2 * mlp_h, inner]` into
-/// contiguous `(W_q, W_k, W_v, W_mlp_in)` views for BF16/FP8-tensorwise dense rows.
 fn slice_qkv_mlp_weight(
-    w: &MediaLinearWeight,
+    scaled: ScaledMediaWeight,
     inner: usize,
     mlp_h: usize,
 ) -> Result<(
-    MediaLinearWeight,
-    MediaLinearWeight,
-    MediaLinearWeight,
-    MediaLinearWeight,
+    ScaledMediaWeight,
+    ScaledMediaWeight,
+    ScaledMediaWeight,
+    ScaledMediaWeight,
 )> {
+    let w = scaled.weight;
     let row_bytes = match w.encoding {
         MediaWeightEncoding::Bf16 | MediaWeightEncoding::Fp16 => inner * 2,
         MediaWeightEncoding::Fp8Tensorwise { .. } => inner,
@@ -1434,13 +1436,18 @@ fn slice_qkv_mlp_weight(
             });
         }
     };
-    let mk = |row_start: usize, out_rows: usize| MediaLinearWeight {
-        out_features: out_rows,
-        in_features: inner,
-        data: w.data.offset(row_start * row_bytes),
-        bias_bf16: w.bias_bf16.map(|b| b.offset(row_start * 2)),
-        bias_f32: w.bias_f32.map(|b| b.offset(row_start * 4)),
-        encoding: w.encoding,
+    let mk = |row_start: usize, out_rows: usize| ScaledMediaWeight {
+        weight: MediaLinearWeight {
+            out_features: out_rows,
+            in_features: inner,
+            data: w.data.offset(row_start * row_bytes),
+            bias_bf16: w.bias_bf16.map(|b| b.offset(row_start * 2)),
+            bias_f32: w.bias_f32.map(|b| b.offset(row_start * 4)),
+            encoding: w.encoding,
+        },
+        output_scales: scaled
+            .output_scales
+            .map(|scales| scales.offset(row_start * 2)),
     };
     Ok((
         mk(0, inner),
@@ -1448,6 +1455,99 @@ fn slice_qkv_mlp_weight(
         mk(2 * inner, inner),
         mk(3 * inner, 2 * mlp_h),
     ))
+}
+
+pub(in crate::media) fn check_streamable_transformer(
+    weights: &WeightIndex,
+    needed: u64,
+    available: u64,
+) -> Result<()> {
+    let has_channel_scales = weights.iter().any(|(name, info)| {
+        info.dtype == Dtype::F8E4M3
+            && name
+                .strip_suffix(".weight")
+                .is_some_and(|prefix| has_fp8_channel_scales(weights, prefix))
+    });
+    if has_channel_scales {
+        return Err(EngineError::DoesNotFit {
+            what: "resident FP8 transformer",
+            needed,
+            available,
+        });
+    }
+    Ok(())
+}
+
+fn has_fp8_channel_scales(weights: &WeightIndex, prefix: &str) -> bool {
+    weights
+        .tensor(&format!("{prefix}.weight_scale"))
+        .is_some_and(|(info, bytes)| info.dtype == Dtype::Bf16 && bytes.len() > 2)
+}
+
+pub(in crate::media) struct TransformerLinear {
+    loaded: LoadedLinear,
+    output_scales: Option<DevicePtr>,
+}
+
+impl TransformerLinear {
+    pub(in crate::media) fn as_weight(&self) -> ScaledMediaWeight {
+        ScaledMediaWeight {
+            weight: self.loaded.weight,
+            output_scales: self.output_scales,
+        }
+    }
+}
+
+pub(in crate::media) fn load_transformer_linear(
+    weights: &WeightIndex,
+    prefix: &str,
+    out_features: usize,
+    in_features: usize,
+) -> Result<TransformerLinear> {
+    let name = format!("{prefix}.weight");
+    let Some((info, bytes)) = weights.tensor(&name) else {
+        return Err(EngineError::MissingWeight(name));
+    };
+    if info.dtype != Dtype::F8E4M3 || !has_fp8_channel_scales(weights, prefix) {
+        return Ok(TransformerLinear {
+            loaded: LoadedLinear::load_checked(weights, prefix, out_features, in_features)?,
+            output_scales: None,
+        });
+    }
+    if info.shape.as_slice() != [out_features as u64, in_features as u64]
+        || out_features.checked_mul(in_features) != Some(bytes.len())
+    {
+        return Err(EngineError::InvalidWeight {
+            name,
+            detail: format!(
+                "expected FP8 [{out_features}, {in_features}], got {:?}",
+                info.shape
+            ),
+        });
+    }
+
+    let data = GpuBuffer::from_bytes(bytes)?;
+    let scales = load_bf16_vec_checked(weights, &format!("{prefix}.weight_scale"), out_features)?;
+    let bias_name = format!("{prefix}.bias");
+    let bias = weights
+        .contains(&bias_name)
+        .then(|| load_bf16_vec_checked(weights, &bias_name, out_features))
+        .transpose()?;
+    let weight = MediaLinearWeight {
+        out_features,
+        in_features,
+        data: data.ptr(),
+        bias_bf16: bias.as_ref().map(GpuBuffer::ptr),
+        bias_f32: None,
+        encoding: MediaWeightEncoding::Fp8Tensorwise { scale: 1.0 },
+    };
+    let output_scales = Some(scales.ptr());
+    let mut buffers = vec![data, scales];
+    buffers.extend(bias);
+    Ok(TransformerLinear {
+        loaded: LoadedLinear::from_parts(weight, buffers),
+        output_scales,
+    })
 }
 
 fn validate_config(cfg: &Flux2TransformerConfig) -> Result<()> {
@@ -1494,28 +1594,28 @@ fn load_resident_double_block(
         norm_k: load_bf16_vec_checked(weights, &format!("{p}.attn.norm_k.weight"), hd)?,
         norm_added_q: load_bf16_vec_checked(weights, &format!("{p}.attn.norm_added_q.weight"), hd)?,
         norm_added_k: load_bf16_vec_checked(weights, &format!("{p}.attn.norm_added_k.weight"), hd)?,
-        to_q: LoadedLinear::load_checked(weights, &format!("{p}.attn.to_q"), inner, inner)?,
-        to_k: LoadedLinear::load_checked(weights, &format!("{p}.attn.to_k"), inner, inner)?,
-        to_v: LoadedLinear::load_checked(weights, &format!("{p}.attn.to_v"), inner, inner)?,
-        to_out: LoadedLinear::load_checked(weights, &format!("{p}.attn.to_out.0"), inner, inner)?,
-        add_q: LoadedLinear::load_checked(weights, &format!("{p}.attn.add_q_proj"), inner, inner)?,
-        add_k: LoadedLinear::load_checked(weights, &format!("{p}.attn.add_k_proj"), inner, inner)?,
-        add_v: LoadedLinear::load_checked(weights, &format!("{p}.attn.add_v_proj"), inner, inner)?,
-        to_add_out: LoadedLinear::load_checked(
+        to_q: load_transformer_linear(weights, &format!("{p}.attn.to_q"), inner, inner)?,
+        to_k: load_transformer_linear(weights, &format!("{p}.attn.to_k"), inner, inner)?,
+        to_v: load_transformer_linear(weights, &format!("{p}.attn.to_v"), inner, inner)?,
+        to_out: load_transformer_linear(weights, &format!("{p}.attn.to_out.0"), inner, inner)?,
+        add_q: load_transformer_linear(weights, &format!("{p}.attn.add_q_proj"), inner, inner)?,
+        add_k: load_transformer_linear(weights, &format!("{p}.attn.add_k_proj"), inner, inner)?,
+        add_v: load_transformer_linear(weights, &format!("{p}.attn.add_v_proj"), inner, inner)?,
+        to_add_out: load_transformer_linear(
             weights,
             &format!("{p}.attn.to_add_out"),
             inner,
             inner,
         )?,
-        ff_in: LoadedLinear::load_checked(weights, &format!("{p}.ff.linear_in"), 2 * mlp_h, inner)?,
-        ff_out: LoadedLinear::load_checked(weights, &format!("{p}.ff.linear_out"), inner, mlp_h)?,
-        ff_ctx_in: LoadedLinear::load_checked(
+        ff_in: load_transformer_linear(weights, &format!("{p}.ff.linear_in"), 2 * mlp_h, inner)?,
+        ff_out: load_transformer_linear(weights, &format!("{p}.ff.linear_out"), inner, mlp_h)?,
+        ff_ctx_in: load_transformer_linear(
             weights,
             &format!("{p}.ff_context.linear_in"),
             2 * mlp_h,
             inner,
         )?,
-        ff_ctx_out: LoadedLinear::load_checked(
+        ff_ctx_out: load_transformer_linear(
             weights,
             &format!("{p}.ff_context.linear_out"),
             inner,
@@ -1536,13 +1636,13 @@ fn load_resident_single_block(
     Ok(ResidentSingleBlock {
         norm_q: load_bf16_vec_checked(weights, &format!("{p}.attn.norm_q.weight"), hd)?,
         norm_k: load_bf16_vec_checked(weights, &format!("{p}.attn.norm_k.weight"), hd)?,
-        to_qkv_mlp_proj: LoadedLinear::load_checked(
+        to_qkv_mlp_proj: load_transformer_linear(
             weights,
             &format!("{p}.attn.to_qkv_mlp_proj"),
             3 * inner + 2 * mlp_h,
             inner,
         )?,
-        to_out: LoadedLinear::load_checked(
+        to_out: load_transformer_linear(
             weights,
             &format!("{p}.attn.to_out"),
             inner,

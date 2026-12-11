@@ -86,6 +86,21 @@ pub struct MediaLinearWeight {
     pub encoding: MediaWeightEncoding,
 }
 
+#[derive(Clone, Copy)]
+pub struct ScaledMediaWeight {
+    pub weight: MediaLinearWeight,
+    pub output_scales: Option<DevicePtr>,
+}
+
+impl From<&MediaLinearWeight> for ScaledMediaWeight {
+    fn from(weight: &MediaLinearWeight) -> Self {
+        Self {
+            weight: *weight,
+            output_scales: None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InputTransform {
     None,
@@ -105,7 +120,7 @@ struct PackedNvfp4 {
     residual: bool,
 }
 
-type Projection<'a> = (&'a MediaLinearWeight, DevicePtr, &'a [LoraBranch]);
+type Projection<'a> = (ScaledMediaWeight, DevicePtr, &'a [LoraBranch]);
 
 /// Reusable scratch + `cuBLASLt` runner for media/VLM linear projections.
 pub struct MediaLinearRunner {
@@ -164,13 +179,13 @@ impl MediaLinearRunner {
         &self,
         ops: &KernelOps,
         stream: &Stream,
-        w: &MediaLinearWeight,
+        w: impl Into<ScaledMediaWeight>,
         x: DevicePtr,
         y: DevicePtr,
         tokens: usize,
         loras: &[LoraBranch],
     ) -> Result<()> {
-        unsafe { self.forward_shared(ops, stream, x, tokens, &[(w, y, loras)]) }
+        unsafe { self.forward_shared(ops, stream, x, tokens, &[(w.into(), y, loras)]) }
     }
 
     /// Projects three weight matrices sharing the same input activation `x` (`to_q`, `to_k`, `to_v`).
@@ -184,13 +199,13 @@ impl MediaLinearRunner {
         stream: &Stream,
         x: DevicePtr,
         tokens: usize,
-        w0: &MediaLinearWeight,
+        w0: impl Into<ScaledMediaWeight>,
         y0: DevicePtr,
         l0: &[LoraBranch],
-        w1: &MediaLinearWeight,
+        w1: impl Into<ScaledMediaWeight>,
         y1: DevicePtr,
         l1: &[LoraBranch],
-        w2: &MediaLinearWeight,
+        w2: impl Into<ScaledMediaWeight>,
         y2: DevicePtr,
         l2: &[LoraBranch],
     ) -> Result<()> {
@@ -200,7 +215,11 @@ impl MediaLinearRunner {
                 stream,
                 x,
                 tokens,
-                &[(w0, y0, l0), (w1, y1, l1), (w2, y2, l2)],
+                &[
+                    (w0.into(), y0, l0),
+                    (w1.into(), y1, l1),
+                    (w2.into(), y2, l2),
+                ],
             )
         }
     }
@@ -213,10 +232,20 @@ Projection weights, input and distinct outputs must remain valid until the strea
         stream: &Stream,
         x: DevicePtr,
         tokens: usize,
-        first: (&MediaLinearWeight, DevicePtr, &[LoraBranch]),
-        second: (&MediaLinearWeight, DevicePtr, &[LoraBranch]),
+        first: (impl Into<ScaledMediaWeight>, DevicePtr, &[LoraBranch]),
+        second: (impl Into<ScaledMediaWeight>, DevicePtr, &[LoraBranch]),
     ) -> Result<()> {
-        unsafe { self.forward_shared(ops, stream, x, tokens, &[first, second]) }
+        let (w0, y0, l0) = first;
+        let (w1, y1, l1) = second;
+        unsafe {
+            self.forward_shared(
+                ops,
+                stream,
+                x,
+                tokens,
+                &[(w0.into(), y0, l0), (w1.into(), y1, l1)],
+            )
+        }
     }
 
     unsafe fn forward_shared(
@@ -230,13 +259,12 @@ Projection weights, input and distinct outputs must remain valid until the strea
         if tokens == 0 {
             return Ok(());
         }
-        let first = projections[0].0;
+        let first = &projections[0].0.weight;
         let in_features = first.in_features;
         let transform = self.input_transform(first);
-        if projections[1..]
-            .iter()
-            .any(|(w, _, _)| w.in_features != in_features || self.input_transform(w) != transform)
-        {
+        if projections[1..].iter().any(|(w, _, _)| {
+            w.weight.in_features != in_features || self.input_transform(&w.weight) != transform
+        }) {
             for &(weight, out, loras) in projections {
                 unsafe { self.forward(ops, stream, weight, x, out, tokens, loras)? };
             }
@@ -244,7 +272,8 @@ Projection weights, input and distinct outputs must remain valid until the strea
         }
 
         let mut max_rank = 0usize;
-        for &(w, _, loras) in projections {
+        for &(scaled, _, loras) in projections {
+            let w = &scaled.weight;
             if w.in_features == 0 || w.out_features == 0 {
                 return Err(KernelError::InvalidArgs(format!(
                     "zero linear dimension ({}x{})",
@@ -330,7 +359,8 @@ Projection weights, input and distinct outputs must remain valid until the strea
                     x_fp8.offset(elements).zero_async(pad, stream)?;
                 }
             }
-            for &(w, y, loras) in projections {
+            for &(scaled, y, loras) in projections {
+                let w = &scaled.weight;
                 let y = y.offset(start * w.out_features * 2);
                 unsafe {
                     let used_native = match (&nvfp4, transform) {
@@ -343,6 +373,17 @@ Projection weights, input and distinct outputs must remain valid until the strea
                     };
                     if !used_native {
                         self.matmul_base(ops, stream, w, x_eff, y, n)?;
+                    }
+                    if let Some(scales) = scaled.output_scales {
+                        ops.channel_scale_bf16(
+                            stream,
+                            y,
+                            scales,
+                            y,
+                            n as u32,
+                            w.out_features as u32,
+                            false,
+                        )?;
                     }
                     if let Some(branch) = svd_branch(w) {
                         self.apply_lora(stream, &branch, x_eff, y, n, in_features, w.out_features)?;
