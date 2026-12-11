@@ -2,7 +2,7 @@
 
 uv run --with numpy python scripts/pack_qwen4_w3_experts.py FP8_DIR DENSE_OR_IQ_DIR NEW_DIR --workers 4 --palette-version 2
 
-Requires Python 3.11+, NumPy and a native C++17 compiler (GCC or Clang).
+Requires Python 3.11+, NumPy and a Rust toolchain with Cargo.
 The ordinary NVFP4 source or an existing Ion IQ fork supplies the dense weights,
 head, MTP, tokenizer and configuration. Only routed target weights come from FP8.
 """
@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 from concurrent.futures import ProcessPoolExecutor
 
@@ -89,16 +90,28 @@ class Fp8Source:
         return weight
 
 
-def compile_encoder(folder, compiler, version=1):
-    exe = shutil.which(compiler)
-    if not exe:
-        raise ValueError(f"C++ compiler unavailable: {compiler}")
-    library = folder / ("fit.dll" if os.name == "nt" else "libfit.so")
-    args = [exe, "-std=c++17", "-O3", "-march=native", "-shared"]
-    args += ["-static"] if os.name == "nt" else ["-fPIC"]
-    source = "fit_v2.cpp" if version == 2 else "fit.cpp"
-    subprocess.run([*args, str(Path(__file__).parent / "w3tc" / source), "-o", str(library)], check=True)
+def build_encoder(folder):
+    scripts = Path(__file__).resolve().parent
+    target = scripts.parent / "target" / "w3tc"
+    subprocess.run(
+        ["cargo", "build", "--release", "--locked", "-p", "ion-w3tc",
+         "--manifest-path", str(scripts / "w3tc" / "Cargo.toml"), "--target-dir", str(target)],
+        cwd=scripts.parent,
+        check=True,
+    )
+    name = {"win32": "ion_w3tc.dll", "darwin": "libion_w3tc.dylib"}.get(sys.platform, "libion_w3tc.so")
+    library = folder / name
+    shutil.copyfile(target / "release" / name, library)
     return library
+
+
+def load_encoder_library(library, workers):
+    native = ctypes.CDLL(str(library))
+    configure = native.configure_encoder_threads
+    configure.argtypes = [ctypes.c_uint]
+    configure.restype = None
+    configure(workers)
+    return native
 
 
 def pack_fragments(codes, metadata):
@@ -117,10 +130,10 @@ def pack_fragments(codes, metadata):
 
 
 class Encoder:
-    def __init__(self, library):
-        self.library = ctypes.CDLL(str(library))
+    def __init__(self, library, version=1, workers=1):
+        self.library = load_encoder_library(library, workers)
         pointer = ctypes.c_void_p
-        self.fit = self.library.encode_w3_groups
+        self.fit = self.library.encode_w3_groups_v2 if version == 2 else self.library.encode_w3_groups
         self.fit.argtypes = [pointer, ctypes.c_uint, pointer, pointer, pointer]
         self.fit.restype = None
 
@@ -135,9 +148,9 @@ class Encoder:
         return encoded
 
 
-def init_worker(source, library):
+def init_worker(source, library, version, workers):
     global worker_source, worker_encoder
-    worker_source, worker_encoder = Fp8Source(source), Encoder(library)
+    worker_source, worker_encoder = Fp8Source(source), Encoder(library, version, workers)
 
 
 def convert_expert(item):
@@ -265,7 +278,7 @@ def configure_w3(config, version=1):
     return config
 
 
-def convert(fp8, dense, dest, workers, compiler, version=1):
+def convert(fp8, dense, dest, workers, version=1):
     if workers < 1 or dest.exists() or any(dest.is_relative_to(p) for p in (fp8, dense)):
         raise ValueError("Choose a positive worker count and a new directory outside both inputs")
     configs = [json.loads((p / "config.json").read_bytes()) for p in (fp8, dense)]
@@ -281,9 +294,9 @@ def convert(fp8, dense, dest, workers, compiler, version=1):
     with tempfile.TemporaryDirectory(dir=dest.parent, prefix=".ion-w3-") as tmp:
         stage = Path(tmp) / "checkpoint"
         stage.mkdir()
-        lib = compile_encoder(Path(tmp), compiler, version)
+        lib = build_encoder(Path(tmp))
         dense_bytes = prepare_dense(dense, stage, index["weight_map"])
-        with ProcessPoolExecutor(max_workers=workers, initializer=init_worker, initargs=(fp8, lib)) as pool:
+        with ProcessPoolExecutor(max_workers=workers, initializer=init_worker, initargs=(fp8, lib, version, workers)) as pool:
             size, digest = write_bank(stage, pool, workers, version=version)
         for layer in range(LAYERS):
             for gate_up in (True, False):
@@ -324,6 +337,5 @@ if __name__ == "__main__":
     parser.add_argument("destination", type=Path)
     parser.add_argument("--palette-version", type=int, choices=(1, 2), default=1, help="routed W3 codebook version (default: 1)")
     parser.add_argument("--workers", type=int, default=4)
-    parser.add_argument("--cxx", default=os.environ.get("CXX", "g++"), help="native GCC/Clang C++ compiler")
     args = parser.parse_args()
-    convert(args.fp8.resolve(), args.dense.resolve(), args.destination.resolve(), args.workers, args.cxx, args.palette_version)
+    convert(args.fp8.resolve(), args.dense.resolve(), args.destination.resolve(), args.workers, args.palette_version)

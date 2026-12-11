@@ -18,7 +18,6 @@ import mmap
 import os
 from pathlib import Path
 import shutil
-import subprocess
 import tempfile
 from concurrent.futures import ProcessPoolExecutor
 
@@ -34,7 +33,9 @@ from pack_qwen4_w3_experts import (
     INTERMEDIATE,
     LAYERS,
     PROJECTION_BYTES as W3_PROJ_BYTES,
+    build_encoder,
     indexed_file,
+    load_encoder_library,
     prepare_dense,
     tensor_name,
 )
@@ -158,17 +159,6 @@ def load_layer_hc_channel_weights(w3_dir):
     return out
 
 
-def compile_w2_encoder(folder, compiler):
-    exe = shutil.which(compiler)
-    if not exe:
-        raise ValueError(f"C++ compiler unavailable: {compiler}")
-    library = folder / ("fit_w2.dll" if os.name == "nt" else "libfit_w2.so")
-    args = [exe, "-std=c++17", "-O3", "-march=native", "-shared"]
-    args += ["-static"] if os.name == "nt" else ["-fPIC"]
-    subprocess.run([*args, str(Path(__file__).parent / "w3tc" / "fit_w2.cpp"), "-o", str(library)], check=True)
-    return library
-
-
 def pack_w2_fragments(codes, metadata):
     rows, width = codes.shape
     tiles = codes.reshape(rows // 16, 16, width // 64, 64).transpose(0, 2, 1, 3)
@@ -186,8 +176,8 @@ def pack_w2_fragments(codes, metadata):
 
 
 class W2Encoder:
-    def __init__(self, library):
-        self.library = ctypes.CDLL(str(library))
+    def __init__(self, library, workers=1):
+        self.library = load_encoder_library(library, workers)
         pointer = ctypes.c_void_p
         self.fit = self.library.encode_w2_groups
         self.fit.argtypes = [pointer, ctypes.c_uint, pointer, pointer, pointer]
@@ -219,10 +209,10 @@ class W2Encoder:
         return encoded
 
 
-def init_worker(fp8_dir, library, hc_weights, weighted):
+def init_worker(fp8_dir, library, hc_weights, weighted, workers):
     global worker_fp8, worker_enc, worker_hc, worker_weighted
     worker_fp8 = Fp8Source(fp8_dir)
-    worker_enc = W2Encoder(library)
+    worker_enc = W2Encoder(library, workers)
     worker_hc = hc_weights
     worker_weighted = weighted
 
@@ -284,7 +274,6 @@ def convert(
     w3_layers,
     down_w3,
     workers,
-    compiler,
     rco_budget_gib=None,
     rco_ref=None,
     weighted=False,
@@ -352,7 +341,7 @@ def convert(
     with tempfile.TemporaryDirectory(dir=dest_dir.parent, prefix=".ion-w2mix-") as tmp:
         stage = Path(tmp) / "checkpoint"
         stage.mkdir()
-        lib = compile_w2_encoder(Path(tmp), compiler)
+        lib = build_encoder(Path(tmp))
         dense_bytes = prepare_dense(w3_dir, stage, index["weight_map"])
         w3_reader = W3BankReader(w3_dir)
         shard_path = stage / MIXED_SHARD
@@ -364,7 +353,7 @@ def convert(
                 with ProcessPoolExecutor(
                     max_workers=workers,
                     initializer=init_worker,
-                    initargs=(fp8_dir, lib, hc_weights, weighted),
+                    initargs=(fp8_dir, lib, hc_weights, weighted, workers),
                 ) as pool:
                     for l in range(LAYERS):
                         gu_w2 = layer_formats[l]["gate_up"] == W2_FORMAT
@@ -456,7 +445,6 @@ def main():
         help="Use analytic hc_norm / gate-up norm channel weighting during W2 fitting",
     )
     p.add_argument("--workers", type=int, default=max(1, min(12, os.cpu_count() or 4)))
-    p.add_argument("--compiler", default="g++")
     a = p.parse_args()
     w3_layers = [int(x) for x in a.w3_layers.split(",") if x.strip()]
     convert(
@@ -466,7 +454,6 @@ def main():
         w3_layers,
         a.down_w3,
         a.workers,
-        a.compiler,
         rco_budget_gib=a.rco_budget_gib,
         rco_ref=a.rco_reference,
         weighted=a.weighted,

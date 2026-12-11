@@ -11,6 +11,11 @@ Downloads:
      - Qwen3-VL-32B NVFP4-AWQ encoder, Video VAE FP16, Audio VAE FP32, and
        4-step Turbo LoRA from Comfy-Org/MiniMax-H3
      - Configs & tokenizer from MiniMaxAI/MiniMax-H3
+  3. Z:/models/ideogram-4.6-dev/ion-bf16/
+     - Converted BF16 transformer from AcademiaSD/Ideogram4.6_weights
+     - Ideogram transformer config from AcademiaSD's mirror of the official config
+     - Qwen3-VL-8B INT8 ConvRot encoder, config & tokenizer from the Qwen-Image-2.1 sources
+     - BF16 VAE and config from unsloth/FLUX.2-klein-base-9B
 
 Uses `curl.exe -C -` for fast, resumable downloads with zero extra Python deps.
 """
@@ -162,6 +167,33 @@ FLUX2_KLEIN_9B_FILES: list[tuple[str, str, str]] = [
     ("unsloth/FLUX.2-klein-base-9B", "tokenizer/special_tokens_map.json", "tokenizer/special_tokens_map.json"),
     ("unsloth/FLUX.2-klein-base-9B", "tokenizer/vocab.json", "tokenizer/vocab.json"),
     ("unsloth/FLUX.2-klein-base-9B", "tokenizer/merges.txt", "tokenizer/merges.txt"),
+]
+
+IDEOGRAM_46_CONVERTED_REPO = "AcademiaSD/Ideogram4.6_weights"
+IDEOGRAM_46_TRANSFORMER = "Ideogram-4.6-dev_transformer_bf16.safetensors"
+IDEOGRAM_46_FILES: list[tuple[str, str, str]] = [
+    (IDEOGRAM_46_CONVERTED_REPO, IDEOGRAM_46_TRANSFORMER, f"transformer/{IDEOGRAM_46_TRANSFORMER}"),
+    (IDEOGRAM_46_CONVERTED_REPO, "LICENSE-IDEOGRAM-4-6-NON-COMMERCIAL", "LICENSE-IDEOGRAM-4-6-NON-COMMERCIAL"),
+    (IDEOGRAM_46_CONVERTED_REPO, "NOTICE", "NOTICE"),
+    (
+        "AcademiaSD/Ideogram-4.6-dev-NF4-for-LoRA-Training",
+        "transformer/config.json",
+        "transformer/config.json",
+    ),
+    (
+        "Comfy-Org/Qwen-Image-2.1",
+        "text_encoders/qwen3vl_8b_int8_convrot.safetensors",
+        "text_encoder/qwen3vl_8b_int8_convrot.safetensors",
+    ),
+    ("Qwen/Qwen-Image-2.1", "text_encoder/config.json", "text_encoder/config.json"),
+    ("Qwen/Qwen-Image-2.1", "processor/tokenizer.json", "processor/tokenizer.json"),
+    ("Qwen/Qwen-Image-2.1", "processor/tokenizer_config.json", "processor/tokenizer_config.json"),
+    ("unsloth/FLUX.2-klein-base-9B", "vae/config.json", "vae/config.json"),
+    (
+        "unsloth/FLUX.2-klein-base-9B",
+        "vae/diffusion_pytorch_model.safetensors",
+        "vae/diffusion_pytorch_model.safetensors",
+    ),
 ]
 
 
@@ -345,6 +377,64 @@ def write_flux2_klein_manifest(root: Path) -> None:
     tmp.replace(root / "ion_pipeline.json")
 
 
+def convert_ideogram_transformer_config(root: Path) -> None:
+    path = root / "transformer/config.json"
+    config = json.loads(path.read_text(encoding="utf-8"))
+    if config["_class_name"] == "Ideogram4_6Transformer":
+        return
+    config["_class_name"] = "Ideogram4_6Transformer"
+    config["num_heads"] = config.pop("num_attention_heads")
+    config["emb_dim"] = config["num_heads"] * config.pop("attention_head_dim")
+    config["adanln_dim"] = config.pop("adaln_dim")
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def write_ideogram_manifest(root: Path) -> None:
+    manifest = {
+        "schema_version": 1,
+        "id": "ideogram-4.6-dev/ion-bf16",
+        "kind": "image",
+        "family": "ideogram46",
+        "capabilities": ["text_to_image", "image_edit"],
+        "defaults": {
+            "width": 1024,
+            "height": 1024,
+            "steps": 12,
+            "guidance_scale": 1.0,
+        },
+        "components": {
+            "transformer": {
+                "architecture": "Ideogram4_6Transformer",
+                "config": "transformer/config.json",
+                "weights": [f"transformer/{IDEOGRAM_46_TRANSFORMER}"],
+                "quant": "bf16",
+            },
+            "text_encoder": {
+                "architecture": "Qwen3VLForConditionalGeneration",
+                "config": "text_encoder/config.json",
+                "weights": ["text_encoder/qwen3vl_8b_int8_convrot.safetensors"],
+                "quant": "int8_convrot",
+            },
+            "vae": {
+                "architecture": "AutoencoderKLFlux2",
+                "config": "vae/config.json",
+                "weights": ["vae/diffusion_pytorch_model.safetensors"],
+                "quant": "bf16",
+            },
+            "tokenizer": {
+                "path": "processor/tokenizer.json",
+                "config": "processor/tokenizer_config.json",
+            },
+        },
+        "loras": [],
+    }
+    tmp = root / "ion_pipeline.json.tmp"
+    tmp.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(root / "ion_pipeline.json")
+
+
 def download_file(url: str, dst: Path, quiet_progress: bool = False) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     part = dst.with_suffix(dst.suffix + ".part")
@@ -395,7 +485,7 @@ def main() -> int:
     parser.add_argument("--root", type=Path, default=Path("Z:/models"))
     parser.add_argument(
         "--only",
-        choices=["all", "qwen-image-2.1", "minimax-h3", "flux2-klein-base-9b"],
+        choices=["all", "qwen-image-2.1", "minimax-h3", "flux2-klein-base-9b", "ideogram-4.6-dev"],
         default="all",
     )
     parser.add_argument("--jobs", type=int, default=4, help="Concurrent file downloads")
@@ -415,6 +505,12 @@ def main() -> int:
         flux_dir = args.root / "flux2-klein-base-9b" / "ion-bf16"
         download_batch(FLUX2_KLEIN_9B_FILES, flux_dir, args.jobs)
         write_flux2_klein_manifest(flux_dir)
+
+    if args.only in ("all", "ideogram-4.6-dev"):
+        ideogram_dir = args.root / "ideogram-4.6-dev" / "ion-bf16"
+        download_batch(IDEOGRAM_46_FILES, ideogram_dir, args.jobs)
+        convert_ideogram_transformer_config(ideogram_dir)
+        write_ideogram_manifest(ideogram_dir)
 
     print("All requested downloads complete.", flush=True)
     return 0
