@@ -26,7 +26,7 @@ use ion_model::{ModelCapability, ModelKind};
 
 use crate::client::{
     CompletedMediaJob, ImageJobParams, JobProgressUpdate, ServedModel, ServedStatus, StudioClient,
-    VideoJobParams,
+    TextRuntimeConfig, VideoJobParams,
 };
 use crate::draft::ModeDraft;
 use crate::media::{AudioPlayer, DecodedVideoFrame, decode_avi_frames, extract_wav_waveform};
@@ -208,8 +208,7 @@ impl IonStudioApp {
         let negative_input = cx.new(|cx| {
             TextInput::new(
                 TextInputConfig {
-                    placeholder: "Things to avoid"
-                        .into(),
+                    placeholder: "Things to avoid".into(),
                     multiline: true,
                     numeric_only: false,
                     monospace: false,
@@ -440,6 +439,47 @@ impl IonStudioApp {
 
     fn selected_model(&self) -> Option<&ServedModel> {
         self.models.iter().find(|m| m.id == self.selected_model_id)
+    }
+
+    fn text_runtime_config(&self) -> Option<TextRuntimeConfig> {
+        if self.selected_kind != ModelKind::Text {
+            return None;
+        }
+        let d = self.drafts.get(&ModelKind::Text)?;
+        Some(TextRuntimeConfig {
+            context: Some(d.context_tokens),
+            speculate: Some(d.speculate),
+            preload_ple: Some(d.preload_ple),
+        })
+    }
+
+    pub(super) fn text_engine_dirty(&self) -> bool {
+        if self.selected_kind != ModelKind::Text || !self.is_selected_loaded() {
+            return false;
+        }
+        let Some(d) = self.drafts.get(&ModelKind::Text) else {
+            return false;
+        };
+        let live_spec = self.status.speculation_depth > 0;
+        self.status.max_context != d.context_tokens
+            || live_spec != d.speculate
+            || self.status.preload_ple != d.preload_ple
+    }
+
+    fn sync_text_engine_from_status(&mut self, force: bool) {
+        if self.status.model_kind != Some(ModelKind::Text) {
+            return;
+        }
+        if let Some(d) = self.drafts.get_mut(&ModelKind::Text)
+            && (force || !d.text_engine_synced)
+        {
+            if self.status.max_context > 0 {
+                d.context_tokens = self.status.max_context;
+            }
+            d.speculate = self.status.speculation_depth > 0;
+            d.preload_ple = self.status.preload_ple;
+            d.text_engine_synced = true;
+        }
     }
 
     fn is_selected_loaded(&self) -> bool {
@@ -744,6 +784,7 @@ impl IonStudioApp {
                 }
                 self.models = models;
                 self.status = status;
+                self.sync_text_engine_from_status(false);
 
                 // Initialize UI selection ONCE on first connect (or if the selected ID vanished).
                 // Never override the user's current UI selection on background status refreshes!
@@ -794,6 +835,7 @@ impl IonStudioApp {
                     m.active = !status.model_id.is_empty() && m.id == status.model_id;
                 }
                 self.status = status;
+                self.sync_text_engine_from_status(true);
             }
             BgUpdate::JobStarted(job_id) => {
                 self.active_job_id = Some(job_id);
@@ -943,8 +985,7 @@ impl IonStudioApp {
                 self.audio_player.stop();
                 self.audio_playhead = None;
                 if is_video_clip && let Some(wav) = wav_bytes {
-                    self.audio_player
-                        .play(item_id, wav, audio_duration_secs);
+                    self.audio_player.play(item_id, wav, audio_duration_secs);
                 }
                 self.spawn_refresh();
             }
@@ -1091,14 +1132,19 @@ impl IonStudioApp {
         });
     }
 
-    /// Optional explicit preload when user clicks "Load now" in the dropdown/sidebar.
-    fn load_selected_now(&mut self, cx: &mut Context<Self>) {
+    /// Optional explicit preload when user clicks "Load now" or "Apply & reload".
+    pub(super) fn load_selected_now(&mut self, cx: &mut Context<Self>) {
         self.show_model_menu = false;
-        if self.running || self.switching || self.selected_model_id.is_empty() || self.is_selected_loaded() {
+        if self.running
+            || self.switching
+            || self.selected_model_id.is_empty()
+            || (self.is_selected_loaded() && !self.text_engine_dirty())
+        {
             cx.notify();
             return;
         }
         let model_id = self.selected_model_id.clone();
+        let runtime_cfg = self.text_runtime_config();
         self.sync_generation = self.sync_generation.wrapping_add(1);
         let generation = self.sync_generation;
         self.switching = true;
@@ -1123,7 +1169,7 @@ impl IonStudioApp {
         let client = self.client.clone();
         let inbox = Arc::clone(&self.inbox);
         std::thread::spawn(move || {
-            let msg = match client.select_model(&model_id) {
+            let msg = match client.select_model(&model_id, runtime_cfg) {
                 Ok(status) => BgUpdate::ResidencyChanged {
                     generation,
                     status,
@@ -1201,7 +1247,9 @@ impl IonStudioApp {
     }
 
     fn attach_image_dialog(&mut self, cx: &mut Context<Self>) {
-        let max_att = self.selected_model().map_or(0, ServedModel::max_attachments);
+        let max_att = self
+            .selected_model()
+            .map_or(0, ServedModel::max_attachments);
         if self.draft().attached.len() >= max_att {
             self.error_banner = Some(format!(
                 "At most {max_att} attached images are supported for this model"
@@ -1272,7 +1320,9 @@ impl IonStudioApp {
     }
 
     fn use_selected_as_input(&mut self, cx: &mut Context<Self>) {
-        let max_att = self.selected_model().map_or(0, ServedModel::max_attachments);
+        let max_att = self
+            .selected_model()
+            .map_or(0, ServedModel::max_attachments);
         if self.draft().attached.len() >= max_att {
             self.error_banner = Some(format!(
                 "At most {max_att} attached images are supported for this model"
@@ -1360,7 +1410,8 @@ impl IonStudioApp {
         };
         let seed_str = seed.to_string();
         self.draft_mut().seed_text = seed_str.clone();
-        self.seed_input.update(cx, |ti, cx| ti.set_text(seed_str, cx));
+        self.seed_input
+            .update(cx, |ti, cx| ti.set_text(seed_str, cx));
         self.set_toast(format!("Seed set to {seed}"));
         cx.notify();
     }
@@ -1462,7 +1513,10 @@ impl IonStudioApp {
         self.run_has_inputs = !d.attached.is_empty();
         self.run_has_audio = kind == ModelKind::Video && d.audio && has_audio_cap;
         self.run_dims_label = match kind {
-            ModelKind::Image => format!("{}x{}  {}s  CFG {:.1}", d.width, d.height, d.steps, d.guidance),
+            ModelKind::Image => format!(
+                "{}x{}  {}s  CFG {:.1}",
+                d.width, d.height, d.steps, d.guidance
+            ),
             ModelKind::Video => format!(
                 "{}x{}  {}f @ {}fps  {}s  CFG {:.1}",
                 d.width, d.height, d.frames, d.fps, d.steps, d.guidance
@@ -1529,14 +1583,25 @@ impl IonStudioApp {
                     .collect();
                 let max_tokens = d.max_tokens;
                 let temperature = d.temperature;
+                let reasoning_effort = d.reasoning_effort;
+                let runtime_cfg = self.text_runtime_config();
+                let need_select = !self.is_selected_loaded() || self.text_engine_dirty();
                 std::thread::spawn(move || {
-                    let t0 = Instant::now();
                     let inbox_delta = Arc::clone(&inbox);
+                    if need_select && let Err(e) = client.select_model(&model_id, runtime_cfg) {
+                        inbox
+                            .lock()
+                            .unwrap()
+                            .push(BgUpdate::JobError(format!("Model load failed: {e}")));
+                        return;
+                    }
+                    let t0 = Instant::now();
                     let res = client.stream_chat(
                         &model_id,
                         &history,
                         max_tokens,
                         temperature,
+                        Some(reasoning_effort),
                         &cancel,
                         move |piece| {
                             inbox_delta
@@ -1738,18 +1803,15 @@ impl IonStudioApp {
                 }
                 cx.notify();
             }
-            "space" if scrubbing =>
-            {
+            "space" if scrubbing => {
                 self.toggle_video_play(cx);
                 cx.stop_propagation();
             }
-            "left" if scrubbing =>
-            {
+            "left" if scrubbing => {
                 self.step_video_frame(-1, cx);
                 cx.stop_propagation();
             }
-            "right" if scrubbing =>
-            {
+            "right" if scrubbing => {
                 self.step_video_frame(1, cx);
                 cx.stop_propagation();
             }

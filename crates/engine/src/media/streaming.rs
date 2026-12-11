@@ -75,11 +75,13 @@ impl StagingSlot {
     /// returns the matching destination VRAM pointer once committed.
     pub fn stage_bytes(&mut self, bytes: &[u8]) -> Result<DevicePtr> {
         let offset = self.used.next_multiple_of(256);
-        let end = offset.checked_add(bytes.len()).ok_or(EngineError::DoesNotFit {
-            what: "async staging slot",
-            needed: u64::MAX,
-            available: self.capacity as u64,
-        })?;
+        let end = offset
+            .checked_add(bytes.len())
+            .ok_or(EngineError::DoesNotFit {
+                what: "async staging slot",
+                needed: u64::MAX,
+                available: self.capacity as u64,
+            })?;
         if end > self.capacity {
             return Err(EngineError::DoesNotFit {
                 what: "async staging slot",
@@ -115,7 +117,11 @@ impl StagingSlot {
         if weights.tensor(key).is_none() {
             return Ok(None);
         }
-        Ok(Some(self.stage_bf16_vec_checked(weights, key, expected_len)?))
+        Ok(Some(self.stage_bf16_vec_checked(
+            weights,
+            key,
+            expected_len,
+        )?))
     }
 
     pub fn stage_linear_checked(
@@ -156,7 +162,10 @@ impl DoubleBufferedStaging {
     pub fn new(slot_capacity: usize) -> Result<Self> {
         Ok(Self {
             copy_stream: Stream::new()?,
-            slots: [StagingSlot::new(slot_capacity)?, StagingSlot::new(slot_capacity)?],
+            slots: [
+                StagingSlot::new(slot_capacity)?,
+                StagingSlot::new(slot_capacity)?,
+            ],
         })
     }
 
@@ -414,14 +423,13 @@ fn load_linear_into_sink<S: WeightSink>(
     let scheme = tensor_quant_scheme(weights, prefix);
     let out_features = w_info.shape[0] as usize;
     let in_features = match scheme {
-        QuantScheme::Nvfp4SvdQuant { .. } | QuantScheme::Nvfp4Awq { .. } => {
-            (w_info.shape[1] as usize)
-                .checked_mul(2)
-                .ok_or_else(|| EngineError::InvalidWeight {
-                    name: w_key.clone(),
-                    detail: "NVFP4 in_features overflow".into(),
-                })?
-        }
+        QuantScheme::Nvfp4SvdQuant { .. } | QuantScheme::Nvfp4Awq { .. } => (w_info.shape[1]
+            as usize)
+            .checked_mul(2)
+            .ok_or_else(|| EngineError::InvalidWeight {
+                name: w_key.clone(),
+                detail: "NVFP4 in_features overflow".into(),
+            })?,
         _ => w_info.shape[1] as usize,
     };
     if out_features == 0 || in_features == 0 {
@@ -470,7 +478,9 @@ fn validate_weight_tensor(
             if *convrot_group_size == Some(256) && in_features % 256 != 0 {
                 return Err(EngineError::InvalidWeight {
                     name: key.to_owned(),
-                    detail: format!("convrot_256 requires in_features % 256 == 0, got {in_features}"),
+                    detail: format!(
+                        "convrot_256 requires in_features % 256 == 0, got {in_features}"
+                    ),
                 });
             }
             if let Some(g) = convrot_group_size
@@ -483,7 +493,8 @@ fn validate_weight_tensor(
             }
             (Dtype::I8, out_features.checked_mul(in_features))
         }
-        QuantScheme::Nvfp4SvdQuant { block_size, .. } | QuantScheme::Nvfp4Awq { block_size, .. } => {
+        QuantScheme::Nvfp4SvdQuant { block_size, .. }
+        | QuantScheme::Nvfp4Awq { block_size, .. } => {
             if *block_size != 16 {
                 return Err(EngineError::InvalidWeight {
                     name: key.to_owned(),
@@ -501,11 +512,15 @@ fn validate_weight_tensor(
         QuantScheme::Bf16 | QuantScheme::Fp16 | QuantScheme::Fp32 => match info.dtype {
             Dtype::Bf16 | Dtype::F16 => (
                 info.dtype.clone(),
-                out_features.checked_mul(in_features).and_then(|n| n.checked_mul(2)),
+                out_features
+                    .checked_mul(in_features)
+                    .and_then(|n| n.checked_mul(2)),
             ),
             Dtype::F32 => (
                 Dtype::F32,
-                out_features.checked_mul(in_features).and_then(|n| n.checked_mul(4)),
+                out_features
+                    .checked_mul(in_features)
+                    .and_then(|n| n.checked_mul(4)),
             ),
             ref other => {
                 return Err(EngineError::InvalidWeight {
@@ -524,7 +539,10 @@ fn validate_weight_tensor(
     if info.dtype != expected_dtype {
         return Err(EngineError::InvalidWeight {
             name: key.to_owned(),
-            detail: format!("expected dtype {expected_dtype:?} for {scheme:?}, got {:?}", info.dtype),
+            detail: format!(
+                "expected dtype {expected_dtype:?} for {scheme:?}, got {:?}",
+                info.dtype
+            ),
         });
     }
     let expected = expected_bytes.ok_or_else(|| EngineError::InvalidWeight {
@@ -562,7 +580,11 @@ fn load_optional_bias<S: WeightSink>(
             if bytes.len() != out_features * 2 {
                 return Err(EngineError::InvalidWeight {
                     name: key,
-                    detail: format!("BF16 bias byte length {} != {}", bytes.len(), out_features * 2),
+                    detail: format!(
+                        "BF16 bias byte length {} != {}",
+                        bytes.len(),
+                        out_features * 2
+                    ),
                 });
             }
             Ok((Some(sink.upload(bytes)?), None))
@@ -571,7 +593,11 @@ fn load_optional_bias<S: WeightSink>(
             if bytes.len() != out_features * 4 {
                 return Err(EngineError::InvalidWeight {
                     name: key,
-                    detail: format!("F32 bias byte length {} != {}", bytes.len(), out_features * 4),
+                    detail: format!(
+                        "F32 bias byte length {} != {}",
+                        bytes.len(),
+                        out_features * 4
+                    ),
                 });
             }
             Ok((None, Some(sink.upload(bytes)?)))
@@ -580,7 +606,11 @@ fn load_optional_bias<S: WeightSink>(
             if bytes.len() != out_features * 2 {
                 return Err(EngineError::InvalidWeight {
                     name: key,
-                    detail: format!("F16 bias byte length {} != {}", bytes.len(), out_features * 2),
+                    detail: format!(
+                        "F16 bias byte length {} != {}",
+                        bytes.len(),
+                        out_features * 2
+                    ),
                 });
             }
             let f32_vals = fp16_bytes_to_f32(bytes);
@@ -698,11 +728,17 @@ fn load_nvfp4_encoding<S: WeightSink>(
 
     // Sfumato NVFP4 `smooth_scale` divides input (`x / smooth_scale`, `invert = true`);
     // ComfyUI AWQ `pre_quant_scale` multiplies input (`x * pre_quant_scale`, `invert = false`).
-    let input_scale = if let Some((info, bytes)) = weights.tensor(&format!("{prefix}.smooth_scale")) {
+    let input_scale = if let Some((info, bytes)) = weights.tensor(&format!("{prefix}.smooth_scale"))
+    {
         validate_bf16_vec(&format!("{prefix}.smooth_scale"), info, bytes, in_features)?;
         Some((sink.upload(bytes)?, true))
     } else if let Some((info, bytes)) = weights.tensor(&format!("{prefix}.pre_quant_scale")) {
-        validate_bf16_vec(&format!("{prefix}.pre_quant_scale"), info, bytes, in_features)?;
+        validate_bf16_vec(
+            &format!("{prefix}.pre_quant_scale"),
+            info,
+            bytes,
+            in_features,
+        )?;
         Some((sink.upload(bytes)?, false))
     } else {
         None
@@ -765,7 +801,10 @@ fn load_svd_branch<S: WeightSink>(
     if d_info.shape.len() != 2 || u_info.shape.len() != 2 {
         return Err(EngineError::InvalidWeight {
             name: down_key,
-            detail: format!("SVDQuant branch must be 2D, got {:?} / {:?}", d_info.shape, u_info.shape),
+            detail: format!(
+                "SVDQuant branch must be 2D, got {:?} / {:?}",
+                d_info.shape, u_info.shape
+            ),
         });
     }
     let rank = d_info.shape[0] as usize;
@@ -818,7 +857,10 @@ fn unswizzle_comfy_nvfp4_scales(
     if src.len() < required {
         return Err(EngineError::InvalidWeight {
             name: key.to_owned(),
-            detail: format!("ComfyUI NVFP4 swizzled scales {} bytes < required {required}", src.len()),
+            detail: format!(
+                "ComfyUI NVFP4 swizzled scales {} bytes < required {required}",
+                src.len()
+            ),
         });
     }
     let mut dst = vec![0u8; out_features * scale_cols];
@@ -915,10 +957,12 @@ fn validate_bf16_vec_tensor<'a>(
     let (info, bytes) = weights
         .tensor(key)
         .ok_or_else(|| EngineError::MissingWeight(key.to_owned()))?;
-    let expected_bytes = expected_len.checked_mul(2).ok_or_else(|| EngineError::InvalidWeight {
-        name: key.to_owned(),
-        detail: "BF16 vector byte size overflow".into(),
-    })?;
+    let expected_bytes = expected_len
+        .checked_mul(2)
+        .ok_or_else(|| EngineError::InvalidWeight {
+            name: key.to_owned(),
+            detail: "BF16 vector byte size overflow".into(),
+        })?;
     if info.dtype != Dtype::Bf16 || bytes.len() != expected_bytes {
         return Err(EngineError::InvalidWeight {
             name: key.to_owned(),

@@ -36,11 +36,16 @@ pub struct SpeculativeStats {
     pub emitted_tokens: u64,
 }
 
-/// A draft source can return linear tokens, sparse conditional distributions, or a dynamic tree.
+/// A draft source can return linear tokens, sparse conditional distributions, a dynamic tree,
+/// or a zero-sync fused DFlash2 tree request handled directly on the runtime stream.
 pub enum DraftBlock {
     Tokens(Vec<DraftToken>),
     Sparse(Vec<SparseProposal>),
     Tree(DraftTree),
+    FusedDflashTree {
+        sam_tokens: Vec<u32>,
+        tree_temp: f32,
+    },
 }
 
 impl SpeculativeStats {
@@ -289,6 +294,28 @@ impl DecodeStrategy for SpeculativeMtpDecode {
             DraftBlock::Tokens(Vec::new())
         };
 
+        if let DraftBlock::FusedDflashTree {
+            sam_tokens,
+            tree_temp,
+        } = drafts
+        {
+            let (max_depth, committed_tokens, emitted) = self
+                .runtime
+                .draft_and_verify_dflash_tree(id, last_token, &sam_tokens, tree_temp, &sampling)?;
+            let accepted = committed_tokens.len().saturating_sub(1);
+            self.draft_source.on_commit(id, &committed_tokens)?;
+            if let Some(seq) = self.sequences.get_mut(&id) {
+                seq.last_token = emitted.last().copied();
+                seq.generated += emitted.len() as u32;
+            }
+            self.stats.steps += 1;
+            self.stats.drafted_tokens += max_depth as u64;
+            self.stats.accepted_tokens += accepted as u64;
+            self.stats.emitted_tokens += emitted.len() as u64;
+            tokens.push((id, emitted));
+            return Ok(StepOutput { tokens });
+        }
+
         if let DraftBlock::Tree(tree) = drafts {
             let max_depth = tree.depths.iter().copied().max().unwrap_or(0) as usize;
             let (committed_tokens, emitted) = self.runtime.verify_tree(id, &tree, &sampling)?;
@@ -310,7 +337,9 @@ impl DecodeStrategy for SpeculativeMtpDecode {
         match &drafts {
             DraftBlock::Tokens(rows) => verify_tokens.extend(rows.iter().map(|d| d.token)),
             DraftBlock::Sparse(rows) => verify_tokens.extend(rows.iter().map(|d| d.token)),
-            DraftBlock::Tree(_) => unreachable!("handled above"),
+            DraftBlock::Tree(_) | DraftBlock::FusedDflashTree { .. } => {
+                unreachable!("handled above")
+            }
         }
         let m = verify_tokens.len() - 1;
         if m == 0 {
@@ -330,7 +359,9 @@ impl DecodeStrategy for SpeculativeMtpDecode {
 
         let greedy = sampling.temperature <= 0.0 || sampling.top_k == 1;
         let (accepted, emitted) = match drafts {
-            DraftBlock::Tree(_) => unreachable!("handled above"),
+            DraftBlock::Tree(_) | DraftBlock::FusedDflashTree { .. } => {
+                unreachable!("handled above")
+            }
             DraftBlock::Sparse(rows) => self
                 .runtime
                 .verify_sparse_proposals(id, last_token, &rows, &sampling)?,

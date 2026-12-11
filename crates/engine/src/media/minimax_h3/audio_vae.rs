@@ -113,7 +113,19 @@ impl MiniMaxH3AudioVae {
         ch = 2048;
 
         // decoder.conv_pre: 2048 -> 1024 (k=7, pad=3)
-        let next = self.conv1d(ops, stream, &x, "decoder.conv_pre", ch, 1024, len, 7, 1, 3, 1)?;
+        let next = self.conv1d(
+            ops,
+            stream,
+            &x,
+            "decoder.conv_pre",
+            ch,
+            1024,
+            len,
+            7,
+            1,
+            3,
+            1,
+        )?;
         retired.push(x);
         x = next;
         ch = 1024;
@@ -153,7 +165,13 @@ impl MiniMaxH3AudioVae {
                 let rb_out =
                     self.run_resblock(ops, stream, &x, rb_idx, ch, len, rk, &mut retired)?;
                 unsafe {
-                    ops.scale_add_f32(stream, rb_out.ptr(), sum_gpu.ptr(), 1.0 / 3.0, elems as u64)?;
+                    ops.scale_add_f32(
+                        stream,
+                        rb_out.ptr(),
+                        sum_gpu.ptr(),
+                        1.0 / 3.0,
+                        elems as u64,
+                    )?;
                 }
                 retired.push(rb_out);
             }
@@ -168,7 +186,19 @@ impl MiniMaxH3AudioVae {
         // decoder.activation_post + decoder.conv_post (8 -> 1, k=7, pad=3)
         let post = self.snake_beta(ops, stream, &x, "decoder.activation_post", ch, len)?;
         retired.push(x);
-        let out = self.conv1d(ops, stream, &post, "decoder.conv_post", ch, 1, len, 7, 1, 3, 1)?;
+        let out = self.conv1d(
+            ops,
+            stream,
+            &post,
+            "decoder.conv_post",
+            ch,
+            1,
+            len,
+            7,
+            1,
+            3,
+            1,
+        )?;
         retired.push(post);
         stream.synchronize()?;
         retired.clear();
@@ -255,7 +285,15 @@ impl MiniMaxH3AudioVae {
                     len as u32,
                 )?;
             } else {
-                ops.snake_beta_f32(stream, x.ptr(), a.ptr(), b.ptr(), out.ptr(), ch as u32, len as u32)?;
+                ops.snake_beta_f32(
+                    stream,
+                    x.ptr(),
+                    a.ptr(),
+                    b.ptr(),
+                    out.ptr(),
+                    ch as u32,
+                    len as u32,
+                )?;
             }
         }
         Ok(out)

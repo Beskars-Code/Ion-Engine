@@ -427,9 +427,7 @@ impl Flux2KleinPipeline {
 
             // Live `x0_hat = x_t - sigma * v` preview for Ion Studio progress stream.
             let preview_b64 = if on_progress.is_some()
-                && (step_idx == 0
-                    || (step_idx + 1) % 2 == 0
-                    || step_idx + 1 == schedule.steps())
+                && (step_idx == 0 || (step_idx + 1) % 2 == 0 || step_idx + 1 == schedule.steps())
             {
                 let x0_hat: Vec<f32> = latents_hwc
                     .iter()

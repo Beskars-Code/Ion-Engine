@@ -5,7 +5,8 @@
 //! layers fold history into fixed-size recurrent state matrices, so a prefix is
 //! reusable at chunk boundaries where a recurrent-state snapshot was saved.
 
-use std::collections::{BTreeMap, HashMap};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashMap};
 
 use crate::error::{EngineError, Result};
 use crate::scheduler::SequenceId;
@@ -84,7 +85,8 @@ struct PrefixNode {
 /// weighing recurrent snapshot bytes against unlocked KV pages.
 pub struct PagedHybridCache {
     blocks: Vec<BlockMeta>,
-    free_blocks: Vec<KvBlockId>,
+    /// Min-heap of free physical KV block IDs so low-index hot VRAM pages always allocate first.
+    free_blocks: BinaryHeap<Reverse<u32>>,
     free_snapshots: Vec<StateSnapshotId>,
     sequences: HashMap<SequenceId, SequenceAlloc>,
     /// Keyed by `(hash_chain, prefix_len)` with exact `token_ids` verification
@@ -110,7 +112,7 @@ impl PagedHybridCache {
     ) -> Self {
         let total = total_kv_blocks.max(1);
         let blocks = (0..total).map(|_| BlockMeta { refcount: 0 }).collect();
-        let free_blocks = (0..total).rev().map(|i| KvBlockId(i as u32)).collect();
+        let free_blocks: BinaryHeap<Reverse<u32>> = (0..total).map(|i| Reverse(i as u32)).collect();
         let free_snapshots = (0..max_snapshots)
             .rev()
             .map(|i| StateSnapshotId(i as u32))
@@ -180,7 +182,8 @@ impl PagedHybridCache {
         }
         let mut out = Vec::with_capacity(count);
         for _ in 0..count {
-            let id = self.free_blocks.pop().expect("checked length above");
+            let Reverse(raw) = self.free_blocks.pop().expect("checked length above");
+            let id = KvBlockId(raw);
             self.blocks[id.0 as usize].refcount = 1;
             out.push(id);
         }
@@ -192,7 +195,7 @@ impl PagedHybridCache {
         if meta.refcount > 0 {
             meta.refcount -= 1;
             if meta.refcount == 0 {
-                self.free_blocks.push(id);
+                self.free_blocks.push(Reverse(id.0));
             }
         }
     }

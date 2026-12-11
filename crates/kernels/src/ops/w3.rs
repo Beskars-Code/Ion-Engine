@@ -40,6 +40,16 @@ pub(super) struct W3Kernels {
     fp4: Option<Module>,
 }
 
+/// Pre-built compacted per-expert tiles (`len <= 16`) for M=16 W2/W3 verification.
+#[derive(Clone, Copy)]
+pub struct W3CompactTiles {
+    pub sorted_routes: DevicePtr,
+    pub tile_experts: DevicePtr,
+    pub tile_starts: DevicePtr,
+    pub tile_lens: DevicePtr,
+    pub tile_count: DevicePtr,
+}
+
 impl KernelOps {
     /// Load only when a W3 checkpoint has passed format and shape validation.
     pub fn enable_w3(&mut self, residual_verify: bool) -> Result<()> {
@@ -80,6 +90,7 @@ impl KernelOps {
         gate_data_ptrs: DevicePtr,
         gate_format_tag: u32,
         gate_splits: Option<DevicePtr>,
+        gate_bank_scales: Option<DevicePtr>,
         x_norm: DevicePtr,
         down: &MoeGroupedDownQuantArgs,
         sorted_routes: DevicePtr,
@@ -128,13 +139,46 @@ impl KernelOps {
         let shared_bytes = 16 * 128;
         let mut n_tok = tokens;
         let mut n_routes = routes as u32;
+        let gate_v3 = gate_format_tag == 68;
+        let down_v3 = down.format_tag == 68;
         unsafe {
-            kernels.function(c"ion_pack_a4r")?.launch(
-                stream,
-                launch(tokens, 1, 256, 0),
-                &mut pack_gate,
-            )?;
-            if gate_format_tag == 67 {
+            let pack_fn = if gate_v3 {
+                c"ion_pack_a4r_h2048"
+            } else {
+                c"ion_pack_a4r"
+            };
+            kernels
+                .function(pack_fn)?
+                .launch(stream, launch(tokens, 1, 256, 0), &mut pack_gate)?;
+            if gate_v3 {
+                let splits = gate_splits.ok_or(KernelError::InvalidW3(
+                    "neuron-split v3 gate_up requires expert splits table",
+                ))?;
+                let bank_scales = gate_bank_scales.ok_or(KernelError::InvalidW3(
+                    "neuron-split v3 gate_up requires bank scales table",
+                ))?;
+                let mut params = [
+                    (&raw const gate_data_ptrs.0).cast_mut().cast::<c_void>(),
+                    (&raw const splits.0).cast_mut().cast(),
+                    (&raw const bank_scales.0).cast_mut().cast(),
+                    (&raw const values.0).cast_mut().cast(),
+                    (&raw const scales.0).cast_mut().cast(),
+                    (&raw const row_scales.0).cast_mut().cast(),
+                    (&raw const sorted_routes.0).cast_mut().cast(),
+                    (&raw const tile_experts.0).cast_mut().cast(),
+                    (&raw const tile_starts.0).cast_mut().cast(),
+                    (&raw const tile_lens.0).cast_mut().cast(),
+                    (&raw const tile_count.0).cast_mut().cast(),
+                    (&raw const temp_proj.0).cast_mut().cast(),
+                    (&raw mut n_tok).cast::<c_void>(),
+                    (&raw mut n_routes).cast::<c_void>(),
+                ];
+                kernels.function(c"tc_gate_ns_v3_tiled")?.launch(
+                    stream,
+                    launch((2 * INTER) as u32 / 16, max_tiles, 128, shared_bytes),
+                    &mut params,
+                )?;
+            } else if gate_format_tag == 67 {
                 let splits = gate_splits.ok_or(KernelError::InvalidW3(
                     "neuron-split gate_up requires expert splits table",
                 ))?;
@@ -184,12 +228,47 @@ impl KernelOps {
                     &mut params,
                 )?;
             }
-            kernels.function(c"tc_swiglu_pack_a4r")?.launch(
+            let swiglu_fn = if down_v3 {
+                c"tc_swiglu_pack_a4r_h64"
+            } else {
+                c"tc_swiglu_pack_a4r"
+            };
+            kernels.function(swiglu_fn)?.launch(
                 stream,
                 launch(down_rows, 1, 256, 0),
                 &mut swiglu_pack,
             )?;
-            if down.format_tag == 67 {
+            if down_v3 {
+                let splits = down.expert_splits.ok_or(KernelError::InvalidW3(
+                    "neuron-split v3 down requires expert splits table",
+                ))?;
+                let bank_scales = down.expert_tensor_scales.ok_or(KernelError::InvalidW3(
+                    "neuron-split v3 down requires bank scales table",
+                ))?;
+                let mut params = [
+                    (&raw const down.expert_data_ptrs.0)
+                        .cast_mut()
+                        .cast::<c_void>(),
+                    (&raw const splits.0).cast_mut().cast(),
+                    (&raw const bank_scales.0).cast_mut().cast(),
+                    (&raw const values.0).cast_mut().cast(),
+                    (&raw const scales.0).cast_mut().cast(),
+                    (&raw const row_scales.0).cast_mut().cast(),
+                    (&raw const sorted_routes.0).cast_mut().cast(),
+                    (&raw const tile_experts.0).cast_mut().cast(),
+                    (&raw const tile_starts.0).cast_mut().cast(),
+                    (&raw const tile_lens.0).cast_mut().cast(),
+                    (&raw const tile_count.0).cast_mut().cast(),
+                    (&raw const temp_proj.0).cast_mut().cast(),
+                    (&raw mut n_tok).cast::<c_void>(),
+                    (&raw mut n_routes).cast::<c_void>(),
+                ];
+                kernels.function(c"tc_down_ns_v3_tiled")?.launch(
+                    stream,
+                    launch(HIDDEN as u32 / 16, max_tiles, 128, shared_bytes),
+                    &mut params,
+                )?;
+            } else if down.format_tag == 67 {
                 let splits = down.expert_splits.ok_or(KernelError::InvalidW3(
                     "neuron-split down requires expert splits table",
                 ))?;
@@ -265,8 +344,8 @@ impl KernelOps {
     ) -> Result<()> {
         if gate.tokens == 0
             || gate.tokens != down.tokens
-            || !matches!(gate.format_tag, 64..=67)
-            || !matches!(down.format_tag, 64..=67)
+            || !matches!(gate.format_tag, 64..=68)
+            || !matches!(down.format_tag, 64..=68)
             || [
                 (gate.hidden, gate.inter, gate.topk),
                 (down.hidden, down.inter, down.topk),
@@ -291,7 +370,7 @@ impl KernelOps {
         let temp = scratch.device_ptr();
         if let Some(module) = fast {
             unsafe {
-                project_residual_block(module, stream, &gate, &down, temp)?;
+                project_residual_block(module, stream, &gate, &down, temp, None)?;
                 self.finish_short_moe_down(stream, &down, temp)?;
             }
             return Ok(());
@@ -315,7 +394,37 @@ impl KernelOps {
             let ids = gate.topk_ids.offset(route * 4);
             let x = gate.x_norm.offset(start * HIDDEN * 2);
             unsafe {
-                if gate.format_tag == 67 {
+                if gate.format_tag == 68 {
+                    let splits = gate.expert_splits.ok_or(KernelError::InvalidW3(
+                        "neuron-split v3 gate_up requires expert splits table",
+                    ))?;
+                    let bank_scales = gate.expert_tensor_scales.ok_or(KernelError::InvalidW3(
+                        "neuron-split v3 gate_up requires bank scales table",
+                    ))?;
+                    // `temp` holds `rows * 8 * 2048 * 2` B and is unused until `down`;
+                    // place `x_rot` (`rows * 2048 * 2` B) at `temp` with zero extra scratch.
+                    pointers(
+                        &kernels.bf16,
+                        stream,
+                        c"ion_hadamard_2048_bf16",
+                        launch(rows, 1, 256, 0),
+                        [x, temp],
+                    )?;
+                    pointers(
+                        &kernels.bf16,
+                        stream,
+                        c"wns_v3_gate16",
+                        launch(INTER as u32 / 4, rows * 8, 128, 0),
+                        [
+                            gate.expert_data_ptrs,
+                            splits,
+                            bank_scales,
+                            ids,
+                            temp,
+                            gate.exp_act,
+                        ],
+                    )?;
+                } else if gate.format_tag == 67 {
                     let splits = gate.expert_splits.ok_or(KernelError::InvalidW3(
                         "neuron-split gate_up requires expert splits table",
                     ))?;
@@ -335,7 +444,35 @@ impl KernelOps {
                         [gate.expert_data_ptrs, ids, x, gate.exp_act],
                     )?;
                 }
-                if down.format_tag == 67 {
+                if down.format_tag == 68 {
+                    let splits = down.expert_splits.ok_or(KernelError::InvalidW3(
+                        "neuron-split v3 down requires expert splits table",
+                    ))?;
+                    let bank_scales = down.expert_tensor_scales.ok_or(KernelError::InvalidW3(
+                        "neuron-split v3 down requires bank scales table",
+                    ))?;
+                    pointers(
+                        &kernels.bf16,
+                        stream,
+                        c"ion_hadamard_64_bf16",
+                        launch(rows * 8, 1, 256, 0),
+                        [gate.exp_act],
+                    )?;
+                    pointers(
+                        &kernels.bf16,
+                        stream,
+                        c"wns_v3_down16",
+                        launch(HIDDEN as u32 / 4, rows * 8, 128, 0),
+                        [
+                            down.expert_data_ptrs,
+                            splits,
+                            bank_scales,
+                            ids,
+                            gate.exp_act,
+                            temp,
+                        ],
+                    )?;
+                } else if down.format_tag == 67 {
                     let splits = down.expert_splits.ok_or(KernelError::InvalidW3(
                         "neuron-split down requires expert splits table",
                     ))?;
@@ -365,6 +502,36 @@ impl KernelOps {
                 };
                 self.finish_short_moe_down(stream, &finish, temp)?;
             }
+        }
+        Ok(())
+    }
+
+    /// Compacted M=16 Blackwell FP4 Tensor-Core W2/W3 MoE verification using pre-built
+    /// `ion_moe_build_expert_tiles_m16` descriptors (`len in 1..=16`).
+    ///
+    /// # Safety
+    /// `tiles` must come from `moe_build_expert_tiles_m16` on `gate.topk_ids` for `16 * 8 = 128` routes.
+    pub unsafe fn w3_moe_compact_m16(
+        &self,
+        stream: &Stream,
+        gate: MoeGroupedGateUpQuantArgs,
+        down: MoeGroupedDownQuantArgs,
+        tiles: W3CompactTiles,
+        workspace: &Region,
+    ) -> Result<()> {
+        let kernels = self
+            .w3
+            .as_ref()
+            .ok_or(KernelError::InvalidW3("modules were not initialized"))?;
+        let module = kernels
+            .fp4
+            .as_ref()
+            .ok_or(KernelError::InvalidW3("w3_fp4 module not initialized"))?;
+        let scratch = workspace.subregion(0, w3_workspace_bytes(MAX_FAST_ROWS, true))?;
+        let temp = scratch.device_ptr();
+        unsafe {
+            project_residual_block(module, stream, &gate, &down, temp, Some(tiles))?;
+            self.finish_short_moe_down(stream, &down, temp)?;
         }
         Ok(())
     }
@@ -399,6 +566,7 @@ unsafe fn project_residual_block(
     gate: &MoeGroupedGateUpQuantArgs,
     down: &MoeGroupedDownQuantArgs,
     temp: DevicePtr,
+    compact_m16: Option<W3CompactTiles>,
 ) -> Result<()> {
     let rows = gate.tokens as usize;
     let is_m16 = rows == MAX_FAST_ROWS;
@@ -408,21 +576,28 @@ unsafe fn project_residual_block(
     let values = temp.offset(rows * TOPK * HIDDEN * 2);
     let scales = values.offset(packed_values);
     let row_scales = scales.offset(packed_scales);
-    let gate_name = match (gate.format_tag, is_m16) {
-        (66, true) => c"tc_gate_w2_m16",
-        (66, false) => c"tc_gate_w2",
-        (65, true) => c"tc_gate_r_v2_m16",
-        (65, false) => c"tc_gate_r_v2",
-        (_, true) => c"tc_gate_r_m16",
-        (_, false) => c"tc_gate_r",
+    let use_compact = is_m16 && compact_m16.is_some();
+    let gate_name = match (gate.format_tag, is_m16, use_compact) {
+        (66, true, true) => c"tc_gate_w2_m16_compact",
+        (66, true, false) => c"tc_gate_w2_m16",
+        (66, false, _) => c"tc_gate_w2",
+        (65, true, true) => c"tc_gate_r_v2_m16_compact",
+        (65, true, false) => c"tc_gate_r_v2_m16",
+        (65, false, _) => c"tc_gate_r_v2",
+        (_, true, true) => c"tc_gate_r_m16_compact",
+        (_, true, false) => c"tc_gate_r_m16",
+        (_, false, _) => c"tc_gate_r",
     };
-    let down_name = match (down.format_tag, is_m16) {
-        (66, true) => c"tc_down_w2_m16",
-        (66, false) => c"tc_down_w2",
-        (65, true) => c"tc_down_r_v2_m16",
-        (65, false) => c"tc_down_r_v2",
-        (_, true) => c"tc_down_r_m16",
-        (_, false) => c"tc_down_r",
+    let down_name = match (down.format_tag, is_m16, use_compact) {
+        (66, true, true) => c"tc_down_w2_m16_compact",
+        (66, true, false) => c"tc_down_w2_m16",
+        (66, false, _) => c"tc_down_w2",
+        (65, true, true) => c"tc_down_r_v2_m16_compact",
+        (65, true, false) => c"tc_down_r_v2_m16",
+        (65, false, _) => c"tc_down_r_v2",
+        (_, true, true) => c"tc_down_r_m16_compact",
+        (_, true, false) => c"tc_down_r_m16",
+        (_, false, _) => c"tc_down_r",
     };
     let gate_rows = rows as u32;
     let gate_width = 2048u32;
@@ -443,13 +618,117 @@ unsafe fn project_residual_block(
         (&raw const row_scales.0).cast_mut().cast(),
         (&raw const down_rows).cast_mut().cast(),
     ];
+    let gate_v3 = gate.format_tag == 68;
+    let down_v3 = down.format_tag == 68;
     unsafe {
-        module.function(c"ion_pack_a4r")?.launch(
-            stream,
-            launch(gate_rows, 1, 256, 0),
-            &mut pack_gate,
-        )?;
-        if gate.format_tag == 67 {
+        let pack_fn = if gate_v3 {
+            c"ion_pack_a4r_h2048"
+        } else {
+            c"ion_pack_a4r"
+        };
+        module
+            .function(pack_fn)?
+            .launch(stream, launch(gate_rows, 1, 256, 0), &mut pack_gate)?;
+        if let Some(tiles) = compact_m16.filter(|_| is_m16) {
+            if gate_v3 {
+                let splits = gate.expert_splits.ok_or(KernelError::InvalidW3(
+                    "neuron-split v3 gate_up requires expert splits table",
+                ))?;
+                let bank_scales = gate.expert_tensor_scales.ok_or(KernelError::InvalidW3(
+                    "neuron-split v3 gate_up requires bank scales table",
+                ))?;
+                pointers(
+                    module,
+                    stream,
+                    c"tc_gate_ns_v3_m16_compact",
+                    launch(1024 / 16, 64, 128, shared_bytes),
+                    [
+                        gate.expert_data_ptrs,
+                        splits,
+                        bank_scales,
+                        values,
+                        scales,
+                        row_scales,
+                        tiles.sorted_routes,
+                        tiles.tile_experts,
+                        tiles.tile_starts,
+                        tiles.tile_lens,
+                        tiles.tile_count,
+                        temp,
+                    ],
+                )?;
+            } else if gate.format_tag == 67 {
+                let splits = gate.expert_splits.ok_or(KernelError::InvalidW3(
+                    "neuron-split gate_up requires expert splits table",
+                ))?;
+                pointers(
+                    module,
+                    stream,
+                    c"tc_gate_ns_m16_compact",
+                    launch(1024 / 16, 64, 128, shared_bytes),
+                    [
+                        gate.expert_data_ptrs,
+                        splits,
+                        values,
+                        scales,
+                        row_scales,
+                        tiles.sorted_routes,
+                        tiles.tile_experts,
+                        tiles.tile_starts,
+                        tiles.tile_lens,
+                        tiles.tile_count,
+                        temp,
+                    ],
+                )?;
+            } else {
+                pointers(
+                    module,
+                    stream,
+                    gate_name,
+                    launch(1024 / 16, down_rows, 128, shared_bytes),
+                    [
+                        gate.expert_data_ptrs,
+                        values,
+                        scales,
+                        row_scales,
+                        tiles.sorted_routes,
+                        tiles.tile_experts,
+                        tiles.tile_starts,
+                        tiles.tile_lens,
+                        tiles.tile_count,
+                        temp,
+                    ],
+                )?;
+            }
+        } else if gate_v3 {
+            let splits = gate.expert_splits.ok_or(KernelError::InvalidW3(
+                "neuron-split v3 gate_up requires expert splits table",
+            ))?;
+            let bank_scales = gate.expert_tensor_scales.ok_or(KernelError::InvalidW3(
+                "neuron-split v3 gate_up requires bank scales table",
+            ))?;
+            let name = if is_m16 {
+                c"tc_gate_ns_v3_m16"
+            } else {
+                c"tc_gate_ns_v3"
+            };
+            pointers(
+                module,
+                stream,
+                name,
+                launch(1024 / 16, down_rows, 128, shared_bytes),
+                [
+                    gate.expert_data_ptrs,
+                    splits,
+                    bank_scales,
+                    values,
+                    scales,
+                    row_scales,
+                    gate.topk_ids,
+                    temp,
+                ],
+            )?;
+        } else if gate.format_tag == 67 {
             let splits = gate.expert_splits.ok_or(KernelError::InvalidW3(
                 "neuron-split gate_up requires expert splits table",
             ))?;
@@ -489,12 +768,116 @@ unsafe fn project_residual_block(
                 ],
             )?;
         }
-        module.function(c"tc_swiglu_pack_a4r")?.launch(
+        let swiglu_fn = if down_v3 {
+            c"tc_swiglu_pack_a4r_h64"
+        } else {
+            c"tc_swiglu_pack_a4r"
+        };
+        module.function(swiglu_fn)?.launch(
             stream,
             launch(down_rows, 1, 256, 0),
             &mut swiglu_pack,
         )?;
-        if down.format_tag == 67 {
+        if let Some(tiles) = compact_m16.filter(|_| is_m16) {
+            if down_v3 {
+                let splits = down.expert_splits.ok_or(KernelError::InvalidW3(
+                    "neuron-split v3 down requires expert splits table",
+                ))?;
+                let bank_scales = down.expert_tensor_scales.ok_or(KernelError::InvalidW3(
+                    "neuron-split v3 down requires bank scales table",
+                ))?;
+                pointers(
+                    module,
+                    stream,
+                    c"tc_down_ns_v3_m16_compact",
+                    launch(2048 / 16, 64, 128, shared_bytes),
+                    [
+                        down.expert_data_ptrs,
+                        splits,
+                        bank_scales,
+                        values,
+                        scales,
+                        row_scales,
+                        tiles.sorted_routes,
+                        tiles.tile_experts,
+                        tiles.tile_starts,
+                        tiles.tile_lens,
+                        tiles.tile_count,
+                        temp,
+                    ],
+                )?;
+            } else if down.format_tag == 67 {
+                let splits = down.expert_splits.ok_or(KernelError::InvalidW3(
+                    "neuron-split down requires expert splits table",
+                ))?;
+                pointers(
+                    module,
+                    stream,
+                    c"tc_down_ns_m16_compact",
+                    launch(2048 / 16, 64, 128, shared_bytes),
+                    [
+                        down.expert_data_ptrs,
+                        splits,
+                        values,
+                        scales,
+                        row_scales,
+                        tiles.sorted_routes,
+                        tiles.tile_experts,
+                        tiles.tile_starts,
+                        tiles.tile_lens,
+                        tiles.tile_count,
+                        temp,
+                    ],
+                )?;
+            } else {
+                pointers(
+                    module,
+                    stream,
+                    down_name,
+                    launch(2048 / 16, down_rows, 128, shared_bytes),
+                    [
+                        down.expert_data_ptrs,
+                        values,
+                        scales,
+                        row_scales,
+                        tiles.sorted_routes,
+                        tiles.tile_experts,
+                        tiles.tile_starts,
+                        tiles.tile_lens,
+                        tiles.tile_count,
+                        temp,
+                    ],
+                )?;
+            }
+        } else if down_v3 {
+            let splits = down.expert_splits.ok_or(KernelError::InvalidW3(
+                "neuron-split v3 down requires expert splits table",
+            ))?;
+            let bank_scales = down.expert_tensor_scales.ok_or(KernelError::InvalidW3(
+                "neuron-split v3 down requires bank scales table",
+            ))?;
+            let name = if is_m16 {
+                c"tc_down_ns_v3_m16"
+            } else {
+                c"tc_down_ns_v3"
+            };
+            pointers(
+                module,
+                stream,
+                name,
+                launch(2048 / 16, down_rows, 128, shared_bytes),
+                [
+                    down.expert_data_ptrs,
+                    splits,
+                    bank_scales,
+                    values,
+                    scales,
+                    row_scales,
+                    gate.topk_ids,
+                    temp,
+                ],
+            )?;
+        } else if down.format_tag == 67 {
             let splits = down.expert_splits.ok_or(KernelError::InvalidW3(
                 "neuron-split down requires expert splits table",
             ))?;

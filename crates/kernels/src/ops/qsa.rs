@@ -20,12 +20,18 @@ pub struct QsaCommitQuantLayer {
     pub k_scales: u64,
     pub v_scales: u64,
     pub idx_k_cache: u64,
+    pub cold_k_cache: u64,
+    pub cold_v_cache: u64,
+    pub cold_k_scales: u64,
+    pub cold_v_scales: u64,
     pub kv_heads: u32,
     pub head_dim: u32,
     pub idx_dim: u32,
     pub kv_mode: u32,
+    pub hot_vram_tokens: u32,
+    pub pad0: u32,
 }
-const _: () = assert!(size_of::<QsaCommitQuantLayer>() == 80);
+const _: () = assert!(size_of::<QsaCommitQuantLayer>() == 120);
 
 /// Per-layer official QSA compressed indexer tree commit descriptor passed via `__grid_constant__`.
 #[repr(C)]
@@ -62,6 +68,9 @@ pub struct KvAppendArgs {
     pub k_cache: DevicePtr,
     pub v_cache: DevicePtr,
     pub idx_k_cache: DevicePtr,
+    pub cold_k_cache: Option<DevicePtr>,
+    pub cold_v_cache: Option<DevicePtr>,
+    pub hot_vram_tokens: u32,
     pub pos_ptr: Option<DevicePtr>,
     pub block_table: Option<DevicePtr>,
     pub tokens: u32,
@@ -79,6 +88,11 @@ pub struct KvAppendQuantArgs {
     pub k_scales: DevicePtr,
     pub v_scales: DevicePtr,
     pub idx_k_cache: DevicePtr,
+    pub cold_k_cache: Option<DevicePtr>,
+    pub cold_v_cache: Option<DevicePtr>,
+    pub cold_k_scales: Option<DevicePtr>,
+    pub cold_v_scales: Option<DevicePtr>,
+    pub hot_vram_tokens: u32,
     pub pos_ptr: Option<DevicePtr>,
     pub block_table: Option<DevicePtr>,
     pub tokens: u32,
@@ -173,6 +187,11 @@ pub struct QsaStageKvArgs {
     pub src_v: DevicePtr,
     pub src_k_scales: Option<DevicePtr>,
     pub src_v_scales: Option<DevicePtr>,
+    pub cold_src_k: Option<DevicePtr>,
+    pub cold_src_v: Option<DevicePtr>,
+    pub cold_src_k_scales: Option<DevicePtr>,
+    pub cold_src_v_scales: Option<DevicePtr>,
+    pub hot_vram_tokens: u32,
     pub dst_k: DevicePtr,
     pub dst_v: DevicePtr,
     pub dst_k_scales: Option<DevicePtr>,
@@ -367,6 +386,11 @@ impl KernelOps {
         let mut block_table = args.block_table.map_or(0u64, |p| p.0);
         let (mut tokens, mut start_pos, mut kv_dim, mut idx_dim) =
             (args.tokens, args.start_pos, args.kv_dim, args.idx_dim);
+        let (mut cold_k, mut cold_v, mut hot_vram_tokens) = (
+            args.cold_k_cache.map_or(0u64, |p| p.0),
+            args.cold_v_cache.map_or(0u64, |p| p.0),
+            args.hot_vram_tokens,
+        );
         let mut params = [
             (&raw mut k_in).cast::<c_void>(),
             (&raw mut v_in).cast::<c_void>(),
@@ -380,6 +404,9 @@ impl KernelOps {
             (&raw mut start_pos).cast::<c_void>(),
             (&raw mut kv_dim).cast::<c_void>(),
             (&raw mut idx_dim).cast::<c_void>(),
+            (&raw mut cold_k).cast::<c_void>(),
+            (&raw mut cold_v).cast::<c_void>(),
+            (&raw mut hot_vram_tokens).cast::<c_void>(),
         ];
         let cfg = LaunchConfig {
             grid: [total.div_ceil(256), 1, 1],
@@ -431,6 +458,13 @@ impl KernelOps {
             args.idx_dim,
             args.kv_mode,
         );
+        let (mut cold_k, mut cold_v, mut cold_ks, mut cold_vs, mut hot_vram_tokens) = (
+            args.cold_k_cache.map_or(0u64, |p| p.0),
+            args.cold_v_cache.map_or(0u64, |p| p.0),
+            args.cold_k_scales.map_or(0u64, |p| p.0),
+            args.cold_v_scales.map_or(0u64, |p| p.0),
+            args.hot_vram_tokens,
+        );
         let mut params = [
             (&raw mut k_in).cast::<c_void>(),
             (&raw mut v_in).cast::<c_void>(),
@@ -448,6 +482,11 @@ impl KernelOps {
             (&raw mut head_dim).cast::<c_void>(),
             (&raw mut idx_dim).cast::<c_void>(),
             (&raw mut kv_mode).cast::<c_void>(),
+            (&raw mut cold_k).cast::<c_void>(),
+            (&raw mut cold_v).cast::<c_void>(),
+            (&raw mut cold_ks).cast::<c_void>(),
+            (&raw mut cold_vs).cast::<c_void>(),
+            (&raw mut hot_vram_tokens).cast::<c_void>(),
         ];
         let cfg = LaunchConfig {
             grid: [tokens, kv_heads, 1],
@@ -1116,6 +1155,11 @@ impl KernelOps {
         );
         let mut block_table = args.block_table.map_or(0u64, |p| p.0);
         let (mut start_pos, mut kv_dim, mut idx_dim) = (args.start_pos, args.kv_dim, args.idx_dim);
+        let (mut cold_k, mut cold_v, mut hot_vram_tokens) = (
+            args.cold_k_cache.map_or(0u64, |p| p.0),
+            args.cold_v_cache.map_or(0u64, |p| p.0),
+            args.hot_vram_tokens,
+        );
         let mut params = [
             (&raw mut k_in).cast::<c_void>(),
             (&raw mut v_in).cast::<c_void>(),
@@ -1128,6 +1172,9 @@ impl KernelOps {
             (&raw mut start_pos).cast::<c_void>(),
             (&raw mut kv_dim).cast::<c_void>(),
             (&raw mut idx_dim).cast::<c_void>(),
+            (&raw mut cold_k).cast::<c_void>(),
+            (&raw mut cold_v).cast::<c_void>(),
+            (&raw mut hot_vram_tokens).cast::<c_void>(),
         ];
         let cfg = LaunchConfig {
             grid: [total.div_ceil(256), 1, 1],
@@ -1181,6 +1228,13 @@ impl KernelOps {
             args.idx_dim,
             args.kv_mode,
         );
+        let (mut cold_k, mut cold_v, mut cold_ks, mut cold_vs, mut hot_vram_tokens) = (
+            args.cold_k_cache.map_or(0u64, |p| p.0),
+            args.cold_v_cache.map_or(0u64, |p| p.0),
+            args.cold_k_scales.map_or(0u64, |p| p.0),
+            args.cold_v_scales.map_or(0u64, |p| p.0),
+            args.hot_vram_tokens,
+        );
         let mut params = [
             (&raw mut k_in).cast::<c_void>(),
             (&raw mut v_in).cast::<c_void>(),
@@ -1197,6 +1251,11 @@ impl KernelOps {
             (&raw mut head_dim).cast::<c_void>(),
             (&raw mut idx_dim).cast::<c_void>(),
             (&raw mut kv_mode).cast::<c_void>(),
+            (&raw mut cold_k).cast::<c_void>(),
+            (&raw mut cold_v).cast::<c_void>(),
+            (&raw mut cold_ks).cast::<c_void>(),
+            (&raw mut cold_vs).cast::<c_void>(),
+            (&raw mut hot_vram_tokens).cast::<c_void>(),
         ];
         let cfg = LaunchConfig {
             grid: [path.len, kv_heads, 1],
@@ -1592,6 +1651,13 @@ impl KernelOps {
             args.kv_row_bytes,
             args.scale_row_bytes,
         );
+        let (mut cold_sk, mut cold_sv, mut cold_sks, mut cold_svs, mut hot_vram_tokens) = (
+            args.cold_src_k.map_or(0u64, |p| p.0),
+            args.cold_src_v.map_or(0u64, |p| p.0),
+            args.cold_src_k_scales.map_or(0u64, |p| p.0),
+            args.cold_src_v_scales.map_or(0u64, |p| p.0),
+            args.hot_vram_tokens,
+        );
         let mut gather_params = [
             (&raw mut src_k).cast::<c_void>(),
             (&raw mut src_v).cast::<c_void>(),
@@ -1611,6 +1677,11 @@ impl KernelOps {
             (&raw mut block_size).cast::<c_void>(),
             (&raw mut kv_row_bytes).cast::<c_void>(),
             (&raw mut scale_row_bytes).cast::<c_void>(),
+            (&raw mut cold_sk).cast::<c_void>(),
+            (&raw mut cold_sv).cast::<c_void>(),
+            (&raw mut cold_sks).cast::<c_void>(),
+            (&raw mut cold_svs).cast::<c_void>(),
+            (&raw mut hot_vram_tokens).cast::<c_void>(),
         ];
         let gather_cfg = LaunchConfig {
             grid: [args.max_unique_blocks.div_ceil(4).clamp(1, 512), 1, 1],

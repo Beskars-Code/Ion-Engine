@@ -680,6 +680,22 @@ impl KernelOps {
         stream: &Stream,
         args: HyperConnAddArgs,
     ) -> Result<()> {
+        if args.branches == 4 && args.hidden == 2048 {
+            let func = self.elementwise.function(c"ion_hc_inject2048")?;
+            let (mut s_p, mut y_p, mut l_p) = (args.residual_stream.0, args.y.0, args.logits.0);
+            let mut params = [
+                (&raw mut s_p).cast::<c_void>(),
+                (&raw mut y_p).cast::<c_void>(),
+                (&raw mut l_p).cast::<c_void>(),
+            ];
+            let cfg = LaunchConfig {
+                grid: [args.tokens, 4, 1],
+                block: [256, 1, 1],
+                shared_mem_bytes: 0,
+            };
+            unsafe { func.launch(stream, cfg, &mut params)? };
+            return Ok(());
+        }
         let total = args.tokens * args.branches * args.hidden;
         let func = self.elementwise.function(c"ion_gated_residual_inject")?;
         let (mut s_p, mut y_p, mut l_p) = (args.residual_stream.0, args.y.0, args.logits.0);
@@ -695,6 +711,48 @@ impl KernelOps {
         let cfg = LaunchConfig {
             grid: [total.div_ceil(BLOCK_1D), 1, 1],
             block: [BLOCK_1D, 1, 1],
+            shared_mem_bytes: 0,
+        };
+        unsafe { func.launch(stream, cfg, &mut params)? };
+        Ok(())
+    }
+
+    /// Fused 4-branch, 2048-hidden gated residual inject + next grouped RMSNorm.
+    ///
+    /// # Safety
+    /// All pointers must be 16-byte aligned and sized for `[tokens, 4, 2048]` (`stream`, `output`),
+    /// `[tokens, 2048]` (`y`), `[tokens, 4]` (`inject_logits`), and `[4, 2048]` (`norm_weight`).
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn hc_inject_norm2048(
+        &self,
+        stream: &Stream,
+        residual_stream: DevicePtr,
+        y: DevicePtr,
+        inject_logits: DevicePtr,
+        norm_weight: DevicePtr,
+        output: DevicePtr,
+        tokens: u32,
+        mut eps: f32,
+    ) -> Result<()> {
+        let func = self.elementwise.function(c"ion_hc_inject_norm2048")?;
+        let (mut s_p, mut y_p, mut l_p, mut w_p, mut o_p) = (
+            residual_stream.0,
+            y.0,
+            inject_logits.0,
+            norm_weight.0,
+            output.0,
+        );
+        let mut params = [
+            (&raw mut s_p).cast::<c_void>(),
+            (&raw mut y_p).cast::<c_void>(),
+            (&raw mut l_p).cast::<c_void>(),
+            (&raw mut w_p).cast::<c_void>(),
+            (&raw mut o_p).cast::<c_void>(),
+            (&raw mut eps).cast::<c_void>(),
+        ];
+        let cfg = LaunchConfig {
+            grid: [tokens, 4, 1],
+            block: [256, 1, 1],
             shared_mem_bytes: 0,
         };
         unsafe { func.launch(stream, cfg, &mut params)? };

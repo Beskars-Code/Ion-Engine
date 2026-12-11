@@ -112,8 +112,20 @@ pub const VIDEO_QUALITY_PRESETS: &[QualityPreset] = &[
 ];
 
 pub const VIDEO_FRAME_PRESETS: &[u32] = &[9, 17, 25, 49, 97];
-pub const CHAT_MAX_TOKEN_PRESETS: &[u32] = &[256, 512, 1024, 2048];
+pub const CHAT_MAX_TOKEN_PRESETS: &[u32] = &[256, 512, 1024, 2048, 4096];
 pub const CHAT_TEMP_PRESETS: &[f32] = &[0.0, 0.3, 0.7, 1.0];
+pub const CHAT_REASONING_PRESETS: &[(&str, &str)] = &[
+    ("off", "Off"),
+    ("low", "Low"),
+    ("high", "High"),
+    ("xhigh", "XHigh"),
+];
+pub const CHAT_CONTEXT_PRESETS: &[(&str, u64)] = &[
+    ("32K", 32_768),
+    ("128K", 131_072),
+    ("256K", 262_144),
+    ("524K", 524_288),
+];
 
 #[derive(Clone)]
 pub struct ModeDraft {
@@ -131,6 +143,11 @@ pub struct ModeDraft {
     pub use_turbo_lora: bool,
     pub max_tokens: u32,
     pub temperature: f32,
+    pub reasoning_effort: &'static str,
+    pub context_tokens: u64,
+    pub speculate: bool,
+    pub preload_ple: bool,
+    pub text_engine_synced: bool,
     pub synced_model_id: String,
 }
 
@@ -152,6 +169,11 @@ impl ModeDraft {
                 use_turbo_lora: false,
                 max_tokens: 512,
                 temperature: 0.7,
+                reasoning_effort: "low",
+                context_tokens: 32_768,
+                speculate: true,
+                preload_ple: true,
+                text_engine_synced: false,
                 synced_model_id: String::new(),
             },
             ModelKind::Video => Self {
@@ -169,6 +191,11 @@ impl ModeDraft {
                 use_turbo_lora: true,
                 max_tokens: 512,
                 temperature: 0.7,
+                reasoning_effort: "low",
+                context_tokens: 32_768,
+                speculate: true,
+                preload_ple: true,
+                text_engine_synced: false,
                 synced_model_id: String::new(),
             },
             ModelKind::Text => Self {
@@ -184,8 +211,13 @@ impl ModeDraft {
                 fps: 24,
                 audio: false,
                 use_turbo_lora: false,
-                max_tokens: 1024,
+                max_tokens: 2048,
                 temperature: 0.7,
+                reasoning_effort: "low",
+                context_tokens: 32_768,
+                speculate: true,
+                preload_ple: true,
+                text_engine_synced: false,
                 synced_model_id: String::new(),
             },
         }
@@ -304,7 +336,14 @@ impl ModeDraft {
                     self.width, self.height, self.frames, self.steps, self.guidance
                 )
             }
-            ModelKind::Text => format!("max {} tok  T {:.1}", self.max_tokens, self.temperature),
+            ModelKind::Text => {
+                let ctx = format!("{}K", self.context_tokens / 1024);
+                let spec = if self.speculate { "DFlash2" } else { "1-tok" };
+                format!(
+                    "max {}  T {:.1}  think {}  {}  {}",
+                    self.max_tokens, self.temperature, self.reasoning_effort, ctx, spec
+                )
+            }
         }
     }
 
@@ -333,7 +372,8 @@ impl ModeDraft {
                 return Some(e.to_string());
             }
         }
-        if model.kind == Some(ModelKind::Video) && !model.has_capability(ModelCapability::ImageToVideo)
+        if model.kind == Some(ModelKind::Video)
+            && !model.has_capability(ModelCapability::ImageToVideo)
         {
             return Some(format!("{} does not support image-to-video", model.id));
         }

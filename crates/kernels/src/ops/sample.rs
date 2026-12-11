@@ -20,9 +20,27 @@ pub struct SampleArgs {
 }
 
 impl SampleArgs {
-    fn shortlist_tiles_for_rows(&self, rows: u32, scratch_bytes: usize) -> Option<u32> {
+    /// Bytes of scratch required per row by the shortlist sampler (`raw_topk` uses compact
+    /// 1-pass raw BF16 top-k layout for large vocabularies, fitting 16 tree rows in ~2 MiB).
+    pub fn shortlist_row_bytes(vocab_size: u32, top_k: u32, raw_topk: bool) -> usize {
+        if raw_topk && vocab_size >= 8192 && (2..=64).contains(&top_k) {
+            let tiles = vocab_size.div_ceil(1024);
+            let first = tiles * top_k;
+            let second = first.div_ceil(1024) * top_k;
+            (first + second).next_multiple_of(2) as usize * 8
+        } else {
+            vocab_size.next_multiple_of(2) as usize * 4
+        }
+    }
+
+    fn shortlist_tiles_for_rows(
+        &self,
+        rows: u32,
+        scratch_bytes: usize,
+        raw_topk: bool,
+    ) -> Option<u32> {
         let tiles = self.shortlist_tiles()?;
-        let row_bytes = self.vocab_size.next_multiple_of(2) as usize * 4;
+        let row_bytes = Self::shortlist_row_bytes(self.vocab_size, self.top_k, raw_topk);
         ((2..=65535).contains(&rows) && rows as usize <= scratch_bytes / row_bytes).then_some(tiles)
     }
 
@@ -61,6 +79,10 @@ const _: () = assert!(size_of::<[SparseProposal; MAX_SPARSE_PROPOSALS]>() == 924
 enum ShortlistDrafts<'a> {
     None,
     TreeDepths(DevicePtr),
+    TreeDepthsDynSeed {
+        depths: DevicePtr,
+        seed_ptr: DevicePtr,
+    },
     One(&'a SparseProposal),
     Batch(&'a [SparseProposal; MAX_SPARSE_PROPOSALS]),
 }
@@ -183,7 +205,7 @@ impl KernelOps {
         scratch_bytes: usize,
         seed_stride: u64,
     ) -> Result<bool> {
-        let Some(tiles) = args.shortlist_tiles_for_rows(rows, scratch_bytes) else {
+        let Some(tiles) = args.shortlist_tiles_for_rows(rows, scratch_bytes, true) else {
             return Ok(false);
         };
         unsafe {
@@ -213,7 +235,7 @@ impl KernelOps {
         seed_stride: u64,
         node_depths: DevicePtr,
     ) -> Result<bool> {
-        let Some(tiles) = args.shortlist_tiles_for_rows(rows, scratch_bytes) else {
+        let Some(tiles) = args.shortlist_tiles_for_rows(rows, scratch_bytes, true) else {
             return Ok(false);
         };
         unsafe {
@@ -222,6 +244,40 @@ impl KernelOps {
                 args,
                 tiles,
                 ShortlistDrafts::TreeDepths(node_depths),
+                rows,
+                seed_stride,
+            )?
+        };
+        Ok(true)
+    }
+
+    /// Graph-capturable depth-indexed tree sampler reading the base RNG seed from `seed_ptr`.
+    ///
+    /// # Safety
+    /// Same contracts as `try_sample_logits_tree`; `seed_ptr` points to a live device `u64`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn try_sample_logits_tree_dynseed(
+        &self,
+        stream: &Stream,
+        args: SampleArgs,
+        rows: u32,
+        scratch_bytes: usize,
+        seed_stride: u64,
+        node_depths: DevicePtr,
+        seed_ptr: DevicePtr,
+    ) -> Result<bool> {
+        let Some(tiles) = args.shortlist_tiles_for_rows(rows, scratch_bytes, true) else {
+            return Ok(false);
+        };
+        unsafe {
+            self.sample_shortlist(
+                stream,
+                args,
+                tiles,
+                ShortlistDrafts::TreeDepthsDynSeed {
+                    depths: node_depths,
+                    seed_ptr,
+                },
                 rows,
                 seed_stride,
             )?
@@ -248,7 +304,7 @@ impl KernelOps {
             return Ok(false);
         }
         let rows = drafts.len() as u32 + 1;
-        let Some(tiles) = args.shortlist_tiles_for_rows(rows, scratch_bytes) else {
+        let Some(tiles) = args.shortlist_tiles_for_rows(rows, scratch_bytes, false) else {
             return Ok(false);
         };
         let mut records = [drafts[0]; MAX_SPARSE_PROPOSALS];
@@ -356,6 +412,128 @@ impl KernelOps {
             block: [threads, 1, 1],
             shared_mem_bytes: 0,
         };
+        let use_raw_topk = vocab_size >= 8192
+            && !matches!(drafts, ShortlistDrafts::One(_) | ShortlistDrafts::Batch(_));
+        if use_raw_topk {
+            let mut len = tiles * top_k;
+            let row_keys = (len + len.div_ceil(1024) * top_k).next_multiple_of(2);
+            let mut first = scratch_probs.0;
+            let mut second = first + u64::from(len) * 8;
+            // SAFETY: argument addresses live through each driver call, and caller reserved
+            // at least `rows * row_keys * 8` bytes at `scratch_probs`.
+            unsafe {
+                self.sample.function(c"ion_sample_raw_topk_tiles")?.launch(
+                    stream,
+                    cfg(tiles, 128),
+                    &mut [
+                        (&raw const logits.0).cast_mut().cast(),
+                        (&raw const first).cast_mut().cast(),
+                        (&raw const vocab_size).cast_mut().cast(),
+                        (&raw const top_k).cast_mut().cast(),
+                        (&raw const row_keys).cast_mut().cast(),
+                    ],
+                )?;
+                while len > top_k {
+                    let blocks = len.div_ceil(1024);
+                    self.sample
+                        .function(c"ion_sample_raw_topk_merge_rows")?
+                        .launch(
+                            stream,
+                            cfg(blocks, 128),
+                            &mut [
+                                (&raw const first).cast_mut().cast(),
+                                (&raw const second).cast_mut().cast(),
+                                (&raw const len).cast_mut().cast(),
+                                (&raw const top_k).cast_mut().cast(),
+                                (&raw const row_keys).cast_mut().cast(),
+                            ],
+                        )?;
+                    std::mem::swap(&mut first, &mut second);
+                    len = blocks * top_k;
+                }
+                match drafts {
+                    ShortlistDrafts::None if rows == 1 => {
+                        self.sample
+                            .function(c"ion_sample_raw_topk_finish")?
+                            .launch(
+                                stream,
+                                cfg(1, 64),
+                                &mut [
+                                    (&raw const first).cast_mut().cast(),
+                                    (&raw const out_token.0).cast_mut().cast(),
+                                    (&raw const temperature).cast_mut().cast(),
+                                    (&raw const top_k).cast_mut().cast(),
+                                    (&raw const top_p).cast_mut().cast(),
+                                    (&raw const seed).cast_mut().cast(),
+                                ],
+                            )?;
+                    }
+                    ShortlistDrafts::None => {
+                        self.sample
+                            .function(c"ion_sample_raw_topk_finish_rows")?
+                            .launch(
+                                stream,
+                                cfg(1, 64),
+                                &mut [
+                                    (&raw const first).cast_mut().cast(),
+                                    (&raw const out_token.0).cast_mut().cast(),
+                                    (&raw const temperature).cast_mut().cast(),
+                                    (&raw const top_k).cast_mut().cast(),
+                                    (&raw const top_p).cast_mut().cast(),
+                                    (&raw const seed).cast_mut().cast(),
+                                    (&raw const seed_stride).cast_mut().cast(),
+                                    (&raw const row_keys).cast_mut().cast(),
+                                ],
+                            )?;
+                    }
+                    ShortlistDrafts::TreeDepths(depths) => {
+                        let mut depths_ptr = depths.0;
+                        self.sample
+                            .function(c"ion_sample_raw_topk_finish_tree")?
+                            .launch(
+                                stream,
+                                cfg(1, 64),
+                                &mut [
+                                    (&raw const first).cast_mut().cast(),
+                                    (&raw const out_token.0).cast_mut().cast(),
+                                    (&raw const temperature).cast_mut().cast(),
+                                    (&raw const top_k).cast_mut().cast(),
+                                    (&raw const top_p).cast_mut().cast(),
+                                    (&raw const seed).cast_mut().cast(),
+                                    (&raw const seed_stride).cast_mut().cast(),
+                                    (&raw mut depths_ptr).cast::<c_void>(),
+                                    (&raw const row_keys).cast_mut().cast(),
+                                ],
+                            )?;
+                    }
+                    ShortlistDrafts::TreeDepthsDynSeed { depths, seed_ptr } => {
+                        let mut depths_ptr = depths.0;
+                        let mut dyn_seed = seed_ptr.0;
+                        self.sample
+                            .function(c"ion_sample_raw_topk_finish_tree_dynseed")?
+                            .launch(
+                                stream,
+                                cfg(1, 64),
+                                &mut [
+                                    (&raw const first).cast_mut().cast(),
+                                    (&raw const out_token.0).cast_mut().cast(),
+                                    (&raw const temperature).cast_mut().cast(),
+                                    (&raw const top_k).cast_mut().cast(),
+                                    (&raw const top_p).cast_mut().cast(),
+                                    (&raw mut dyn_seed).cast::<c_void>(),
+                                    (&raw const seed_stride).cast_mut().cast(),
+                                    (&raw mut depths_ptr).cast::<c_void>(),
+                                    (&raw const row_keys).cast_mut().cast(),
+                                ],
+                            )?;
+                    }
+                    ShortlistDrafts::One(_) | ShortlistDrafts::Batch(_) => {
+                        unreachable!("sparse proposal verification uses full-vocab normalizer")
+                    }
+                }
+            }
+            return Ok(());
+        }
         let mut len = tiles * top_k;
         let mut first = scratch_probs.offset(16).0;
         let mut second = first + u64::from(len) * 8;
@@ -433,7 +611,12 @@ impl KernelOps {
                 len = blocks * top_k;
             }
             let mut depths_ptr = match drafts {
-                ShortlistDrafts::TreeDepths(ptr) => ptr.0,
+                ShortlistDrafts::TreeDepths(ptr)
+                | ShortlistDrafts::TreeDepthsDynSeed { depths: ptr, .. } => ptr.0,
+                _ => 0u64,
+            };
+            let mut dyn_seed_ptr = match drafts {
+                ShortlistDrafts::TreeDepthsDynSeed { seed_ptr, .. } => seed_ptr.0,
                 _ => 0u64,
             };
             let mut finish = [
@@ -455,6 +638,11 @@ impl KernelOps {
                 ShortlistDrafts::TreeDepths(_) => {
                     finish[10] = (&raw mut depths_ptr).cast::<c_void>();
                     (c"ion_sample_topk_finish_tree", 11)
+                }
+                ShortlistDrafts::TreeDepthsDynSeed { .. } => {
+                    finish[7] = (&raw mut dyn_seed_ptr).cast::<c_void>();
+                    finish[10] = (&raw mut depths_ptr).cast::<c_void>();
+                    (c"ion_sample_topk_finish_tree_dynseed", 11)
                 }
                 ShortlistDrafts::One(q) => {
                     finish[9] = std::ptr::from_ref(q).cast_mut().cast();

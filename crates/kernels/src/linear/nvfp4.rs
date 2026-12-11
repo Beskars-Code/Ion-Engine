@@ -263,11 +263,11 @@ impl LinearBackend for Nvfp4Gemv {
             (&raw mut n).cast::<c_void>(),
             (&raw mut k).cast::<c_void>(),
         ];
-        // Tensor cores amortize the weight read across 5..=16 rows down to N>=256, K>=512
+        // Tensor cores amortize the weight read across 5..=16 rows down to N>=128, K>=512
         // (covering QSA k/v_proj [512,2048], MoE shared.down [2048,512], and DFlash selector/kv).
         // For M=9..=16 (e.g. M=16 speculative trees), `nvfp4_mma16` reads every weight ONCE!
-        if (5..=16).contains(&m) && n >= 256 && n % 16 == 0 && k >= 512 && k % 32 == 0 {
-            let use_m16 = m > 8 && n >= 2048 && k >= 2048;
+        if (5..=16).contains(&m) && n >= 128 && n % 16 == 0 && k >= 512 && k % 32 == 0 {
+            let use_m16 = m > 8;
             let fn_name = match (use_m16, weights.layout) {
                 (false, super::LinearLayout::RowMajor) => c"ion_nvfp4_mma8",
                 (false, super::LinearLayout::Nvfp4TilePlanes) => c"ion_nvfp4_tile_mma_planes",

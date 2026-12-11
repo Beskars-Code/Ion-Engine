@@ -47,7 +47,8 @@ impl Fp8Blockwise {
     }
 
     /// Co-launches `M=16` FP8 Block-128 HyperConn `in_down` (`[256, 8192]`) alongside
-    /// BF16 `block_inject` (`[4, 8192]`), sharing `hc_normed` in L2 and removing 80 BF16 launches/step.
+    /// BF16 `block_inject` (`[4, 8192]`), using 16 split-K parts (256 KiB partials) and optional
+    /// fused `silu(y_down * silu_scale_y1)`.
     ///
     /// # Safety
     /// All pointers must remain valid on `stream`; `w_down` is `[256, 8192]` `Fp8Block128`
@@ -61,13 +62,14 @@ impl Fp8Blockwise {
         w_inject: &LinearWeights,
         y_inject: DevicePtr,
         x: DevicePtr,
+        mut silu_scale_y1: f32,
     ) -> Result<bool> {
         let Some(pg) = self.prefill_gemm() else {
             return Ok(false);
         };
         let module = self.module()?;
         let pair = module.function(c"ion_fp8_hc_down16_pair")?;
-        let reduce = module.function(c"ion_fp8_hc_down16_pair_reduce")?;
+        let reduce = module.function(c"ion_hc_down16_pair_reduce_p16")?;
         let (mut wd_p, mut sc_p, mut wi_p, mut x_p) = (
             w_down.data.0,
             w_down.scales.map_or(0u64, |p| p.0),
@@ -87,13 +89,14 @@ impl Fp8Blockwise {
             (&raw mut partial_p).cast::<c_void>(),
             (&raw mut yd_p).cast(),
             (&raw mut yi_p).cast(),
+            (&raw mut silu_scale_y1).cast(),
         ];
         unsafe {
             pair.launch(
                 stream,
                 LaunchConfig {
                     grid: [272, 1, 1],
-                    block: [128, 1, 1],
+                    block: [32, 1, 1],
                     shared_mem_bytes: 0,
                 },
                 &mut pair_args,
@@ -218,7 +221,7 @@ impl LinearBackend for Fp8Blockwise {
                 c"ion_fp8_hc_down8"
             })?;
             let reduce = module.function(if is_m16 {
-                c"ion_fp8_hc_down16_reduce"
+                c"ion_hc_down16_reduce_p16"
             } else {
                 c"ion_fp8_hc_down8_reduce"
             })?;
@@ -229,15 +232,21 @@ impl LinearBackend for Fp8Blockwise {
                 (&raw mut x_p).cast(),
                 (&raw mut partial).cast(),
             ];
-            let mut sum_args = [(&raw mut partial).cast::<c_void>(), (&raw mut y_p).cast()];
-            // SAFETY: 64 groups of m*256 FP32 partials (<= 1 MiB) fit in the existing
-            // 32 MiB dequantization workspace. Both launches share the stream.
+            let mut silu_scale = 0.0f32;
+            let mut sum_args_m16 = [
+                (&raw mut partial).cast::<c_void>(),
+                (&raw mut y_p).cast(),
+                (&raw mut silu_scale).cast(),
+            ];
+            let mut sum_args_m8 = [(&raw mut partial).cast::<c_void>(), (&raw mut y_p).cast()];
+            // SAFETY: 16 parts of 16*256 FP32 partials (256 KiB) or 64 parts of 8*256 (512 KiB)
+            // fit in the existing 32 MiB dequantization workspace. Both launches share the stream.
             unsafe {
                 down.launch(
                     stream,
                     LaunchConfig {
                         grid: [256, 1, 1],
-                        block: [128, 1, 1],
+                        block: [if is_m16 { 32 } else { 128 }, 1, 1],
                         shared_mem_bytes: 0,
                     },
                     &mut project_args,
@@ -249,7 +258,11 @@ impl LinearBackend for Fp8Blockwise {
                         block: [256, 1, 1],
                         shared_mem_bytes: 0,
                     },
-                    &mut sum_args,
+                    if is_m16 {
+                        &mut sum_args_m16[..]
+                    } else {
+                        &mut sum_args_m8[..]
+                    },
                 )?;
             }
             return Ok(());
@@ -305,6 +318,7 @@ impl LinearBackend for Fp8Blockwise {
         y2: DevicePtr,
         x: DevicePtr,
         tokens: usize,
+        silu_scale_y1: f32,
     ) -> Result<bool> {
         if tokens == 16
             && w1.format == WeightFormat::Fp8Block128
@@ -312,7 +326,9 @@ impl LinearBackend for Fp8Blockwise {
             && (w1.in_features, w1.out_features) == (8192, 256)
             && (w2.in_features, w2.out_features) == (8192, 4)
         {
-            return unsafe { self.forward_hc_down16_bf16_pair(stream, w1, y1, w2, y2, x) };
+            return unsafe {
+                self.forward_hc_down16_bf16_pair(stream, w1, y1, w2, y2, x, silu_scale_y1)
+            };
         }
         Ok(false)
     }

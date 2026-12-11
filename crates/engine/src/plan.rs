@@ -89,7 +89,7 @@ pub struct ExecutionPlan {
     /// Store selected NVFP4 target projections in the 16-row DFlash verification layout.
     pub(crate) tile_nvfp4: bool,
     /// Quantize BF16 `[256, 8192]` / `[8192, 256]` HyperConnections weights to FP8 Block-128
-    /// at load time, halving HyperConn bandwidth (671 -> 335 MB/step) and freeing ~320 MiB VRAM.
+    /// at load time, halving HyperConn bandwidth (671 -> 335 MB/step) and freeing ~324 MiB VRAM.
     pub(crate) fp8_hyperconn: bool,
     /// Exact VRAM bytes saved in `WeightClass::Dense` by `fp8_hyperconn`.
     pub(crate) fp8_hc_saved_bytes: u64,
@@ -211,7 +211,9 @@ impl HardwarePlanner {
             input.dflash_checkpoint.is_some(),
             compressed_indexer,
         );
-        let recurrent_state_bytes = state_mem.total_recurrent_bytes();
+        let unified_mem = device.memory == MemoryKind::UnifiedCoherent;
+        let recurrent_state_bytes = state_mem.vram_recurrent_bytes(unified_mem);
+        let host_snapshot_bytes = state_mem.host_snapshot_bytes(unified_mem);
         let (dflash_bytes, dflash_pinned_bytes) = if let Some(path) =
             input.dflash_checkpoint.filter(|_| speculation_depth > 0)
         {
@@ -283,8 +285,7 @@ impl HardwarePlanner {
                     && input.model.architecture == "Qwen4Moe"
                     && input.dflash_checkpoint.is_some()
                     && speculation_depth == 7
-                    && input.max_batch == 1
-                    && !input.model.dense_fp4_residual_m8,
+                    && input.max_batch == 1,
                 fp8_hyperconn,
                 fp8_hc_saved_bytes,
                 iq_decode_activations: input.model.iq_experts.as_ref().and_then(|layers| {
@@ -396,13 +397,13 @@ impl HardwarePlanner {
                 } else {
                     self.activation_reserve_bytes
                 };
-                let fixed_base = dense_bytes_planned
+                let fixed_weights_and_state = dense_bytes_planned
                     + dense_residual_bytes
                     + weights.bytes_of(WeightClass::LmHead)
                     + if load_mtp { mtp_bytes } else { 0 }
                     + recurrent_state_bytes
-                    + dflash_bytes
-                    + reserve;
+                    + dflash_bytes;
+                let fixed_base = fixed_weights_and_state + reserve;
                 let (kv_all_vram, _) = state_mem.kv_bytes_for(KvResidency::Vram);
                 let (kv_idx_vram, kv_data_host) =
                     state_mem.kv_bytes_for(KvResidency::PinnedHostWithVramIndexer);
@@ -411,15 +412,30 @@ impl HardwarePlanner {
                     .unwrap_or(total_experts)
                     .min(total_experts);
                 let expert_fit_floor = fixed_base + kv_idx_vram + routed;
-                let pinned_residency = if input.vram_budget_bytes.is_some() && cap == total_experts
-                {
-                    state_mem.split_kv_residency(avail_vram.saturating_sub(expert_fit_floor))
+                let live_kv_ceiling = if input.vram_budget_bytes.is_some() {
+                    avail_vram.saturating_sub(reserve)
+                } else {
+                    let live_free = device
+                        .free_vram_bytes
+                        .map_or(avail_vram, |free| free.min(avail_vram));
+                    // Preserve `activation_reserve_bytes` (1.5 GiB) of live free VRAM for runtime
+                    // scratch, rollback ring, CUDA graphs, cuBLASLt, and WDDM paging headroom.
+                    live_free
+                        .saturating_sub(self.activation_reserve_bytes)
+                        .min(avail_vram.saturating_sub(reserve))
+                };
+                let pinned_residency = if cap == total_experts {
+                    let kv_extra = live_kv_ceiling
+                        .saturating_sub(fixed_weights_and_state + kv_idx_vram + routed);
+                    state_mem.hybrid_kv_residency(kv_extra)
                 } else {
                     KvResidency::PinnedHostWithVramIndexer
                 };
-                // Keep all indexer keys in VRAM. With an explicit budget, spend any
-                // space above the routed experts on whole QSA K/V layers.
-                let host_base = weights.bytes_of(WeightClass::Embedding) + dflash_pinned_bytes;
+                // Keep all indexer keys in VRAM and spend available headroom above the
+                // routed experts on hot VRAM KV pages shared across all QSA layers.
+                let host_base = weights.bytes_of(WeightClass::Embedding)
+                    + dflash_pinned_bytes
+                    + host_snapshot_bytes;
                 let offload_needed_host = state_mem.kv_bytes_for(pinned_residency).1
                     + host_base
                     + if expert_fit_floor > avail_vram {
@@ -427,7 +443,9 @@ impl HardwarePlanner {
                     } else {
                         0
                     };
-                let kv_residency = if fixed_base + kv_all_vram + routed <= avail_vram {
+                let all_vram_kv_fits = fixed_base + kv_all_vram + routed <= avail_vram
+                    && fixed_weights_and_state + kv_all_vram + routed <= live_kv_ceiling;
+                let kv_residency = if all_vram_kv_fits {
                     KvResidency::Vram
                 } else if kv_data_host > 0
                     && fixed_base + kv_idx_vram <= avail_vram
@@ -464,7 +482,7 @@ impl HardwarePlanner {
                 };
                 fits(
                     "offloaded experts and pinned KV in host RAM",
-                    pinned + kv_host_pinned_bytes + dflash_pinned_bytes,
+                    pinned + kv_host_pinned_bytes + dflash_pinned_bytes + host_snapshot_bytes,
                     input.host_ram_bytes,
                 )?;
                 placements.push(Placement {

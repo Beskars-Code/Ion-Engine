@@ -53,7 +53,8 @@ pub fn encode_image_vit(
     let num_patches = grid_h * grid_w;
     let merge = cfg.spatial_merge_size;
 
-    let patches_bf16 = extract_patches_bf16(&resized, cfg.patch_size, cfg.temporal_patch_size, merge);
+    let patches_bf16 =
+        extract_patches_bf16(&resized, cfg.patch_size, cfg.temporal_patch_size, merge);
     let patch_dim = cfg.in_channels * cfg.temporal_patch_size * cfg.patch_size * cfg.patch_size;
     let d = cfg.hidden_size;
 
@@ -62,7 +63,15 @@ pub fn encode_image_vit(
     let mut hidden = GpuBuffer::alloc(num_patches * d * 2)?;
     let proj_w = load_patch_proj(weights, prefix, d, patch_dim)?;
     unsafe {
-        linear.forward(ops, stream, &proj_w.weight, patch_in.ptr(), hidden.ptr(), num_patches, &[])?;
+        linear.forward(
+            ops,
+            stream,
+            &proj_w.weight,
+            patch_in.ptr(),
+            hidden.ptr(),
+            num_patches,
+            &[],
+        )?;
     }
     stream.synchronize()?;
     drop(proj_w);
@@ -72,7 +81,12 @@ pub fn encode_image_vit(
     let pos_bf16 = interpolate_pos_embed(weights, prefix, cfg, grid_h, grid_w, merge)?;
     let pos_gpu = GpuBuffer::from_bytes(&pos_bf16)?;
     unsafe {
-        ops.add_inplace(stream, hidden.ptr(), pos_gpu.ptr(), (num_patches * d) as u32)?;
+        ops.add_inplace(
+            stream,
+            hidden.ptr(),
+            pos_gpu.ptr(),
+            (num_patches * d) as u32,
+        )?;
     }
     stream.synchronize()?;
     drop(pos_gpu);
@@ -202,7 +216,15 @@ fn run_vit_block(
                 eps: 1e-6,
             },
         )?;
-        linear.forward(ops, stream, &qkv_w.weight, norm_buf.ptr(), qkv_buf.ptr(), num_patches, &[])?;
+        linear.forward(
+            ops,
+            stream,
+            &qkv_w.weight,
+            norm_buf.ptr(),
+            qkv_buf.ptr(),
+            num_patches,
+            &[],
+        )?;
         // Split interleaved `[num_patches, 3 * d]` into Q, K, V `[num_patches, d]` directly on GPU.
         ops.split_qkv_rows_bf16(
             stream,
@@ -248,8 +270,21 @@ fn run_vit_block(
                 mask: AttentionMaskMode::Bidirectional,
             },
         )?;
-        linear.forward(ops, stream, &proj_w.weight, attn_out.ptr(), proj_out.ptr(), num_patches, &[])?;
-        ops.add_inplace(stream, hidden.ptr(), proj_out.ptr(), (num_patches * d) as u32)?;
+        linear.forward(
+            ops,
+            stream,
+            &proj_w.weight,
+            attn_out.ptr(),
+            proj_out.ptr(),
+            num_patches,
+            &[],
+        )?;
+        ops.add_inplace(
+            stream,
+            hidden.ptr(),
+            proj_out.ptr(),
+            (num_patches * d) as u32,
+        )?;
     }
 
     let (n2_w, n2_b) = load_norm_pair(weights, &format!("{blk}.norm2"), d)?;
@@ -278,14 +313,35 @@ fn run_vit_block(
                 eps: 1e-6,
             },
         )?;
-        linear.forward(ops, stream, &fc1_w.weight, norm_buf.ptr(), mlp_mid.ptr(), num_patches, &[])?;
+        linear.forward(
+            ops,
+            stream,
+            &fc1_w.weight,
+            norm_buf.ptr(),
+            mlp_mid.ptr(),
+            num_patches,
+            &[],
+        )?;
         ops.gelu_tanh_inplace_bf16(
             stream,
             mlp_mid.ptr(),
             (num_patches * cfg.intermediate_size) as u64,
         )?;
-        linear.forward(ops, stream, &fc2_w.weight, mlp_mid.ptr(), proj_out.ptr(), num_patches, &[])?;
-        ops.add_inplace(stream, hidden.ptr(), proj_out.ptr(), (num_patches * d) as u32)?;
+        linear.forward(
+            ops,
+            stream,
+            &fc2_w.weight,
+            mlp_mid.ptr(),
+            proj_out.ptr(),
+            num_patches,
+            &[],
+        )?;
+        ops.add_inplace(
+            stream,
+            hidden.ptr(),
+            proj_out.ptr(),
+            (num_patches * d) as u32,
+        )?;
     }
     stream.synchronize()?;
     Ok(())
@@ -313,8 +369,18 @@ fn run_merger(
         cfg.hidden_size
     };
     let (nw, nb) = load_norm_pair(weights, &format!("{merger_prefix}.norm"), expected_norm_dim)?;
-    let fc1 = LoadedLinear::load_checked(weights, &format!("{merger_prefix}.linear_fc1"), merged_dim, merged_dim)?;
-    let fc2 = LoadedLinear::load_checked(weights, &format!("{merger_prefix}.linear_fc2"), cfg.out_hidden_size, merged_dim)?;
+    let fc1 = LoadedLinear::load_checked(
+        weights,
+        &format!("{merger_prefix}.linear_fc1"),
+        merged_dim,
+        merged_dim,
+    )?;
+    let fc2 = LoadedLinear::load_checked(
+        weights,
+        &format!("{merger_prefix}.linear_fc2"),
+        cfg.out_hidden_size,
+        merged_dim,
+    )?;
 
     let norm_out = GpuBuffer::alloc(num_patches * cfg.hidden_size * 2)?;
     let mid = GpuBuffer::alloc(merged_tokens * merged_dim * 2)?;
@@ -338,9 +404,25 @@ fn run_merger(
                 eps: 1e-6,
             },
         )?;
-        linear.forward(ops, stream, &fc1.weight, norm_out.ptr(), mid.ptr(), merged_tokens, &[])?;
+        linear.forward(
+            ops,
+            stream,
+            &fc1.weight,
+            norm_out.ptr(),
+            mid.ptr(),
+            merged_tokens,
+            &[],
+        )?;
         ops.gelu_tanh_inplace_bf16(stream, mid.ptr(), (merged_tokens * merged_dim) as u64)?;
-        linear.forward(ops, stream, &fc2.weight, mid.ptr(), out.ptr(), merged_tokens, &[])?;
+        linear.forward(
+            ops,
+            stream,
+            &fc2.weight,
+            mid.ptr(),
+            out.ptr(),
+            merged_tokens,
+            &[],
+        )?;
     }
     stream.synchronize()?;
     out.read_to_vec(merged_tokens * cfg.out_hidden_size * 2)
@@ -369,16 +451,20 @@ fn load_patch_proj(
     let (w_info, wb) = weights
         .tensor(&w_key)
         .ok_or_else(|| EngineError::MissingWeight(w_key.clone()))?;
-    let expected_elems = out_features
-        .checked_mul(in_features)
-        .ok_or_else(|| EngineError::InvalidWeight {
-            name: w_key.clone(),
-            detail: "patch_embed.proj dimensions overflow".into(),
-        })?;
-    let expected_w_bytes = expected_elems.checked_mul(2).ok_or_else(|| EngineError::InvalidWeight {
-        name: w_key.clone(),
-        detail: "patch_embed.proj byte size overflow".into(),
-    })?;
+    let expected_elems =
+        out_features
+            .checked_mul(in_features)
+            .ok_or_else(|| EngineError::InvalidWeight {
+                name: w_key.clone(),
+                detail: "patch_embed.proj dimensions overflow".into(),
+            })?;
+    let expected_w_bytes =
+        expected_elems
+            .checked_mul(2)
+            .ok_or_else(|| EngineError::InvalidWeight {
+                name: w_key.clone(),
+                detail: "patch_embed.proj byte size overflow".into(),
+            })?;
     let actual_out = w_info.shape.first().copied().unwrap_or(0) as usize;
     let actual_elems: usize = w_info
         .shape
@@ -432,7 +518,12 @@ fn smart_resize_dims(w: u32, h: u32, unit: u32, min_px: u64, max_px: u64) -> (u3
 }
 
 /// Extracts `[num_patches, C * T * P * P]` patches in 2x2 spatial-merge block order.
-fn extract_patches_bf16(img: &ImageBuffer, patch: usize, temp_patch: usize, merge: usize) -> Vec<u8> {
+fn extract_patches_bf16(
+    img: &ImageBuffer,
+    patch: usize,
+    temp_patch: usize,
+    merge: usize,
+) -> Vec<u8> {
     let gh = (img.height as usize) / patch;
     let gw = (img.width as usize) / patch;
     let patch_dim = 3 * temp_patch * patch * patch;
@@ -448,7 +539,8 @@ fn extract_patches_bf16(img: &ImageBuffer, patch: usize, temp_patch: usize, merg
                         for _t in 0..temp_patch {
                             for dy in 0..patch {
                                 for dx in 0..patch {
-                                    let idx = ((py0 + dy) * (img.width as usize) + (px0 + dx)) * 4 + c;
+                                    let idx =
+                                        ((py0 + dy) * (img.width as usize) + (px0 + dx)) * 4 + c;
                                     let v = (img.rgba[idx] as f32 / 255.0 - IMAGENET_MEAN[c])
                                         / IMAGENET_STD[c];
                                     floats.push(v);
@@ -485,8 +577,10 @@ fn interpolate_pos_embed(
         for bw in 0..(grid_w / merge) {
             for sh in 0..merge {
                 for sw in 0..merge {
-                    let y = (bh * merge + sh) as f32 * (side - 1) as f32 / (grid_h - 1).max(1) as f32;
-                    let x = (bw * merge + sw) as f32 * (side - 1) as f32 / (grid_w - 1).max(1) as f32;
+                    let y =
+                        (bh * merge + sh) as f32 * (side - 1) as f32 / (grid_h - 1).max(1) as f32;
+                    let x =
+                        (bw * merge + sw) as f32 * (side - 1) as f32 / (grid_w - 1).max(1) as f32;
                     let y0 = (y.floor() as usize).min(side - 1);
                     let x0 = (x.floor() as usize).min(side - 1);
                     let y1 = (y0 + 1).min(side - 1);

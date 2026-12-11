@@ -738,9 +738,8 @@ extern "C" __global__ void ion_moe_grouped_down_accum_quant(
 static constexpr uint32_t MOE_TILE_M = 8u;
 static constexpr uint32_t MOE_MAX_GROUP_EXPERTS = 512u;
 
-// Builds sorted route indices and tile descriptors (`expert_id`, `start`, `len <= 8`).
-// Grid: (1, 1, 1), Block: (256, 1, 1). Requires `num_experts <= 512`.
-extern "C" __global__ void ion_moe_build_expert_tiles(
+template<uint32_t TileM>
+__device__ __forceinline__ void moe_build_expert_tiles_impl(
     const uint32_t* topk_ids,
     uint32_t* sorted_routes,
     uint32_t* tile_experts,
@@ -769,7 +768,60 @@ extern "C" __global__ void ion_moe_build_expert_tiles(
     }
     __syncthreads();
 
-    if (threadIdx.x == 0u) {
+    if (num_experts <= 256u && blockDim.x == 256u) {
+        const uint32_t tid = threadIdx.x;
+        const uint32_t lane = tid & 31u;
+        const uint32_t warp = tid >> 5;
+        const uint32_t c = (tid < num_experts) ? s_counts[tid] : 0u;
+        const uint32_t tc = (c + TileM - 1u) / TileM;
+
+        uint32_t inc_c = c;
+        uint32_t inc_t = tc;
+        #pragma unroll
+        for (uint32_t off = 1u; off < 32u; off <<= 1) {
+            const uint32_t nc = __shfl_up_sync(0xffffffffu, inc_c, off);
+            const uint32_t nt = __shfl_up_sync(0xffffffffu, inc_t, off);
+            if (lane >= off) {
+                inc_c += nc;
+                inc_t += nt;
+            }
+        }
+        __shared__ uint32_t s_warp_c[8];
+        __shared__ uint32_t s_warp_t[8];
+        if (lane == 31u) {
+            s_warp_c[warp] = inc_c;
+            s_warp_t[warp] = inc_t;
+        }
+        __syncthreads();
+        if (warp == 0u && lane < 8u) {
+            uint32_t wc = s_warp_c[lane];
+            uint32_t wt = s_warp_t[lane];
+            #pragma unroll
+            for (uint32_t off = 1u; off < 8u; off <<= 1) {
+                const uint32_t nc = __shfl_up_sync(0xffu, wc, off);
+                const uint32_t nt = __shfl_up_sync(0xffu, wt, off);
+                if (lane >= off) {
+                    wc += nc;
+                    wt += nt;
+                }
+            }
+            s_warp_c[lane] = wc;
+            s_warp_t[lane] = wt;
+            if (lane == 7u) {
+                *out_tile_count = wt;
+            }
+        }
+        __syncthreads();
+        if (tid < num_experts) {
+            const uint32_t warp_off_c = (warp > 0u) ? s_warp_c[warp - 1u] : 0u;
+            const uint32_t warp_off_t = (warp > 0u) ? s_warp_t[warp - 1u] : 0u;
+            const uint32_t ex_c = warp_off_c + inc_c - c;
+            const uint32_t ex_t = warp_off_t + inc_t - tc;
+            s_offsets[tid] = ex_c;
+            s_cursors[tid] = ex_c;
+            s_tile_base[tid] = ex_t;
+        }
+    } else if (threadIdx.x == 0u) {
         uint32_t run_items = 0u;
         uint32_t run_tiles = 0u;
         for (uint32_t e = 0u; e < num_experts; ++e) {
@@ -778,7 +830,7 @@ extern "C" __global__ void ion_moe_build_expert_tiles(
             s_cursors[e] = run_items;
             s_tile_base[e] = run_tiles;
             run_items += c;
-            run_tiles += (c + MOE_TILE_M - 1u) / MOE_TILE_M;
+            run_tiles += (c + TileM - 1u) / TileM;
         }
         *out_tile_count = run_tiles;
     }
@@ -800,14 +852,53 @@ extern "C" __global__ void ion_moe_build_expert_tiles(
         }
         uint32_t base_item = s_offsets[e];
         uint32_t tile_id = s_tile_base[e];
-        for (uint32_t off = 0u; off < c; off += MOE_TILE_M) {
-            uint32_t len = (c - off < MOE_TILE_M) ? (c - off) : MOE_TILE_M;
+        for (uint32_t off = 0u; off < c; off += TileM) {
+            uint32_t len = (c - off < TileM) ? (c - off) : TileM;
             tile_experts[tile_id] = e;
             tile_starts[tile_id] = base_item + off;
             tile_lens[tile_id] = len;
             ++tile_id;
         }
     }
+}
+
+// Builds sorted route indices and tile descriptors (`expert_id`, `start`, `len <= 8`).
+// Grid: (1, 1, 1), Block: (256, 1, 1). Requires `num_experts <= 512`.
+extern "C" __global__ void ion_moe_build_expert_tiles(
+    const uint32_t* topk_ids,
+    uint32_t* sorted_routes,
+    uint32_t* tile_experts,
+    uint32_t* tile_starts,
+    uint32_t* tile_lens,
+    uint32_t* out_tile_count,
+    uint32_t* out_expert_counts,
+    uint32_t total_items,
+    uint32_t num_experts
+) {
+    moe_build_expert_tiles_impl<MOE_TILE_M>(
+        topk_ids, sorted_routes, tile_experts, tile_starts, tile_lens,
+        out_tile_count, out_expert_counts, total_items, num_experts
+    );
+}
+
+// Builds compacted per-expert tiles of up to 16 routes (`len in 1..=16`) for M=16 tree verify.
+// Packs all active routes contiguously so experts hit by <=8 tokens skip the second MMA pass.
+// Grid: (1, 1, 1), Block: (256, 1, 1). Requires `num_experts <= 512`.
+extern "C" __global__ void ion_moe_build_expert_tiles_m16(
+    const uint32_t* topk_ids,
+    uint32_t* sorted_routes,
+    uint32_t* tile_experts,
+    uint32_t* tile_starts,
+    uint32_t* tile_lens,
+    uint32_t* out_tile_count,
+    uint32_t* out_expert_counts,
+    uint32_t total_items,
+    uint32_t num_experts
+) {
+    moe_build_expert_tiles_impl<16u>(
+        topk_ids, sorted_routes, tile_experts, tile_starts, tile_lens,
+        out_tile_count, out_expert_counts, total_items, num_experts
+    );
 }
 
 // Multi-token dot product sharing one weight row read across `tile_len <= 8` activation rows.

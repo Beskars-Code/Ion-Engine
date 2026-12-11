@@ -489,9 +489,7 @@ impl KernelOps {
             mut wout,
             mut pix_offset,
             mut pix_count,
-        ) = (
-            cin, hin, win, k, stride, pad, wout, pix_offset, pix_count,
-        );
+        ) = (cin, hin, win, k, stride, pad, wout, pix_offset, pix_count);
         let mut params = [
             (&raw mut x_p).cast::<c_void>(),
             (&raw mut col_p).cast::<c_void>(),
@@ -628,9 +626,8 @@ impl KernelOps {
         factor_t: u32,
         factor_s: u32,
     ) -> Result<()> {
-        let total = (out_c as u64)
-            * ((h as u64) * (factor_s as u64))
-            * ((w as u64) * (factor_s as u64));
+        let total =
+            (out_c as u64) * ((h as u64) * (factor_s as u64)) * ((w as u64) * (factor_s as u64));
         if total == 0 {
             return Ok(());
         }

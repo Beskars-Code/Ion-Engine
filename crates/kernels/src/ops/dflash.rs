@@ -40,7 +40,43 @@ impl From<DevicePtr> for DflashScalar {
     }
 }
 
+/// Stream-ordered parameter block uploaded before the fused DFlash2 tree-verify graph.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DflashTreeParams {
+    pub pos: u32,
+    pub anchor: u32,
+    pub sam_len: u32,
+    pub conv_k: u32,
+    pub ple_k: u32,
+    pub ple_dilation: u32,
+    pub pad0: u32,
+    pub pad1: u32,
+    pub sample_seed: u64,
+    pub sam_tokens: [u32; 8],
+}
+const _: () = assert!(size_of::<DflashTreeParams>() == 72);
+
 impl KernelOps {
+    /// # Safety
+    /// `dst` must be an 8-byte aligned 72-byte writable device buffer live on `stream`.
+    pub unsafe fn dflash_set_tree_params(
+        &self,
+        stream: &Stream,
+        dst: DevicePtr,
+        val: DflashTreeParams,
+    ) -> Result<()> {
+        launch!(
+            self,
+            stream,
+            c"ion_dflash_set_tree_params",
+            [1, 1, 1],
+            1,
+            dst.0,
+            val,
+        )
+    }
+
     /// # Safety
     /// `params` must be an 8-byte aligned 32-byte buffer shared with the selector.
     #[allow(clippy::too_many_arguments)]
@@ -242,18 +278,21 @@ impl KernelOps {
         )
     }
 
-    /// Causal grouped attention over the context ring and the draft block.
+    /// Causal grouped attention over the context ring and the draft block
+    /// (GQA-8 shared + 16-way split-KV using caller-supplied `partial` scratch >= 1,064,960 B).
     ///
     /// # Safety
     /// The BF16 buffers must hold packed, already rotated `qkv[8,2560]`,
     /// two committed K/V caches of `[2048,2,128]` and disjoint `out[8,2048]`
-    /// until completion. `pos` is the number of committed target rows.
+    /// until completion. `partial` must hold at least `8 * 16 * 16 * 130` f32s.
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn dflash_attn(
         &self,
         stream: &Stream,
         qkv: DevicePtr,
         k_cache: DevicePtr,
         v_cache: DevicePtr,
+        partial: DevicePtr,
         out: DevicePtr,
         pos: impl Into<DflashScalar>,
     ) -> Result<()> {
@@ -261,15 +300,24 @@ impl KernelOps {
         launch!(
             self,
             stream,
-            c"ion_dflash_attn",
-            [4, 16, 1],
+            c"ion_dflash_attn_split",
+            [2, 4, 16],
             256,
             qkv.0,
             k_cache.0,
             v_cache.0,
-            out.0,
+            partial.0,
             pos,
             dynamic,
+        )?;
+        launch!(
+            self,
+            stream,
+            c"ion_dflash_attn_combine",
+            [8, 16, 1],
+            128,
+            partial.0,
+            out.0,
         )
     }
 
@@ -354,6 +402,51 @@ impl KernelOps {
             succ_cb.0,
             out_tokens.0,
             out_parents.0,
+            tree_temp,
+        )
+    }
+
+    /// Zero-sync fused DFlash2 tree selector + SAM branch merge + DFS ordering + target
+    /// `TreeVerifyMeta` / `token_ids` / `decode_pos` / `sample_seed` writer.
+    ///
+    /// # Safety
+    /// `tree_params` holds a live `DflashTreeParams`; all output/target buffers stay live on `stream`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn dflash_select_tree_verify(
+        &self,
+        stream: &Stream,
+        tree_params: DevicePtr,
+        candidate_ids: DevicePtr,
+        unary: DevicePtr,
+        h_proj: DevicePtr,
+        pred_cb: DevicePtr,
+        succ_cb: DevicePtr,
+        out_tokens: DevicePtr,
+        out_parents: DevicePtr,
+        target_token_ids: DevicePtr,
+        target_decode_pos: DevicePtr,
+        target_tree_meta: DevicePtr,
+        target_sample_seed: DevicePtr,
+        tree_temp: f32,
+    ) -> Result<()> {
+        launch!(
+            self,
+            stream,
+            c"ion_dflash_select_tree_verify",
+            [1, 1, 1],
+            512,
+            tree_params.0,
+            candidate_ids.0,
+            unary.0,
+            h_proj.0,
+            pred_cb.0,
+            succ_cb.0,
+            out_tokens.0,
+            out_parents.0,
+            target_token_ids.0,
+            target_decode_pos.0,
+            target_tree_meta.0,
+            target_sample_seed.0,
             tree_temp,
         )
     }

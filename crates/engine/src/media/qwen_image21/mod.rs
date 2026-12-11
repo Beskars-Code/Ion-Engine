@@ -10,8 +10,8 @@ pub mod dit;
 pub mod vae;
 
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 const HIRES_PIXEL_THRESHOLD: u64 = 4_500_000;
@@ -41,9 +41,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use ion_hal::{Context, Stream};
 use ion_kernels::KernelOps;
 use ion_kernels::linear::MediaLinearRunner;
-use ion_model::{
-    ModelManifest, Qwen3VlConfig, QwenImage21Config, QwenImage21VaeConfig,
-};
+use ion_model::{ModelManifest, Qwen3VlConfig, QwenImage21Config, QwenImage21VaeConfig};
 
 use self::dit::{FirstBlockCache, QwenImage21DiT};
 use self::vae::QwenImage21Vae;
@@ -177,7 +175,8 @@ impl QwenImage21Pipeline {
         check_cancelled(cancel)?;
         let started = Instant::now();
 
-        let dit_cfg = QwenImage21Config::from_json(&self.manifest.read_component_json("transformer")?)?;
+        let dit_cfg =
+            QwenImage21Config::from_json(&self.manifest.read_component_json("transformer")?)?;
         let vae_cfg = QwenImage21VaeConfig::from_json(&self.manifest.read_component_json("vae")?)?;
         let te_cfg = Qwen3VlConfig::from_json(&self.manifest.read_component_json("text_encoder")?)?;
         if te_cfg.text_config.hidden_size != dit_cfg.context_in_dim {
@@ -286,8 +285,12 @@ impl QwenImage21Pipeline {
                             &aligned_inputs,
                             style,
                         )?;
-                        self.prompt_cache
-                            .insert(&req.prompt, &aligned_inputs, style, encoded.clone());
+                        self.prompt_cache.insert(
+                            &req.prompt,
+                            &aligned_inputs,
+                            style,
+                            encoded.clone(),
+                        );
                         encoded
                     }
                 };
@@ -303,8 +306,12 @@ impl QwenImage21Pipeline {
                                 &aligned_inputs,
                                 style,
                             )?;
-                            self.prompt_cache
-                                .insert(neg_str, &aligned_inputs, style, encoded.clone());
+                            self.prompt_cache.insert(
+                                neg_str,
+                                &aligned_inputs,
+                                style,
+                                encoded.clone(),
+                            );
                             Some(encoded)
                         }
                     }
@@ -336,7 +343,10 @@ impl QwenImage21Pipeline {
             for aligned in &aligned_inputs {
                 check_cancelled(cancel)?;
                 let lat_chw = vae.encode(&self.ops, &self.linear, &self.stream, aligned)?;
-                let (ch_h, ch_w) = ((aligned.height / 16) as usize, (aligned.width / 16) as usize);
+                let (ch_h, ch_w) = (
+                    (aligned.height / 16) as usize,
+                    (aligned.width / 16) as usize,
+                );
                 let packed = chw_to_hwc(&lat_chw, vae_cfg.z_dim, ch_h, ch_w);
                 cond_latents.push((packed, ch_h, ch_w));
             }
@@ -489,8 +499,8 @@ impl QwenImage21Pipeline {
                 && coarse_sched.steps() >= 12
                 && self.free_vram_bytes() >= tc_needed;
             let mut pos_fb = teacache_ok.then(|| FirstBlockCache::new(TEACACHE_THRESHOLD));
-            let mut neg_fb =
-                (teacache_ok && neg_cond.is_some()).then(|| FirstBlockCache::new(TEACACHE_THRESHOLD));
+            let mut neg_fb = (teacache_ok && neg_cond.is_some())
+                .then(|| FirstBlockCache::new(TEACACHE_THRESHOLD));
             let mut prev_step: Option<(Vec<f32>, f32)> = None;
             self.emit(
                 on_progress,
@@ -739,8 +749,8 @@ impl QwenImage21Pipeline {
                 && schedule.steps() >= 16
                 && self.free_vram_bytes() >= tc_needed;
             let mut pos_fb = teacache_ok.then(|| FirstBlockCache::new(TEACACHE_THRESHOLD));
-            let mut neg_fb =
-                (teacache_ok && neg_cond.is_some()).then(|| FirstBlockCache::new(TEACACHE_THRESHOLD));
+            let mut neg_fb = (teacache_ok && neg_cond.is_some())
+                .then(|| FirstBlockCache::new(TEACACHE_THRESHOLD));
             let mut prev_step: Option<(Vec<f32>, f32)> = None;
             self.emit(
                 on_progress,

@@ -11,18 +11,20 @@ use std::mem::{offset_of, size_of};
 use ion_hal::{GraphCapture, Region};
 use ion_kernels::linear::WeightFormat;
 use ion_kernels::ops::{
-    DilatedConvArgs, GdnCommitLayer, GdnConvArgs, GdnRecurrenceArgs, GroupedRmsNormArgs,
-    HeadNormRopeArgs, KvAppendArgs, MAX_TREE_NODES, PleGatedValueArgs, PleGatherGpuArgs,
-    QsaCommitQuantLayer, QsaCompressIdxLayer, QsaFlashDecodeArgs, QsaIndexCompressedArgs,
-    QsaIndexOfficialArgs, QsaStageKvArgs, SampleArgs, TreeAcceptedPath, TreeVerifyMeta,
+    DflashTreeParams, DilatedConvArgs, GdnCommitLayer, GdnConvArgs, GdnRecurrenceArgs,
+    GroupedRmsNormArgs, HeadNormRopeArgs, KvAppendArgs, MAX_TREE_NODES, PleGatedValueArgs,
+    PleGatherGpuArgs, QsaCommitQuantLayer, QsaCompressIdxLayer, QsaFlashDecodeArgs,
+    QsaIndexCompressedArgs, QsaIndexOfficialArgs, QsaStageKvArgs, SampleArgs, TreeAcceptedPath,
+    TreeVerifyMeta,
 };
 use ion_model::{FfnSpec, MixerSpec};
 
 use super::spec_sample::{DRAW_SEED_STRIDE, sampling_seed};
 use super::{
     CapturedDecodeGraph, EngineError, LayerPleWeights, MixerWeights, PleSource, QSA_DECODE_SPLITS,
-    Qwen4Runtime, Result, SamplingParams, SequenceId, append_ple_row_for_token, run_final_norm,
-    run_hyperconn_in, run_hyperconn_out, run_moe_ffn,
+    Qwen4Runtime, Result, SamplingParams, SequenceId, VerifyTreeTailKey, append_ple_row_for_token,
+    run_final_norm, run_hyperconn_in, run_hyperconn_in_from_normed, run_hyperconn_out_and_norm,
+    run_moe_ffn,
 };
 use crate::plan::KvPrecision;
 use crate::runtime::scratch::{LM_ARGMAX_BLOCKS, kv_row_and_scale_bytes};
@@ -38,7 +40,7 @@ impl Qwen4Runtime {
         let Some(ring) = &self.spec_ring else {
             return false;
         };
-        if ring.tree_gdn_checkpoints.is_none() || ring.replay.is_empty() {
+        if ring.replay.is_empty() {
             return false;
         }
         for (layer_idx, layer) in self.config.layers.iter().enumerate() {
@@ -67,6 +69,361 @@ impl Qwen4Runtime {
             }
         }
         true
+    }
+
+    fn tree_conv_and_ple_params(&self) -> (u32, u32, u32) {
+        let conv_k = self
+            .config
+            .layers
+            .iter()
+            .find_map(|l| match l.mixer {
+                MixerSpec::GatedDeltaNet { conv_kernel, .. } => Some(conv_kernel),
+                MixerSpec::SparseAttention { .. } => None,
+            })
+            .unwrap_or(4);
+        let (ple_k, ple_dilation) = self
+            .weights
+            .layers
+            .iter()
+            .find_map(|l| match l.ple {
+                Some(LayerPleWeights::Official {
+                    conv_kernel,
+                    dilation,
+                    ..
+                }) => Some((conv_kernel, dilation)),
+                _ => None,
+            })
+            .unwrap_or((2, 1));
+        (conv_k, ple_k, ple_dilation)
+    }
+
+    fn can_graph_sample_tree(&self, n: usize, sampling: &SamplingParams) -> bool {
+        let vocab = self.config.vocab_size;
+        let k = sampling.top_k;
+        if !(2..=64).contains(&k)
+            || k >= vocab
+            || sampling.temperature <= 0.0
+            || !sampling.temperature.is_finite()
+            || vocab > (1 << 24)
+        {
+            return false;
+        }
+        let tiles = vocab.div_ceil(1024);
+        let keys = tiles * k;
+        let words = 4 + 2 * (keys + keys.div_ceil(1024) * k);
+        if words > vocab {
+            return false;
+        }
+        let row_scratch_bytes = SampleArgs::shortlist_row_bytes(vocab, k, true);
+        let max_chunk = (self.scratch.qkv_conv.bytes() / row_scratch_bytes).min(n);
+        if max_chunk < 2 {
+            return false;
+        }
+        let rem = n % max_chunk;
+        rem == 0 || rem >= 2
+    }
+
+    fn use_typical_acceptance(&self) -> bool {
+        matches!(
+            self.acceptance_policy,
+            crate::speculative::AcceptancePolicy::TypicalRatio { ratio } if ratio > 0.0
+        )
+    }
+
+    /// Returns true when the zero-sync fused `DFlash2 -> Target pre_ple -> PLE -> post_ple`
+    /// pipeline can run for `id` (slot 0, `M = 16`, non-stochastic DFlash2).
+    pub(crate) fn fused_dflash_tree_enabled(&self, id: SequenceId) -> bool {
+        self.tree_verify_enabled()
+            && self.scratch.max_tokens >= MAX_TREE_NODES
+            && self.slot_map.get(&id).copied() == Some(0)
+    }
+
+    /// Zero-bubble fused DFlash2 draft + target `M = 16` tree verification:
+    /// runs DFlash2 + SAM branch merge + DFS + `TreeVerifyMeta` on GPU, launches target
+    /// `embed + layers 0..ple_split` immediately with ZERO host sync, overlaps the 128-byte
+    /// tree readout + host PLE lookup with Layer 0..1 execution, and finishes with the captured
+    /// greedy or sampled tail graph (`layers[ple_split..40] + lm_head + sample/argmax + edge_logits`).
+    pub(crate) fn draft_and_verify_dflash_tree(
+        &mut self,
+        id: SequenceId,
+        anchor: u32,
+        sam_tokens: &[u32],
+        tree_temp: f32,
+        sampling: &SamplingParams,
+    ) -> Result<(usize, Vec<u32>, Vec<u32>)> {
+        let slot = *self
+            .slot_map
+            .get(&id)
+            .ok_or(EngineError::InvalidSequence(id.0))?;
+        let n = MAX_TREE_NODES;
+        let base_pos = self.slots[slot].pos();
+        let cap = self.max_context.min(self.slots[slot].kv_capacity_tokens());
+        if base_pos + 8 > cap {
+            return Err(EngineError::SequenceOverflow {
+                len: base_pos + 8,
+                max: cap,
+            });
+        }
+
+        let greedy = sampling.temperature <= 0.0 || sampling.top_k == 1;
+        let first_draw = self.slot_draw_counters[slot].wrapping_add(1);
+        let sample_seed = if greedy {
+            0u64
+        } else {
+            sampling_seed(sampling, first_draw)
+        };
+        let (conv_k, ple_k, ple_dilation) = self.tree_conv_and_ple_params();
+        let mut sam_arr = [0u32; 8];
+        let sam_len = sam_tokens.len().min(7);
+        for (dst, &tok) in sam_arr[..sam_len].iter_mut().zip(&sam_tokens[..sam_len]) {
+            *dst = tok;
+        }
+        let tree_params = DflashTreeParams {
+            pos: base_pos as u32,
+            anchor,
+            sam_len: sam_len as u32,
+            conv_k,
+            ple_k,
+            ple_dilation,
+            pad0: 0,
+            pad1: 0,
+            sample_seed,
+            sam_tokens: sam_arr,
+        };
+
+        self.prepare_tiered_step()?;
+
+        // 1. Launch DFlash2 fused tree-verify graph + async 128-byte D2H + event (ZERO host sync).
+        {
+            let df = self
+                .dflash
+                .as_mut()
+                .expect("fused_dflash_tree_enabled requires DFlash2");
+            // SAFETY: target buffers and weights stay live on `self.stream` through verification.
+            unsafe {
+                df.model.propose_tree_verify_async(
+                    slot,
+                    tree_params,
+                    self.weights.embed_tokens,
+                    &self.weights.lm_head,
+                    self.scratch.token_ids.device_ptr(),
+                    self.scratch.decode_pos.device_ptr(),
+                    self.scratch.tree_meta.device_ptr(),
+                    self.scratch.sample_seed.device_ptr(),
+                    &self.stream,
+                    tree_temp,
+                )?;
+            }
+        }
+
+        let num_layers = self.config.layers.len();
+        let ple_split = if self.ple_ring.is_some() || self.weights.unified_ple.is_some() {
+            self.weights.layers.iter().position(|l| l.ple.is_some())
+        } else {
+            None
+        };
+        let use_typical = self.use_typical_acceptance();
+        let graph_sampled = !greedy && self.can_graph_sample_tree(n, sampling);
+        let all_hot = self.slots[slot].all_kv_hot(base_pos);
+        let kv_staged = !all_hot;
+        let stage_idx = usize::from(kv_staged);
+        let tail_key = VerifyTreeTailKey {
+            greedy,
+            temp_bits: if graph_sampled {
+                sampling.temperature.to_bits()
+            } else {
+                0
+            },
+            top_k: if graph_sampled { sampling.top_k } else { 0 },
+            top_p_bits: if graph_sampled {
+                sampling.top_p.to_bits()
+            } else {
+                0
+            },
+            use_typical: use_typical && (greedy || graph_sampled),
+            kv_staged,
+        };
+
+        // 2. Launch target `pre_ple` (embed + Layers 0..ple_split) IMMEDIATELY with zero sync,
+        // then overlap the lightweight DFlash2 tree readout + PLE lookup with Layer 0..1 on GPU!
+        let tree = if slot == 0 && self.graphs.verify_tree_warmed {
+            if let Some(split_at) = ple_split {
+                if self.graphs.verify_tree_pre_ple[stage_idx].is_none() {
+                    self.stream.synchronize()?;
+                    let cap_pre = GraphCapture::begin(&self.stream)?;
+                    self.record_verify_tree_range(
+                        slot,
+                        base_pos,
+                        n,
+                        0..split_at,
+                        true,
+                        all_hot,
+                        None,
+                    )?;
+                    self.graphs.verify_tree_pre_ple[stage_idx] = Some(cap_pre.finish()?);
+                }
+                self.graphs.verify_tree_pre_ple[stage_idx]
+                    .as_ref()
+                    .expect("captured pre_ple")
+                    .replay(&self.stream)?;
+
+                // Wait ONLY for DFlash2's 128-byte tree readout while Layer 0..1 execute on GPU.
+                let (dfs_ids, dfs_parents) = self
+                    .dflash
+                    .as_ref()
+                    .expect("DFlash2 attached")
+                    .model
+                    .wait_tree_verify_nodes()?;
+                let tree = DraftTree::from_dfs_nodes(&dfs_ids, &dfs_parents).ok_or_else(|| {
+                    EngineError::InvalidWeight {
+                        name: "DFlash2 fused tree".into(),
+                        detail: "GPU DFS tree failed topological validation".into(),
+                    }
+                })?;
+                self.enqueue_ple_prefetch_tree(slot, &tree, true)?;
+
+                let tail_matches = self.graphs.verify_tree_tail.as_ref().is_some_and(|(k, g)| {
+                    *k == tail_key && matches!(g, CapturedDecodeGraph::Single(_))
+                });
+                if !tail_matches {
+                    self.stream.synchronize()?;
+                    let cap_post = GraphCapture::begin(&self.stream)?;
+                    self.record_verify_tree_range(
+                        slot,
+                        base_pos,
+                        n,
+                        split_at..num_layers,
+                        false,
+                        all_hot,
+                        Some((tail_key, sampling)),
+                    )?;
+                    self.graphs.verify_tree_tail =
+                        Some((tail_key, CapturedDecodeGraph::Single(cap_post.finish()?)));
+                }
+                match &self
+                    .graphs
+                    .verify_tree_tail
+                    .as_ref()
+                    .expect("captured post_ple")
+                    .1
+                {
+                    CapturedDecodeGraph::Single(post_ple) => post_ple.replay(&self.stream)?,
+                    CapturedDecodeGraph::SplitPle { .. } => {
+                        unreachable!("tail graph stores post_ple as Single")
+                    }
+                }
+                tree
+            } else {
+                let tail_matches = self.graphs.verify_tree_tail.as_ref().is_some_and(|(k, g)| {
+                    *k == tail_key && matches!(g, CapturedDecodeGraph::Single(_))
+                });
+                if !tail_matches {
+                    self.stream.synchronize()?;
+                    let capture = GraphCapture::begin(&self.stream)?;
+                    self.record_verify_tree_range(
+                        slot,
+                        base_pos,
+                        n,
+                        0..num_layers,
+                        true,
+                        all_hot,
+                        Some((tail_key, sampling)),
+                    )?;
+                    self.graphs.verify_tree_tail =
+                        Some((tail_key, CapturedDecodeGraph::Single(capture.finish()?)));
+                }
+                match &self
+                    .graphs
+                    .verify_tree_tail
+                    .as_ref()
+                    .expect("captured full tree graph")
+                    .1
+                {
+                    CapturedDecodeGraph::Single(graph) => graph.replay(&self.stream)?,
+                    CapturedDecodeGraph::SplitPle { .. } => {
+                        unreachable!("non-PLE verify_tree uses Single graph")
+                    }
+                }
+                let (dfs_ids, dfs_parents) = self
+                    .dflash
+                    .as_ref()
+                    .expect("DFlash2 attached")
+                    .model
+                    .wait_tree_verify_nodes()?;
+                DraftTree::from_dfs_nodes(&dfs_ids, &dfs_parents).ok_or_else(|| {
+                    EngineError::InvalidWeight {
+                        name: "DFlash2 fused tree".into(),
+                        detail: "GPU DFS tree failed topological validation".into(),
+                    }
+                })?
+            }
+        } else {
+            let tree = if let Some(split_at) = ple_split {
+                self.record_verify_tree_range(slot, base_pos, n, 0..split_at, true, all_hot, None)?;
+                let (dfs_ids, dfs_parents) = self
+                    .dflash
+                    .as_ref()
+                    .expect("DFlash2 attached")
+                    .model
+                    .wait_tree_verify_nodes()?;
+                let tree = DraftTree::from_dfs_nodes(&dfs_ids, &dfs_parents).ok_or_else(|| {
+                    EngineError::InvalidWeight {
+                        name: "DFlash2 fused tree".into(),
+                        detail: "GPU DFS tree failed topological validation".into(),
+                    }
+                })?;
+                self.enqueue_ple_prefetch_tree(slot, &tree, true)?;
+                self.record_verify_tree_range(
+                    slot,
+                    base_pos,
+                    n,
+                    split_at..num_layers,
+                    false,
+                    all_hot,
+                    Some((tail_key, sampling)),
+                )?;
+                tree
+            } else {
+                self.record_verify_tree_range(
+                    slot,
+                    base_pos,
+                    n,
+                    0..num_layers,
+                    true,
+                    all_hot,
+                    Some((tail_key, sampling)),
+                )?;
+                let (dfs_ids, dfs_parents) = self
+                    .dflash
+                    .as_ref()
+                    .expect("DFlash2 attached")
+                    .model
+                    .wait_tree_verify_nodes()?;
+                DraftTree::from_dfs_nodes(&dfs_ids, &dfs_parents).ok_or_else(|| {
+                    EngineError::InvalidWeight {
+                        name: "DFlash2 fused tree".into(),
+                        detail: "GPU DFS tree failed topological validation".into(),
+                    }
+                })?
+            };
+            if slot == 0 {
+                self.graphs.verify_tree_warmed = true;
+            }
+            tree
+        };
+
+        let max_depth = tree.depths.iter().copied().max().unwrap_or(0) as usize;
+        let (committed, emitted) = self.finish_verify_tree(
+            slot,
+            base_pos,
+            &tree,
+            sampling,
+            greedy,
+            graph_sampled,
+            use_typical,
+            first_draw,
+        )?;
+        Ok((max_depth, committed, emitted))
     }
 
     /// Verifies a DFS-ordered [`DraftTree`] (`<= 16` nodes) in one batched target pass,
@@ -113,30 +470,16 @@ impl Qwen4Runtime {
             }
         }
 
-        // Build per-tree metadata for GDN conv/checkpoints, QSA ancestor masks/depths, and PLE conv.
-        let conv_k = self
-            .config
-            .layers
-            .iter()
-            .find_map(|l| match l.mixer {
-                MixerSpec::GatedDeltaNet { conv_kernel, .. } => Some(conv_kernel),
-                MixerSpec::SparseAttention { .. } => None,
-            })
-            .unwrap_or(4);
-        let (ple_k, ple_dilation) = self
-            .weights
-            .layers
-            .iter()
-            .find_map(|l| match l.ple {
-                Some(LayerPleWeights::Official {
-                    conv_kernel,
-                    dilation,
-                    ..
-                }) => Some((conv_kernel, dilation)),
-                _ => None,
-            })
-            .unwrap_or((2, 1));
+        let (conv_k, ple_k, ple_dilation) = self.tree_conv_and_ple_params();
         let meta = tree.build_gpu_meta(conv_k, ple_k, ple_dilation);
+
+        let greedy = sampling.temperature <= 0.0 || sampling.top_k == 1;
+        let first_draw = self.slot_draw_counters[slot].wrapping_add(1);
+        let sample_seed = if greedy {
+            0u64
+        } else {
+            sampling_seed(sampling, first_draw)
+        };
 
         let token_bytes: Vec<u8> = tree.tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
         // SAFETY: `TreeVerifyMeta` is `#[repr(C)]` of `u32`/`i32` arrays with no padding.
@@ -148,32 +491,69 @@ impl Qwen4Runtime {
             &token_bytes,
             base_pos as u32,
             meta_bytes,
+            sample_seed,
             &self.scratch.token_ids,
             &self.scratch.decode_pos,
             &self.scratch.tree_meta,
+            &self.scratch.sample_seed,
             &self.stream,
         )?;
 
-        // Two-stage SplitPle CUDA Graph: launches `embed + layers 0..ple_layer` immediately
-        // while the CPU runs non-blocking user-space PLE gather + same-stream 64 KiB H2D,
-        // overlapping Layer 0 with the host PLE lookup with zero cross-stream WDDM fence.
         let num_layers = self.config.layers.len();
-        let ple_split = if self.ple_ring.is_some() {
+        let ple_split = if self.ple_ring.is_some() || self.weights.unified_ple.is_some() {
             self.weights.layers.iter().position(|l| l.ple.is_some())
         } else {
             None
         };
+        let use_typical = self.use_typical_acceptance();
+        let graph_sampled = !greedy && self.can_graph_sample_tree(n, sampling);
+        let all_hot = self.slots[slot].all_kv_hot(base_pos);
+        let kv_staged = !all_hot;
+        let stage_idx = usize::from(kv_staged);
+        let tail_key = VerifyTreeTailKey {
+            greedy,
+            temp_bits: if graph_sampled {
+                sampling.temperature.to_bits()
+            } else {
+                0
+            },
+            top_k: if graph_sampled { sampling.top_k } else { 0 },
+            top_p_bits: if graph_sampled {
+                sampling.top_p.to_bits()
+            } else {
+                0
+            },
+            use_typical: use_typical && (greedy || graph_sampled),
+            kv_staged,
+        };
 
-        // Capture ONE reusable CUDA Graph (or SplitPle pair) for the steady-state M=16 slot-0 shape.
         let full_tree_graph = slot == 0 && n == MAX_TREE_NODES;
         if full_tree_graph && self.graphs.verify_tree_warmed {
-            if self.graphs.verify_tree.is_none() {
-                self.stream.synchronize()?;
-                let captured = if let Some(split_at) = ple_split {
+            if let Some(split_at) = ple_split {
+                if self.graphs.verify_tree_pre_ple[stage_idx].is_none() {
+                    self.stream.synchronize()?;
                     let cap_pre = GraphCapture::begin(&self.stream)?;
-                    self.record_verify_tree_range(slot, base_pos, n, 0..split_at, true, false)?;
-                    let pre_ple = cap_pre.finish()?;
-
+                    self.record_verify_tree_range(
+                        slot,
+                        base_pos,
+                        n,
+                        0..split_at,
+                        true,
+                        all_hot,
+                        None,
+                    )?;
+                    self.graphs.verify_tree_pre_ple[stage_idx] = Some(cap_pre.finish()?);
+                }
+                self.graphs.verify_tree_pre_ple[stage_idx]
+                    .as_ref()
+                    .expect("captured pre_ple")
+                    .replay(&self.stream)?;
+                self.enqueue_ple_prefetch_tree(slot, tree, true)?;
+                let tail_matches = self.graphs.verify_tree_tail.as_ref().is_some_and(|(k, g)| {
+                    *k == tail_key && matches!(g, CapturedDecodeGraph::Single(_))
+                });
+                if !tail_matches {
+                    self.stream.synchronize()?;
                     let cap_post = GraphCapture::begin(&self.stream)?;
                     self.record_verify_tree_range(
                         slot,
@@ -181,62 +561,60 @@ impl Qwen4Runtime {
                         n,
                         split_at..num_layers,
                         false,
-                        true,
+                        all_hot,
+                        Some((tail_key, sampling)),
                     )?;
-                    let post_ple = cap_post.finish()?;
-                    CapturedDecodeGraph::SplitPle { pre_ple, post_ple }
-                } else {
-                    let capture = GraphCapture::begin(&self.stream)?;
-                    self.record_verify_tree_range(slot, base_pos, n, 0..num_layers, true, true)?;
-                    CapturedDecodeGraph::Single(capture.finish()?)
-                };
-                self.graphs.verify_tree = Some(captured);
-            }
-            if ple_split.is_some() {
-                match self
-                    .graphs
-                    .verify_tree
-                    .as_ref()
-                    .expect("captured tree verification")
-                {
-                    CapturedDecodeGraph::SplitPle { pre_ple, .. } => {
-                        pre_ple.replay(&self.stream)?;
-                    }
-                    CapturedDecodeGraph::Single(_) => {
-                        unreachable!("PLE tree verify uses SplitPle graph");
-                    }
+                    self.graphs.verify_tree_tail =
+                        Some((tail_key, CapturedDecodeGraph::Single(cap_post.finish()?)));
                 }
-                self.enqueue_ple_prefetch_tree(slot, tree, true)?;
-                match self
+                match &self
                     .graphs
-                    .verify_tree
+                    .verify_tree_tail
                     .as_ref()
-                    .expect("captured tree verification")
+                    .expect("captured post_ple")
+                    .1
                 {
-                    CapturedDecodeGraph::SplitPle { post_ple, .. } => {
-                        post_ple.replay(&self.stream)?;
-                    }
-                    CapturedDecodeGraph::Single(_) => {
-                        unreachable!("PLE tree verify uses SplitPle graph");
+                    CapturedDecodeGraph::Single(post_ple) => post_ple.replay(&self.stream)?,
+                    CapturedDecodeGraph::SplitPle { .. } => {
+                        unreachable!("tail graph stores post_ple as Single")
                     }
                 }
             } else {
                 self.enqueue_ple_prefetch_tree(slot, tree, true)?;
-                match self
+                let tail_matches = self.graphs.verify_tree_tail.as_ref().is_some_and(|(k, g)| {
+                    *k == tail_key && matches!(g, CapturedDecodeGraph::Single(_))
+                });
+                if !tail_matches {
+                    self.stream.synchronize()?;
+                    let capture = GraphCapture::begin(&self.stream)?;
+                    self.record_verify_tree_range(
+                        slot,
+                        base_pos,
+                        n,
+                        0..num_layers,
+                        true,
+                        all_hot,
+                        Some((tail_key, sampling)),
+                    )?;
+                    self.graphs.verify_tree_tail =
+                        Some((tail_key, CapturedDecodeGraph::Single(capture.finish()?)));
+                }
+                match &self
                     .graphs
-                    .verify_tree
+                    .verify_tree_tail
                     .as_ref()
                     .expect("captured tree verification")
+                    .1
                 {
                     CapturedDecodeGraph::Single(graph) => graph.replay(&self.stream)?,
                     CapturedDecodeGraph::SplitPle { .. } => {
-                        unreachable!("non-PLE tree verify uses Single graph");
+                        unreachable!("non-PLE tree verify uses Single graph")
                     }
                 }
             }
         } else {
             if let Some(split_at) = ple_split {
-                self.record_verify_tree_range(slot, base_pos, n, 0..split_at, true, false)?;
+                self.record_verify_tree_range(slot, base_pos, n, 0..split_at, true, all_hot, None)?;
                 self.enqueue_ple_prefetch_tree(slot, tree, true)?;
                 self.record_verify_tree_range(
                     slot,
@@ -244,16 +622,50 @@ impl Qwen4Runtime {
                     n,
                     split_at..num_layers,
                     false,
-                    true,
+                    all_hot,
+                    Some((tail_key, sampling)),
                 )?;
             } else {
                 self.enqueue_ple_prefetch_tree(slot, tree, true)?;
-                self.record_verify_tree_range(slot, base_pos, n, 0..num_layers, true, true)?;
+                self.record_verify_tree_range(
+                    slot,
+                    base_pos,
+                    n,
+                    0..num_layers,
+                    true,
+                    all_hot,
+                    Some((tail_key, sampling)),
+                )?;
             }
             if full_tree_graph {
                 self.graphs.verify_tree_warmed = true;
             }
         }
+        self.finish_verify_tree(
+            slot,
+            base_pos,
+            tree,
+            sampling,
+            greedy,
+            graph_sampled,
+            use_typical,
+            first_draw,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_verify_tree(
+        &mut self,
+        slot: usize,
+        base_pos: usize,
+        tree: &DraftTree,
+        sampling: &SamplingParams,
+        greedy: bool,
+        graph_sampled: bool,
+        use_typical: bool,
+        first_draw: u64,
+    ) -> Result<(Vec<u32>, Vec<u32>)> {
+        let n = tree.len();
         if let Some(ring) = &mut self.ple_ring {
             ring.ple_consumed.record(&self.stream)?;
             ring.has_consumed = true;
@@ -261,82 +673,30 @@ impl Qwen4Runtime {
         self.last_logits_rows = n;
         self.mark_tiered_step_logged(n)?;
 
-        let greedy = sampling.temperature <= 0.0 || sampling.top_k == 1;
-        if !greedy {
-            let first_draw = self.slot_draw_counters[slot].wrapping_add(1);
+        // Ungraphed fallback only when sampling uses `top_k == 0` or `top_k > 64`.
+        if !greedy && !graph_sampled {
             let vocab = self.config.vocab_size;
-            let depths_ptr = self
-                .scratch
-                .tree_meta
-                .device_ptr()
-                .offset(offset_of!(TreeVerifyMeta, node_depths));
-            let workspace = &self.scratch.qkv_conv;
-            let row_scratch_bytes = vocab.next_multiple_of(2) as usize * 4;
-            let max_chunk = (workspace.bytes() / row_scratch_bytes).clamp(1, n);
-            let mut offset = 0usize;
-            while offset < n {
-                let count = (n - offset).min(max_chunk);
-                let chunk_batched = if count >= 2 {
-                    let row_args = SampleArgs {
-                        logits: self
-                            .scratch
-                            .logits
-                            .device_ptr()
-                            .offset(offset * vocab as usize * 2),
-                        scratch_probs: workspace.device_ptr(),
-                        out_token: self.scratch.sampled_token.device_ptr().offset(offset * 4),
-                        vocab_size: vocab,
-                        temperature: sampling.temperature,
-                        top_k: sampling.top_k,
-                        top_p: sampling.top_p,
-                        seed: sampling_seed(sampling, first_draw),
-                    };
-                    // SAFETY: logit chunk, `tree_meta.node_depths[offset..]`, and workspace are live.
-                    unsafe {
-                        self.ops.try_sample_logits_tree(
-                            &self.stream,
-                            row_args,
-                            count as u32,
-                            workspace.bytes(),
-                            DRAW_SEED_STRIDE,
-                            depths_ptr.offset(offset * 4),
-                        )?
-                    }
-                } else {
-                    false
+            for row in 0..n {
+                let depth = tree.depths[row];
+                let args = SampleArgs {
+                    logits: self
+                        .scratch
+                        .logits
+                        .device_ptr()
+                        .offset(row * vocab as usize * 2),
+                    scratch_probs: self.scratch.sample_probs.device_ptr(),
+                    out_token: self.scratch.sampled_token.device_ptr().offset(row * 4),
+                    vocab_size: vocab,
+                    temperature: sampling.temperature,
+                    top_k: sampling.top_k,
+                    top_p: sampling.top_p,
+                    seed: sampling_seed(sampling, first_draw.wrapping_add(u64::from(depth))),
                 };
-                if !chunk_batched {
-                    for row in offset..(offset + count) {
-                        let depth = tree.depths[row];
-                        let args = SampleArgs {
-                            logits: self
-                                .scratch
-                                .logits
-                                .device_ptr()
-                                .offset(row * vocab as usize * 2),
-                            scratch_probs: self.scratch.sample_probs.device_ptr(),
-                            out_token: self.scratch.sampled_token.device_ptr().offset(row * 4),
-                            vocab_size: vocab,
-                            temperature: sampling.temperature,
-                            top_k: sampling.top_k,
-                            top_p: sampling.top_p,
-                            seed: sampling_seed(
-                                sampling,
-                                first_draw.wrapping_add(u64::from(depth)),
-                            ),
-                        };
-                        // SAFETY: single-row fallback buffers are sized for `vocab`.
-                        unsafe { self.ops.sample_logits(&self.stream, args)? };
-                    }
-                }
-                offset += count;
+                // SAFETY: single-row fallback buffers are sized for `vocab`.
+                unsafe { self.ops.sample_logits(&self.stream, args)? };
             }
         }
 
-        let use_typical = matches!(
-            self.acceptance_policy,
-            crate::speculative::AcceptancePolicy::TypicalRatio { ratio } if ratio > 0.0
-        );
         let token_bytes = n * size_of::<u32>();
         let edge_bytes = if use_typical {
             size_of::<[f32; 32]>()
@@ -347,7 +707,7 @@ impl Qwen4Runtime {
             .scratch
             .sampled_token
             .subregion(0, token_bytes + edge_bytes)?;
-        if use_typical {
+        if use_typical && !greedy && !graph_sampled {
             let parents_ptr = self
                 .scratch
                 .tree_meta
@@ -370,7 +730,8 @@ impl Qwen4Runtime {
 
         let mut raw = [0u8; MAX_TREE_NODES * 4 + 32 * 4];
         let raw = &mut raw[..result.bytes()];
-        result.read_to_host_on_stream(raw, &self.stream)?;
+        self.decode_inputs
+            .read_verify_result_on_stream(&result, raw, &self.stream)?;
         let (raw_tokens, raw_logits) = raw.split_at(token_bytes);
         let edge_logits = if use_typical {
             let mut vals = [0.0f32; 32];
@@ -500,6 +861,7 @@ impl Qwen4Runtime {
         self.submit_ple_staging_copy(on_main_stream)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_verify_tree_range(
         &self,
         slot: usize,
@@ -507,7 +869,8 @@ impl Qwen4Runtime {
         n: usize,
         layer_range: std::ops::Range<usize>,
         do_stem: bool,
-        do_head: bool,
+        all_hot: bool,
+        head_tail: Option<(VerifyTreeTailKey, &SamplingParams)>,
     ) -> Result<()> {
         let n_u32 = n as u32;
         let h = self.config.hidden_size;
@@ -517,16 +880,10 @@ impl Qwen4Runtime {
             .spec_ring
             .as_ref()
             .expect("tree verify requires speculative rollback ring");
-        let gdn_ckpts = ring
-            .tree_gdn_checkpoints
-            .as_ref()
-            .expect("tree verify requires GDN checkpoint stack")
-            .device_ptr();
         let meta_base = self.scratch.tree_meta.device_ptr();
         let node_depths_ptr = meta_base.offset(offset_of!(TreeVerifyMeta, node_depths));
         let ancestor_masks_ptr = meta_base.offset(offset_of!(TreeVerifyMeta, ancestor_masks));
-        let gdn_save_ptr = meta_base.offset(offset_of!(TreeVerifyMeta, gdn_save_slot));
-        let gdn_load_ptr = meta_base.offset(offset_of!(TreeVerifyMeta, gdn_load_slot));
+        let gdn_parent_ptr = meta_base.offset(offset_of!(TreeVerifyMeta, gdn_parent));
         let conv_anc_ptr = meta_base.offset(offset_of!(TreeVerifyMeta, conv_anc));
         let ple_anc_ptr = meta_base.offset(offset_of!(TreeVerifyMeta, ple_anc));
         let pos_ptr = Some(self.scratch.decode_pos.device_ptr());
@@ -560,6 +917,8 @@ impl Qwen4Runtime {
             }
         }
 
+        let range_end = layer_range.end;
+        let mut mixer_hc_normed = false;
         for layer_idx in layer_range {
             // 1. Official PLE with read-only tree dilated short-conv.
             if let Some(LayerPleWeights::Official {
@@ -573,6 +932,7 @@ impl Qwen4Runtime {
                 dilation,
             }) = &self.weights.layers[layer_idx].ple
             {
+                mixer_hc_normed = false;
                 let ple_in_ptr = ring
                     .tree_ple_in
                     .as_ref()
@@ -676,15 +1036,27 @@ impl Qwen4Runtime {
             }
 
             // 2. Mixer HyperConnection input + DFlash2 target taps capture.
-            run_hyperconn_in(
-                &self.ops,
-                &self.linear,
-                &self.stream,
-                &self.weights.layers[layer_idx].mixer_hc,
-                &self.scratch,
-                &self.config,
-                n,
-            )?;
+            if mixer_hc_normed {
+                run_hyperconn_in_from_normed(
+                    &self.ops,
+                    &self.linear,
+                    &self.stream,
+                    &self.weights.layers[layer_idx].mixer_hc,
+                    &self.scratch,
+                    &self.config,
+                    n,
+                )?;
+            } else {
+                run_hyperconn_in(
+                    &self.ops,
+                    &self.linear,
+                    &self.stream,
+                    &self.weights.layers[layer_idx].mixer_hc,
+                    &self.scratch,
+                    &self.config,
+                    n,
+                )?;
+            }
             self.capture_dflash(layer_idx, n)?;
 
             // 3. Tree-aware GDN or QSA mixer (both strictly read-only on committed state).
@@ -760,9 +1132,7 @@ impl Qwen4Runtime {
                                 use_sigmoid_gate: *sigmoid_gate,
                             },
                             replay.updates.device_ptr(),
-                            gdn_ckpts,
-                            gdn_load_ptr,
-                            gdn_save_ptr,
+                            gdn_parent_ptr,
                         )?;
                         self.linear.forward(
                             &self.stream,
@@ -932,10 +1302,12 @@ impl Qwen4Runtime {
                             .scratch
                             .qsa_kv_stage
                             .as_ref()
-                            .filter(|_| kv_layer.kv_on_pinned_host());
+                            .filter(|_| kv_layer.needs_staging(all_hot));
                         let (k_p, v_p, ks_p, vs_p, sb_p, bt_p, stage_orig) = if let Some(stage) =
                             stage
                         {
+                            let (cold_k, cold_v, cold_ks, cold_vs, hot_vram_tokens) =
+                                kv_layer.cold_ptrs();
                             let (kv_row, sc_row) =
                                 kv_row_and_scale_bytes(*kv_heads, *head_dim, kv_layer.kv_precision);
                             let sel_stride = indexer.max_blocks + 1;
@@ -946,6 +1318,11 @@ impl Qwen4Runtime {
                                     src_v: kv_layer.v_cache.device_ptr(),
                                     src_k_scales: k_scale_ptr,
                                     src_v_scales: v_scale_ptr,
+                                    cold_src_k: cold_k,
+                                    cold_src_v: cold_v,
+                                    cold_src_k_scales: cold_ks,
+                                    cold_src_v_scales: cold_vs,
+                                    hot_vram_tokens,
                                     dst_k: stage.k.device_ptr(),
                                     dst_v: stage.v.device_ptr(),
                                     dst_k_scales: stage.k_scales.as_ref().map(Region::device_ptr),
@@ -1062,25 +1439,38 @@ impl Qwen4Runtime {
                 }
             }
 
-            run_hyperconn_out(
+            let ffn_hc_normed = run_hyperconn_out_and_norm(
                 &self.ops,
                 &self.linear,
                 &self.stream,
                 &self.weights.layers[layer_idx].mixer_hc,
                 self.scratch.mixer_out.device_ptr(),
+                Some(&self.weights.layers[layer_idx].ffn_hc),
                 &self.scratch,
                 &self.config,
                 n,
             )?;
-            run_hyperconn_in(
-                &self.ops,
-                &self.linear,
-                &self.stream,
-                &self.weights.layers[layer_idx].ffn_hc,
-                &self.scratch,
-                &self.config,
-                n,
-            )?;
+            if ffn_hc_normed {
+                run_hyperconn_in_from_normed(
+                    &self.ops,
+                    &self.linear,
+                    &self.stream,
+                    &self.weights.layers[layer_idx].ffn_hc,
+                    &self.scratch,
+                    &self.config,
+                    n,
+                )?;
+            } else {
+                run_hyperconn_in(
+                    &self.ops,
+                    &self.linear,
+                    &self.stream,
+                    &self.weights.layers[layer_idx].ffn_hc,
+                    &self.scratch,
+                    &self.config,
+                    n,
+                )?;
+            }
 
             let FfnSpec::Moe {
                 routed_experts,
@@ -1106,21 +1496,26 @@ impl Qwen4Runtime {
                 self.routing_policy,
             )?;
 
-            run_hyperconn_out(
+            let next_mixer_hc = (layer_idx + 1 < range_end)
+                .then(|| &self.weights.layers[layer_idx + 1])
+                .filter(|next| !matches!(next.ple, Some(LayerPleWeights::Official { .. })))
+                .map(|next| &next.mixer_hc);
+            mixer_hc_normed = run_hyperconn_out_and_norm(
                 &self.ops,
                 &self.linear,
                 &self.stream,
                 &self.weights.layers[layer_idx].ffn_hc,
                 self.scratch.ffn_out.device_ptr(),
+                next_mixer_hc,
                 &self.scratch,
                 &self.config,
                 n,
             )?;
         }
 
-        if !do_head {
+        let Some((tail_key, sampling)) = head_tail else {
             return Ok(());
-        }
+        };
 
         run_final_norm(
             &self.ops,
@@ -1154,20 +1549,69 @@ impl Qwen4Runtime {
                     n,
                 )?;
             }
-            let tiles = (self.scratch.lm_argmax_val.bytes() / 4 / n)
-                .min(LM_ARGMAX_BLOCKS)
-                .min(vocab.div_ceil(256) as usize)
-                .max(1);
-            self.ops.logits_argmax_rows(
-                &self.stream,
-                self.scratch.logits.device_ptr(),
-                self.scratch.lm_argmax_val.device_ptr(),
-                self.scratch.lm_argmax_idx.device_ptr(),
-                self.scratch.sampled_token.device_ptr(),
-                n_u32,
-                vocab,
-                tiles as u32,
-            )?;
+            if tail_key.greedy {
+                let tiles = (self.scratch.lm_argmax_val.bytes() / 4 / n)
+                    .min(LM_ARGMAX_BLOCKS)
+                    .min(vocab.div_ceil(256) as usize)
+                    .max(1);
+                self.ops.logits_argmax_rows(
+                    &self.stream,
+                    self.scratch.logits.device_ptr(),
+                    self.scratch.lm_argmax_val.device_ptr(),
+                    self.scratch.lm_argmax_idx.device_ptr(),
+                    self.scratch.sampled_token.device_ptr(),
+                    n_u32,
+                    vocab,
+                    tiles as u32,
+                )?;
+            } else if tail_key.top_k >= 2 {
+                let workspace = &self.scratch.qkv_conv;
+                let row_scratch_bytes =
+                    SampleArgs::shortlist_row_bytes(vocab, sampling.top_k, true);
+                let max_chunk = (workspace.bytes() / row_scratch_bytes).clamp(2, n);
+                let mut offset = 0usize;
+                while offset < n {
+                    let count = (n - offset).min(max_chunk);
+                    let row_args = SampleArgs {
+                        logits: self
+                            .scratch
+                            .logits
+                            .device_ptr()
+                            .offset(offset * vocab as usize * 2),
+                        scratch_probs: workspace.device_ptr(),
+                        out_token: self.scratch.sampled_token.device_ptr().offset(offset * 4),
+                        vocab_size: vocab,
+                        temperature: sampling.temperature,
+                        top_k: sampling.top_k,
+                        top_p: sampling.top_p,
+                        seed: 0,
+                    };
+                    let ok = self.ops.try_sample_logits_tree_dynseed(
+                        &self.stream,
+                        row_args,
+                        count as u32,
+                        workspace.bytes(),
+                        DRAW_SEED_STRIDE,
+                        node_depths_ptr.offset(offset * 4),
+                        self.scratch.sample_seed.device_ptr(),
+                    )?;
+                    debug_assert!(ok, "can_graph_sample_tree guaranteed shortlist fits");
+                    offset += count;
+                }
+            }
+            if tail_key.use_typical {
+                let token_bytes = n * size_of::<u32>();
+                self.ops.tree_edge_logits(
+                    &self.stream,
+                    self.scratch.logits.device_ptr(),
+                    self.scratch.token_ids.device_ptr(),
+                    gdn_parent_ptr,
+                    self.scratch.sampled_token.device_ptr(),
+                    self.scratch.sampled_token.device_ptr().offset(token_bytes),
+                    n_u32,
+                    vocab,
+                )?;
+            }
         }
         Ok(())
     }
@@ -1234,6 +1678,7 @@ impl Qwen4Runtime {
                     .map(Region::device_ptr);
                 let use_compressed = kv_layer.compressed_block_size > 0 && qsa_tail.is_some();
                 let append_idx_dim = if use_compressed { 0 } else { tree_kv.idx_dim };
+                let (cold_k, cold_v, cold_ks, cold_vs, hot_vram_tokens) = kv_layer.cold_ptrs();
                 if kv_mode == 0 {
                     // SAFETY: `tree_kv` holds the tree's rotated K, V, and idx_k rows on `self.stream`.
                     unsafe {
@@ -1246,6 +1691,9 @@ impl Qwen4Runtime {
                                 k_cache: kv_layer.k_cache.device_ptr(),
                                 v_cache: kv_layer.v_cache.device_ptr(),
                                 idx_k_cache: kv_layer.idx_k_cache.device_ptr(),
+                                cold_k_cache: cold_k,
+                                cold_v_cache: cold_v,
+                                hot_vram_tokens,
                                 pos_ptr: None,
                                 block_table,
                                 tokens: path.len,
@@ -1276,10 +1724,16 @@ impl Qwen4Runtime {
                             .device_ptr()
                             .0,
                         idx_k_cache: kv_layer.idx_k_cache.device_ptr().0,
+                        cold_k_cache: cold_k.map_or(0, |p| p.0),
+                        cold_v_cache: cold_v.map_or(0, |p| p.0),
+                        cold_k_scales: cold_ks.map_or(0, |p| p.0),
+                        cold_v_scales: cold_vs.map_or(0, |p| p.0),
                         kv_heads: tree_kv.kv_heads,
                         head_dim: tree_kv.head_dim,
                         idx_dim: append_idx_dim,
                         kv_mode,
+                        hot_vram_tokens,
+                        pad0: 0,
                     });
                 }
                 if use_compressed

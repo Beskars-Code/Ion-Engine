@@ -397,10 +397,7 @@ fn read_json(path: &Path) -> Result<serde_json::Value> {
 }
 
 fn default_model_id(root: &Path) -> String {
-    let leaf = root
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("model");
+    let leaf = root.file_name().and_then(|s| s.to_str()).unwrap_or("model");
     let parent = root
         .parent()
         .and_then(|p| p.file_name())

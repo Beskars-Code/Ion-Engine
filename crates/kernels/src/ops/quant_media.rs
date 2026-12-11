@@ -114,9 +114,7 @@ impl KernelOps {
         cols: u32,
         nibble_swap: bool,
     ) -> Result<()> {
-        let func = self
-            .quant_media
-            .function(c"ion_nvfp4_dequant_rows_bf16")?;
+        let func = self.quant_media.function(c"ion_nvfp4_dequant_rows_bf16")?;
         let (mut w_p, mut sc_p, mut out_p) = (w.0, scales.0, out.0);
         let (mut ts, mut row_offset, mut rows, mut cols) = (tensor_scale, row_offset, rows, cols);
         let mut swap = u32::from(nibble_swap);

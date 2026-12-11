@@ -62,6 +62,8 @@ pub struct ServerStatusSnapshot {
     pub speculation_depth: u32,
     #[serde(default)]
     pub dflash_planned_device_bytes: u64,
+    #[serde(default)]
+    pub preload_ple: bool,
     pub total_experts: u64,
     pub resident_experts: u64,
     pub vram_used_bytes: u64,
@@ -422,6 +424,7 @@ fn init_worker(
         max_context,
         speculation_depth: session.plan.speculation_depth,
         dflash_planned_device_bytes: session.plan.dflash_bytes,
+        preload_ple: runtime_args.preload_ple,
         total_experts: session.plan.experts.total_experts,
         resident_experts: session.plan.experts.resident_experts,
         vram_total_bytes: session.device.vram_bytes,

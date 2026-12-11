@@ -16,7 +16,7 @@ use super::ple::{bf16_to_f32, f32_to_bf16};
 use crate::error::{EngineError, Result};
 use crate::plan::{ExecutionPlan, Pool};
 
-mod nvfp4_tile;
+pub(super) mod nvfp4_tile;
 
 const ALIGN: usize = 256;
 
@@ -1620,6 +1620,7 @@ fn load_neuron_split_routed_experts(
     tiered_experts: bool,
     formats: IqProjections,
 ) -> Result<RoutedExpertTables> {
+    let is_v3 = formats.gate_up.is_neuron_split_v3();
     let splits_name = format!("{p}.mlp.experts.ion_splits");
     let gu_name = format!("{p}.mlp.experts.ion_gate_up");
     let dn_name = format!("{p}.mlp.experts.ion_down");
@@ -1641,40 +1642,65 @@ fn load_neuron_split_routed_experts(
             detail: "expected U8 tensors for neuron-split routed experts".into(),
         });
     }
-    if sp_bytes.len() != routed_experts * 2 {
+    let split_cols = if is_v3 { 3 } else { 2 };
+    if sp_bytes.len() != routed_experts * split_cols {
         return Err(EngineError::InvalidWeight {
             name: splits_name,
             detail: format!(
                 "expected {} split bytes, got {}",
-                routed_experts * 2,
+                routed_experts * split_cols,
                 sp_bytes.len()
             ),
         });
     }
 
-    let mut gu_splits = Vec::with_capacity(routed_experts);
+    let mut gu_splits = Vec::with_capacity(routed_experts * if is_v3 { 2 } else { 1 });
     let mut dn_splits = Vec::with_capacity(routed_experts);
     let mut gu_offsets = Vec::with_capacity(routed_experts);
     let mut dn_offsets = Vec::with_capacity(routed_experts);
     let mut gu_total = 0usize;
     let mut dn_total = 0usize;
-    for (e, pair) in sp_bytes.chunks_exact(2).enumerate() {
-        let s_gu = pair[0];
-        let s_dn = pair[1];
-        if s_gu > NEURON_SPLIT_MAX_CHUNKS || s_dn > NEURON_SPLIT_MAX_CHUNKS {
-            return Err(EngineError::InvalidWeight {
-                name: splits_name,
-                detail: format!("expert {e} has invalid split ({s_gu}, {s_dn})"),
-            });
+    if is_v3 {
+        for (e, triple) in sp_bytes.chunks_exact(3).enumerate() {
+            let (s_g, s_u, s_d) = (triple[0], triple[1], triple[2]);
+            if s_g > NEURON_SPLIT_MAX_CHUNKS
+                || s_u > NEURON_SPLIT_MAX_CHUNKS
+                || s_d > NEURON_SPLIT_MAX_CHUNKS
+            {
+                return Err(EngineError::InvalidWeight {
+                    name: splits_name,
+                    detail: format!("expert {e} has invalid v3 split ({s_g}, {s_u}, {s_d})"),
+                });
+            }
+            let gu_len = (neuron_split_bank_bytes(s_g) + neuron_split_bank_bytes(s_u)) as usize;
+            let dn_len = neuron_split_bank_bytes(s_d) as usize;
+            gu_splits.push(s_g);
+            gu_splits.push(s_u);
+            dn_splits.push(s_d);
+            gu_offsets.push((gu_total, gu_len));
+            dn_offsets.push((dn_total, dn_len));
+            gu_total += gu_len;
+            dn_total += dn_len;
         }
-        let gu_len = (2 * neuron_split_bank_bytes(s_gu)) as usize;
-        let dn_len = neuron_split_bank_bytes(s_dn) as usize;
-        gu_splits.push(s_gu);
-        dn_splits.push(s_dn);
-        gu_offsets.push((gu_total, gu_len));
-        dn_offsets.push((dn_total, dn_len));
-        gu_total += gu_len;
-        dn_total += dn_len;
+    } else {
+        for (e, pair) in sp_bytes.chunks_exact(2).enumerate() {
+            let s_gu = pair[0];
+            let s_dn = pair[1];
+            if s_gu > NEURON_SPLIT_MAX_CHUNKS || s_dn > NEURON_SPLIT_MAX_CHUNKS {
+                return Err(EngineError::InvalidWeight {
+                    name: splits_name,
+                    detail: format!("expert {e} has invalid split ({s_gu}, {s_dn})"),
+                });
+            }
+            let gu_len = (2 * neuron_split_bank_bytes(s_gu)) as usize;
+            let dn_len = neuron_split_bank_bytes(s_dn) as usize;
+            gu_splits.push(s_gu);
+            dn_splits.push(s_dn);
+            gu_offsets.push((gu_total, gu_len));
+            dn_offsets.push((dn_total, dn_len));
+            gu_total += gu_len;
+            dn_total += dn_len;
+        }
     }
     if gu_bytes.len() != gu_total || dn_bytes.len() != dn_total {
         return Err(EngineError::InvalidWeight {
@@ -1697,6 +1723,29 @@ fn load_neuron_split_routed_experts(
     out.down_format = RoutedFormat::W3(formats.down);
     out.gu_splits = gu_splits;
     out.down_splits = dn_splits;
+    if is_v3 {
+        let scales_name = format!("{p}.mlp.experts.ion_bank_scales");
+        let (sc_info, sc_bytes) = model
+            .weights
+            .tensor(&scales_name)
+            .ok_or_else(|| EngineError::MissingWeight(scales_name.clone()))?;
+        if sc_info.dtype != Dtype::F32 || sc_bytes.len() != routed_experts * 3 * 4 {
+            return Err(EngineError::InvalidWeight {
+                name: scales_name,
+                detail: format!(
+                    "expected {} F32 bank scale bytes, got {:?} ({} bytes)",
+                    routed_experts * 3 * 4,
+                    sc_info.dtype,
+                    sc_bytes.len()
+                ),
+            });
+        }
+        out.has_tensor_scales = true;
+        for triple in sc_bytes.chunks_exact(12) {
+            out.gu_tensor_scales.extend_from_slice(&triple[0..8]);
+            out.down_tensor_scales.extend_from_slice(&triple[8..12]);
+        }
+    }
     for e in 0..routed_experts {
         let (gu_off, gu_len) = gu_offsets[e];
         let (dn_off, dn_len) = dn_offsets[e];
@@ -2128,7 +2177,12 @@ fn upload_linear(
         let layout = match arenas {
             WeightArenas::Discrete {
                 tile_nvfp4: true, ..
-            } => nvfp4_tile::layout(base, out_features, in_features),
+            } => nvfp4_tile::layout(
+                base,
+                out_features,
+                in_features,
+                model.architecture.config().dense_fp4_residual_m8,
+            ),
             _ => LinearLayout::RowMajor,
         };
         let packed = (layout != LinearLayout::RowMajor)
@@ -2383,24 +2437,53 @@ fn upload_gate_up_linear(
         let mut combined_sc = Vec::with_capacity(gate.scales.len() + up.scales.len());
         combined_sc.extend_from_slice(gate.scales);
         combined_sc.extend_from_slice(up.scales);
-        let data_reg = arenas.reserve(pool, combined.len())?;
-        data_reg.write_from_host(&combined)?;
-        let scale_reg = arenas.reserve(pool, combined_sc.len())?;
-        scale_reg.write_from_host(&combined_sc)?;
+        let out_features = 2 * inter;
+        let layout = match arenas {
+            WeightArenas::Discrete {
+                tile_nvfp4: true, ..
+            } => nvfp4_tile::layout(
+                prefix,
+                out_features,
+                in_features,
+                model.architecture.config().dense_fp4_residual_m8,
+            ),
+            _ => LinearLayout::RowMajor,
+        };
+        let tiled = (layout != LinearLayout::RowMajor).then(|| {
+            let parts = Nvfp4Parts {
+                data: &combined,
+                scales: &combined_sc,
+                tensor_scale: gate.tensor_scale,
+            };
+            nvfp4_tile::pack(&parts, out_features, in_features, layout)
+        });
+        let (data_slice, scale_slice) = match &tiled {
+            Some((d, sc)) => (d.as_slice(), sc.as_deref()),
+            None => (combined.as_slice(), Some(combined_sc.as_slice())),
+        };
+        let data_reg = arenas.reserve(pool, data_slice.len())?;
+        data_reg.write_from_host(data_slice)?;
+        let scale_reg = if let Some(sc) = scale_slice {
+            let reg = arenas.reserve(pool, sc.len())?;
+            reg.write_from_host(sc)?;
+            Some(reg)
+        } else {
+            None
+        };
         return Ok((
             LinearWeights {
-                layout: LinearLayout::RowMajor,
+                layout,
                 format: WeightFormat::Nvfp4,
-                out_features: 2 * inter,
+                out_features,
                 in_features,
                 data: data_reg.device_ptr(),
-                scales: Some(scale_reg.device_ptr()),
+                scales: scale_reg.as_ref().map(Region::device_ptr),
                 zeros_or_meta: None,
                 tensor_scale: gate.tensor_scale,
                 tensor_scale_hi: up.tensor_scale,
             },
             data_reg,
-            Some(scale_reg),
+            scale_reg,
             None,
         ));
     }

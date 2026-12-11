@@ -79,6 +79,36 @@ impl DraftTree {
         })
     }
 
+    /// Reconstructs a `DraftTree` from nodes already DFS-ordered on GPU (`parent[i] < i`),
+    /// avoiding a second DFS traversal on the CPU hot path.
+    pub fn from_dfs_nodes(dfs_tokens: &[u32], dfs_parents: &[i32]) -> Option<Self> {
+        let n = dfs_tokens.len();
+        if n == 0 || n > MAX_TREE_NODES || dfs_parents.len() != n || dfs_parents[0] != -1 {
+            return None;
+        }
+        let mut depths = vec![0u32; n];
+        let mut ancestor_masks = vec![0u32; n];
+        let mut children: Vec<Vec<usize>> = vec![Vec::new(); n];
+        ancestor_masks[0] = 1u32;
+        for i in 1..n {
+            let p = dfs_parents[i];
+            if p < 0 || (p as usize) >= i {
+                return None;
+            }
+            let pu = p as usize;
+            depths[i] = depths[pu] + 1;
+            ancestor_masks[i] = ancestor_masks[pu] | (1u32 << i);
+            children[pu].push(i);
+        }
+        Some(Self {
+            tokens: dfs_tokens.to_vec(),
+            parents: dfs_parents.to_vec(),
+            depths,
+            ancestor_masks,
+            children,
+        })
+    }
+
     pub fn len(&self) -> usize {
         self.tokens.len()
     }
@@ -123,13 +153,23 @@ impl DraftTree {
                 kept += 1;
             }
         }
-        for i in 0..n {
+        // Keep non-ancestor nodes shallowest-first (breadth-first) so high-probability
+        // root siblings are preserved instead of evicting them for deep tail chains.
+        for depth in 1u32..=7 {
             if kept >= budget {
                 break;
             }
-            if !keep[i] && (self.parents[i] < 0 || keep[self.parents[i] as usize]) {
-                keep[i] = true;
-                kept += 1;
+            for i in 0..n {
+                if kept >= budget {
+                    break;
+                }
+                if !keep[i]
+                    && self.depths[i] == depth
+                    && (self.parents[i] < 0 || keep[self.parents[i] as usize])
+                {
+                    keep[i] = true;
+                    kept += 1;
+                }
             }
         }
         let mut remap = vec![usize::MAX; n];

@@ -12,7 +12,8 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use ion_engine::media::codec::{encode_mjpeg_avi, encode_png_bytes, encode_wav_bytes};
 use ion_engine::{
     EngineError, ImageOutput, ImageRequest, ModelDescriptor, ModelRegistry, ProgressCallback,
-    ProgressEvent, ProgressStage, ResidencyManager, VideoOutput, VideoRequest, default_media_loader,
+    ProgressEvent, ProgressStage, ResidencyManager, VideoOutput, VideoRequest,
+    default_media_loader,
 };
 use ion_hal::{Context, DeviceProfile};
 use ion_model::{ModelKind, ModelManifest};
@@ -20,7 +21,8 @@ use tokio::sync::{Notify, OwnedRwLockReadGuard, RwLockWriteGuard, broadcast, mps
 
 use super::telemetry::{RequestRecord, Telemetry, TelemetrySnapshot};
 use super::types::{
-    ImageDataItem, ImageGenerationApiResponse, JobStatusResponse, VideoGenerationApiResponse,
+    ImageDataItem, ImageGenerationApiResponse, JobStatusResponse, TextRuntimeOverrides,
+    VideoGenerationApiResponse,
 };
 use super::worker::{ActiveJobStatus, ServerStatusSnapshot, WorkerHandle};
 use crate::RuntimeArgs;
@@ -433,7 +435,7 @@ struct HubInner {
     device_name: String,
     device_sm: String,
     vram_total_bytes: u64,
-    runtime_args: RuntimeArgs,
+    runtime_args: RwLock<RuntimeArgs>,
     registry: ModelRegistry,
     active_state: RwLock<ActiveServerState>,
     /// Residency gate: concurrent text completions share a read lock while model
@@ -469,7 +471,7 @@ impl ServerHub {
                 device_name,
                 device_sm,
                 vram_total_bytes,
-                runtime_args,
+                runtime_args: RwLock::new(runtime_args),
                 registry,
                 active_state: RwLock::new(ActiveServerState {
                     model_id: None,
@@ -488,7 +490,7 @@ impl ServerHub {
         // Activate the initial model before binding HTTP unless `--lazy` was requested.
         if !lazy {
             let _guard = hub.inner.residency_gate.write().await;
-            hub.switch_residency_locked(&first_manifest)
+            hub.switch_residency_locked(&first_manifest, false)
                 .await
                 .map_err(|e| anyhow::anyhow!("initial model activation failed: {}", e.message()))?;
             drop(_guard);
@@ -523,10 +525,21 @@ impl ServerHub {
             .map_err(|e| HubError::ModelNotFound(e.to_string()))
     }
 
-    /// Switches active GPU residency to `model_id` inside a detached task and
-    /// captures the resulting status snapshot while still holding `residency_gate`
-    /// so a queued switch cannot tear the returned response (Rule 2).
-    pub async fn select_model(&self, model_id: &str) -> Result<ServerStatusSnapshot, HubError> {
+    /// Switches active GPU residency to `model_id` (optionally updating text
+    /// engine runtime overrides and reloading if they changed) inside a detached
+    /// task while holding `residency_gate` (Rule 2).
+    pub async fn select_model(
+        &self,
+        model_id: &str,
+        overrides: &TextRuntimeOverrides,
+    ) -> Result<ServerStatusSnapshot, HubError> {
+        if let Some(ctx) = overrides.context
+            && !(512..=1_048_576).contains(&ctx)
+        {
+            return Err(HubError::InvalidRequest(format!(
+                "context must be between 512 and 1048576, got {ctx}"
+            )));
+        }
         let manifest = self
             .inner
             .registry
@@ -536,14 +549,41 @@ impl ServerHub {
 
         let hub = self.clone();
         let target = manifest.clone();
+        let overrides = overrides.clone();
         let handle = tokio::spawn(async move {
             let _guard = hub.inner.residency_gate.write().await;
-            hub.switch_residency_locked(&target).await?;
+            let force_reload = hub.apply_text_overrides(&overrides);
+            hub.switch_residency_locked(&target, force_reload).await?;
             Ok(hub.status_snapshot())
         });
         handle
             .await
             .map_err(|e| HubError::Internal(format!("residency switch task panicked: {e}")))?
+    }
+
+    fn apply_text_overrides(&self, overrides: &TextRuntimeOverrides) -> bool {
+        let mut args = self.inner.runtime_args.write().unwrap();
+        let mut changed = false;
+        if let Some(ctx) = overrides.context
+            && args.context != ctx
+        {
+            args.context = ctx;
+            changed = true;
+        }
+        if let Some(spec_on) = overrides.speculate {
+            let wanted = if spec_on { None } else { Some(0) };
+            if args.speculate != wanted {
+                args.speculate = wanted;
+                changed = true;
+            }
+        }
+        if let Some(ple) = overrides.preload_ple
+            && args.preload_ple != ple
+        {
+            args.preload_ple = ple;
+            changed = true;
+        }
+        changed
     }
 
     /// Unloads whichever model is currently resident on the GPU and returns the
@@ -586,8 +626,9 @@ impl ServerHub {
     async fn switch_residency_locked(
         &self,
         manifest: &ModelManifest,
+        force_reload: bool,
     ) -> Result<ModelManifest, HubError> {
-        let already_active = {
+        let already_active = !force_reload && {
             let st = self.inner.active_state.read().unwrap();
             let has_text = st.text_worker.is_some();
             st.model_id.as_deref() == Some(manifest.id.as_str())
@@ -642,7 +683,7 @@ impl ServerHub {
                 let path = manifest.root.display().to_string();
                 let public_id = manifest.id.clone();
                 let ordinal = self.inner.ordinal;
-                let args = self.inner.runtime_args.clone();
+                let args = self.inner.runtime_args.read().unwrap().clone();
                 let recorder = self.inner.telemetry.recorder().clone();
                 let worker = tokio::task::spawn_blocking(move || {
                     WorkerHandle::spawn(path, public_id, ordinal, args, recorder)
@@ -698,7 +739,8 @@ impl ServerHub {
                 }
             }
             drop(guard);
-            self.select_model(&manifest.id).await?;
+            self.select_model(&manifest.id, &TextRuntimeOverrides::default())
+                .await?;
         }
     }
 
@@ -771,8 +813,13 @@ impl ServerHub {
         &self,
         manifest: ModelManifest,
         req: ImageRequest,
-    ) -> Result<(String, oneshot::Receiver<Result<ImageGenerationApiResponse, HubError>>), HubError>
-    {
+    ) -> Result<
+        (
+            String,
+            oneshot::Receiver<Result<ImageGenerationApiResponse, HubError>>,
+        ),
+        HubError,
+    > {
         let (job_id, cancel, cancel_notify, slot_guard) = self.create_job(&manifest.id)?;
         let (done_tx, done_rx) = oneshot::channel();
         let hub = self.clone();
@@ -795,8 +842,13 @@ impl ServerHub {
         &self,
         manifest: ModelManifest,
         req: VideoRequest,
-    ) -> Result<(String, oneshot::Receiver<Result<VideoGenerationApiResponse, HubError>>), HubError>
-    {
+    ) -> Result<
+        (
+            String,
+            oneshot::Receiver<Result<VideoGenerationApiResponse, HubError>>,
+        ),
+        HubError,
+    > {
         let (job_id, cancel, cancel_notify, slot_guard) = self.create_job(&manifest.id)?;
         let (done_tx, done_rx) = oneshot::channel();
         let hub = self.clone();
@@ -978,7 +1030,12 @@ impl ServerHub {
         }
     }
 
-    fn clear_active_job_if_owner(&self, job_id: &str, model_id: &str, post_vram_bytes: Option<u64>) {
+    fn clear_active_job_if_owner(
+        &self,
+        job_id: &str,
+        model_id: &str,
+        post_vram_bytes: Option<u64>,
+    ) {
         let mut st = self.inner.active_state.write().unwrap();
         if st.active_job.as_ref().is_some_and(|a| a.job_id == job_id) {
             st.active_job = None;
@@ -1005,10 +1062,9 @@ impl ServerHub {
         self.clear_active_job_if_owner(job_id, model_id, post_vram_bytes);
         let (committed, to_remove) = {
             let mut store = self.inner.jobs.lock().unwrap();
-            let cancelled = store
-                .map
-                .get(job_id)
-                .is_none_or(|e| e.cancel.load(Ordering::SeqCst) || is_terminal_status(&e.status.status));
+            let cancelled = store.map.get(job_id).is_none_or(|e| {
+                e.cancel.load(Ordering::SeqCst) || is_terminal_status(&e.status.status)
+            });
             if cancelled {
                 let mut evicted = if let Some(existing) = store.map.get(job_id) {
                     let mut next = existing.status.clone();
@@ -1095,7 +1151,7 @@ impl ServerHub {
         if self.active_model_id().as_deref() != Some(manifest.id.as_str()) {
             self.emit_switching_progress(job_id, &manifest.id);
         }
-        if let Err(err) = self.switch_residency_locked(manifest).await {
+        if let Err(err) = self.switch_residency_locked(manifest, false).await {
             drop(req);
             let cancelled = cancel.load(Ordering::SeqCst);
             let msg = if cancelled {
@@ -1241,7 +1297,7 @@ impl ServerHub {
         if self.active_model_id().as_deref() != Some(manifest.id.as_str()) {
             self.emit_switching_progress(job_id, &manifest.id);
         }
-        if let Err(err) = self.switch_residency_locked(manifest).await {
+        if let Err(err) = self.switch_residency_locked(manifest, false).await {
             drop(req);
             let cancelled = cancel.load(Ordering::SeqCst);
             let msg = if cancelled {

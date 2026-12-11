@@ -89,6 +89,8 @@ pub struct ServedStatus {
     pub max_context: u64,
     pub max_batch: u64,
     pub speculation_depth: u32,
+    pub dflash_planned_device_bytes: u64,
+    pub preload_ple: bool,
     pub total_experts: u64,
     pub resident_experts: u64,
     pub vram_used_bytes: u64,
@@ -144,6 +146,13 @@ pub struct CompletedMediaJob {
     pub fps: u32,
     pub seed: Option<u64>,
     pub elapsed_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TextRuntimeConfig {
+    pub context: Option<u64>,
+    pub speculate: Option<bool>,
+    pub preload_ple: Option<bool>,
 }
 
 #[derive(Clone, Debug)]
@@ -235,8 +244,24 @@ impl StudioClient {
         Ok(serde_json::from_value(val)?)
     }
 
-    pub fn select_model(&self, model_id: &str) -> anyhow::Result<ServedStatus> {
-        let val = self.post_json("/v1/models/select", &json!({ "model": model_id }))?;
+    pub fn select_model(
+        &self,
+        model_id: &str,
+        runtime: Option<TextRuntimeConfig>,
+    ) -> anyhow::Result<ServedStatus> {
+        let mut body = json!({ "model": model_id });
+        if let Some(rt) = runtime {
+            if let Some(ctx) = rt.context {
+                body["context"] = json!(ctx);
+            }
+            if let Some(spec) = rt.speculate {
+                body["speculate"] = json!(spec);
+            }
+            if let Some(ple) = rt.preload_ple {
+                body["preload_ple"] = json!(ple);
+            }
+        }
+        let val = self.post_json("/v1/models/select", &body)?;
         Ok(serde_json::from_value(val)?)
     }
 
@@ -245,12 +270,14 @@ impl StudioClient {
         Ok(serde_json::from_value(val)?)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn stream_chat<F>(
         &self,
         model_id: &str,
         messages: &[(String, String)],
         max_tokens: u32,
         temperature: f32,
+        reasoning_effort: Option<&str>,
         cancel: &AtomicBool,
         mut on_delta: F,
     ) -> anyhow::Result<ChatStreamResult>
@@ -261,13 +288,20 @@ impl StudioClient {
             .iter()
             .map(|(role, content)| json!({ "role": role, "content": content }))
             .collect();
-        let body = json!({
+        let mut body = json!({
             "model": model_id,
             "messages": payload_msgs,
             "max_tokens": max_tokens,
             "temperature": temperature,
             "stream": true
         });
+        if temperature > 0.0 {
+            body["top_p"] = json!(0.95);
+            body["top_k"] = json!(40);
+        }
+        if let Some(effort) = reasoning_effort {
+            body["reasoning_effort"] = json!(effort);
+        }
         let bytes = serde_json::to_vec(&body)?;
         let mut stream = TcpStream::connect(&self.addr)
             .with_context(|| format!("connect to {}", self.base_url))?;
@@ -484,11 +518,18 @@ impl StudioClient {
                     .and_then(|v| v.as_str())
                     .and_then(|s| BASE64.decode(s).ok());
                 on_progress(JobProgressUpdate {
-                    stage: p.get("stage").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+                    stage: p
+                        .get("stage")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_owned(),
                     step: p.get("step").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
                     total_steps: p.get("total_steps").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
                     vram_mib: p.get("vram_used_mib").and_then(|v| v.as_u64()).unwrap_or(0),
-                    vram_total_mib: p.get("vram_total_mib").and_then(|v| v.as_u64()).unwrap_or(0),
+                    vram_total_mib: p
+                        .get("vram_total_mib")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0),
                     elapsed_ms: p.get("elapsed_ms").and_then(|v| v.as_u64()).unwrap_or(0),
                     message: p
                         .get("message")
@@ -532,10 +573,7 @@ impl StudioClient {
                     });
                 }
                 Some("failed") | Some("cancelled") => {
-                    bail!(
-                        "{}",
-                        val["error"].as_str().unwrap_or("generation stopped")
-                    );
+                    bail!("{}", val["error"].as_str().unwrap_or("generation stopped"));
                 }
                 _ => {}
             }

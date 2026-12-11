@@ -5,8 +5,7 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 use gpui::{
-    Div, ObjectFit, ParentElement, RenderImage, Styled, StyledImage, div, img, px,
-    relative,
+    Div, ObjectFit, ParentElement, RenderImage, Styled, StyledImage, div, img, px, relative,
 };
 use ion_model::ModelKind;
 
@@ -198,7 +197,11 @@ pub fn render_live_generation_stage(
                 .gap_3()
                 .border_b_1()
                 .border_color(theme::hairline())
-                .child(ui::panel_title(live_title(kind, progress, live_preview.is_some())))
+                .child(ui::panel_title(live_title(
+                    kind,
+                    progress,
+                    live_preview.is_some(),
+                )))
                 .child(ui::value_text(dims_label.to_owned()).flex_none()),
         );
     let body = div()

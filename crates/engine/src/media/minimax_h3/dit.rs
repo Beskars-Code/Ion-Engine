@@ -171,9 +171,11 @@ impl MiniMaxH3DiT {
             });
         }
         let lora = match lora_path {
-            Some((path, strength)) => {
-                Some(LoraAdapter::open(path, strength, LoraTargetMapping::StripModelPrefix)?)
-            }
+            Some((path, strength)) => Some(LoraAdapter::open(
+                path,
+                strength,
+                LoraTargetMapping::StripModelPrefix,
+            )?),
             None => None,
         };
 
@@ -225,11 +227,12 @@ impl MiniMaxH3DiT {
             .collect();
         let total_blocks_est: u64 = block_estimates.iter().map(|&b| b as u64).sum();
         let initial_free = ctx.memory_info().map(|(f, _)| f as u64).unwrap_or(0);
-        let target_headroom = if initial_free >= total_blocks_est.saturating_add(HEADROOM_ALL_RESIDENT) {
-            HEADROOM_ALL_RESIDENT
-        } else {
-            HEADROOM_WITH_STAGING
-        };
+        let target_headroom =
+            if initial_free >= total_blocks_est.saturating_add(HEADROOM_ALL_RESIDENT) {
+                HEADROOM_ALL_RESIDENT
+            } else {
+                HEADROOM_WITH_STAGING
+            };
 
         let mut resident_blocks = Vec::new();
         for (layer_idx, &est) in block_estimates.iter().enumerate() {
@@ -308,7 +311,15 @@ impl MiniMaxH3DiT {
         let x_in = GpuBuffer::from_bytes(txt_bf16)?;
         let hidden = GpuBuffer::alloc(txt_len * h * 2)?;
         unsafe {
-            linear.forward(ops, stream, &cond_proj.weight, x_in.ptr(), hidden.ptr(), txt_len, &[])?;
+            linear.forward(
+                ops,
+                stream,
+                &cond_proj.weight,
+                x_in.ptr(),
+                hidden.ptr(),
+                txt_len,
+                &[],
+            )?;
         }
         stream.synchronize()?;
         drop((cond_proj, x_in));
@@ -331,11 +342,8 @@ impl MiniMaxH3DiT {
             )?;
         }
 
-        let fn_w = load_bf16_vec_checked(
-            &self.weights,
-            &self.k("token_refiner.final_norm.weight"),
-            h,
-        )?;
+        let fn_w =
+            load_bf16_vec_checked(&self.weights, &self.k("token_refiner.final_norm.weight"), h)?;
         let out = GpuBuffer::alloc(txt_len * h * 2)?;
         unsafe {
             ops.rmsnorm(
@@ -384,7 +392,11 @@ impl MiniMaxH3DiT {
         let pw = lw / self.cfg.patch_size[2];
         let vid_tokens = lt * ph * pw;
         let cond_tokens: usize = keyframes.iter().map(|_| ph * pw).sum();
-        let aud_tokens = if audio_f32.is_empty() { 0 } else { audio_steps * 2 };
+        let aud_tokens = if audio_f32.is_empty() {
+            0
+        } else {
+            audio_steps * 2
+        };
         let total_tokens = txt_len + vid_tokens + cond_tokens + aud_tokens;
 
         // 1. Validate every input slice against projected dimensions before GPU upload.
@@ -422,12 +434,11 @@ impl MiniMaxH3DiT {
             }
         }
         if aud_tokens > 0 {
-            let expected_aud_elems =
-                aud_tokens
-                    .checked_mul(self.cfg.audio_latents_dim)
-                    .ok_or_else(|| {
-                        EngineError::InvalidMediaRequest("audio latent buffer size overflow".into())
-                    })?;
+            let expected_aud_elems = aud_tokens
+                .checked_mul(self.cfg.audio_latents_dim)
+                .ok_or_else(|| {
+                    EngineError::InvalidMediaRequest("audio latent buffer size overflow".into())
+                })?;
             if audio_f32.len() != expected_aud_elems {
                 return Err(EngineError::InvalidMediaRequest(format!(
                     "audio latent length {} != expected {expected_aud_elems}",
@@ -462,7 +473,15 @@ impl MiniMaxH3DiT {
             let a_in = GpuBuffer::from_bytes(&f32_to_bf16_bytes(audio_f32))?;
             let out = GpuBuffer::alloc(aud_tokens * h * 2)?;
             unsafe {
-                linear.forward(ops, stream, &aud_proj.weight, a_in.ptr(), out.ptr(), aud_tokens, &[])?;
+                linear.forward(
+                    ops,
+                    stream,
+                    &aud_proj.weight,
+                    a_in.ptr(),
+                    out.ptr(),
+                    aud_tokens,
+                    &[],
+                )?;
             }
             (Some(a_in), Some(out))
         } else {
@@ -475,8 +494,13 @@ impl MiniMaxH3DiT {
         let vc_bytes = (vid_tokens + cond_tokens) * h * 2;
         let txt_gpu = GpuBuffer::from_bytes(refined_txt_bf16)?;
         unsafe {
-            hidden.ptr().copy_from_device_async(txt_gpu.ptr(), txt_bytes, stream)?;
-            hidden.ptr().offset(txt_bytes).copy_from_device_async(v_emb.ptr(), vc_bytes, stream)?;
+            hidden
+                .ptr()
+                .copy_from_device_async(txt_gpu.ptr(), txt_bytes, stream)?;
+            hidden
+                .ptr()
+                .offset(txt_bytes)
+                .copy_from_device_async(v_emb.ptr(), vc_bytes, stream)?;
             if let Some(ae) = &a_emb {
                 hidden
                     .ptr()
@@ -488,7 +512,8 @@ impl MiniMaxH3DiT {
         drop((v_in, a_in, txt_gpu, v_emb, a_emb));
 
         // 2. Build 3-axis RoPE positions and per-token stream tags (`0=video, 1=text, 2=audio, 3=cond`).
-        let positions = build_joint_positions(txt_len, lt, lh, lw, keyframes, audio_steps, aud_tokens > 0);
+        let positions =
+            build_joint_positions(txt_len, lt, lh, lw, keyframes, audio_steps, aud_tokens > 0);
         let (cos_h, sin_h) = build_h3_rope(&positions, &self.rope_inv_freq);
         let cos_gpu = GpuBuffer::from_f32(&cos_h)?;
         let sin_gpu = GpuBuffer::from_f32(&sin_h)?;
@@ -673,9 +698,16 @@ impl MiniMaxH3DiT {
         let n2 = load_bf16_vec_checked(&self.weights, &format!("{wp}.norm2.weight"), h)?;
         let qn = load_bf16_vec_checked(&self.weights, &format!("{wp}.attn.q_norm.weight"), hd)?;
         let kn = load_bf16_vec_checked(&self.weights, &format!("{wp}.attn.k_norm.weight"), hd)?;
-        let qkv_w = LoadedLinear::load_checked(&self.weights, &format!("{wp}.attn.qkv_proj"), 3 * attn_dim, h)?;
-        let out_w = LoadedLinear::load_checked(&self.weights, &format!("{wp}.attn.out_proj"), h, attn_dim)?;
-        let fc1_w = LoadedLinear::load_checked(&self.weights, &format!("{wp}.mlp.fc1"), 2 * ffn, h)?;
+        let qkv_w = LoadedLinear::load_checked(
+            &self.weights,
+            &format!("{wp}.attn.qkv_proj"),
+            3 * attn_dim,
+            h,
+        )?;
+        let out_w =
+            LoadedLinear::load_checked(&self.weights, &format!("{wp}.attn.out_proj"), h, attn_dim)?;
+        let fc1_w =
+            LoadedLinear::load_checked(&self.weights, &format!("{wp}.mlp.fc1"), 2 * ffn, h)?;
         let fc2_w = LoadedLinear::load_checked(&self.weights, &format!("{wp}.mlp.fc2"), h, ffn)?;
         let lora_qkv = load_block_lora(self.lora.as_ref(), &format!("{p}.attn.qkv_proj"))?;
         let lora_out = load_block_lora(self.lora.as_ref(), &format!("{p}.attn.out_proj"))?;
@@ -693,22 +725,135 @@ impl MiniMaxH3DiT {
         let ffn_act = GpuBuffer::alloc(tokens * self.cfg.ffn_hidden_size * 2)?;
 
         unsafe {
-            ops.rmsnorm(stream, RmsNormArgs { x: hidden.ptr(), weight: n1.ptr(), out: norm_buf.ptr(), rows: tokens as u32, dim: h as u32, eps: self.cfg.norm_eps })?;
-            linear.forward(ops, stream, &qkv_w.weight, norm_buf.ptr(), qkv_buf.ptr(), tokens, loaded_lora_slice(&lora_qkv))?;
-            ops.split_qkv_rows_bf16(stream, qkv_buf.ptr(), q_buf.ptr(), k_buf.ptr(), v_buf.ptr(), tokens as u32, attn_dim as u32)?;
-            ops.head_rmsnorm_bf16(stream, q_buf.ptr(), Some(qn.ptr()), tokens as u32, self.cfg.num_attention_heads as u32, self.cfg.attention_head_dim as u32, self.cfg.qk_norm_eps)?;
-            ops.head_rmsnorm_bf16(stream, k_buf.ptr(), Some(kn.ptr()), tokens as u32, self.cfg.num_attention_heads as u32, self.cfg.attention_head_dim as u32, self.cfg.qk_norm_eps)?;
-            let rq = RopeTableArgs { x: q_buf.ptr(), cos_table: cos_ptr, sin_table: sin_ptr, tokens: tokens as u32, heads: self.cfg.num_attention_heads as u32, head_dim: self.cfg.attention_head_dim as u32, rot_half: ROPE_PAIRS as u32, interleaved: false };
+            ops.rmsnorm(
+                stream,
+                RmsNormArgs {
+                    x: hidden.ptr(),
+                    weight: n1.ptr(),
+                    out: norm_buf.ptr(),
+                    rows: tokens as u32,
+                    dim: h as u32,
+                    eps: self.cfg.norm_eps,
+                },
+            )?;
+            linear.forward(
+                ops,
+                stream,
+                &qkv_w.weight,
+                norm_buf.ptr(),
+                qkv_buf.ptr(),
+                tokens,
+                loaded_lora_slice(&lora_qkv),
+            )?;
+            ops.split_qkv_rows_bf16(
+                stream,
+                qkv_buf.ptr(),
+                q_buf.ptr(),
+                k_buf.ptr(),
+                v_buf.ptr(),
+                tokens as u32,
+                attn_dim as u32,
+            )?;
+            ops.head_rmsnorm_bf16(
+                stream,
+                q_buf.ptr(),
+                Some(qn.ptr()),
+                tokens as u32,
+                self.cfg.num_attention_heads as u32,
+                self.cfg.attention_head_dim as u32,
+                self.cfg.qk_norm_eps,
+            )?;
+            ops.head_rmsnorm_bf16(
+                stream,
+                k_buf.ptr(),
+                Some(kn.ptr()),
+                tokens as u32,
+                self.cfg.num_attention_heads as u32,
+                self.cfg.attention_head_dim as u32,
+                self.cfg.qk_norm_eps,
+            )?;
+            let rq = RopeTableArgs {
+                x: q_buf.ptr(),
+                cos_table: cos_ptr,
+                sin_table: sin_ptr,
+                tokens: tokens as u32,
+                heads: self.cfg.num_attention_heads as u32,
+                head_dim: self.cfg.attention_head_dim as u32,
+                rot_half: ROPE_PAIRS as u32,
+                interleaved: false,
+            };
             ops.rope_table_bf16(stream, &rq)?;
-            ops.rope_table_bf16(stream, &RopeTableArgs { x: k_buf.ptr(), ..rq })?;
-            ops.dense_sdpa_bf16(stream, &DenseSdpaArgs { q: q_buf.ptr(), k: k_buf.ptr(), v: v_buf.ptr(), out: attn_buf.ptr(), q_len: tokens as u32, kv_len: tokens as u32, q_heads: self.cfg.num_attention_heads as u32, kv_heads: self.cfg.num_attention_heads as u32, head_dim: self.cfg.attention_head_dim as u32, scale: 1.0 / (self.cfg.attention_head_dim as f32).sqrt(), mask: AttentionMaskMode::Bidirectional })?;
-            linear.forward(ops, stream, &out_w.weight, attn_buf.ptr(), proj_buf.ptr(), tokens, loaded_lora_slice(&lora_out))?;
+            ops.rope_table_bf16(
+                stream,
+                &RopeTableArgs {
+                    x: k_buf.ptr(),
+                    ..rq
+                },
+            )?;
+            ops.dense_sdpa_bf16(
+                stream,
+                &DenseSdpaArgs {
+                    q: q_buf.ptr(),
+                    k: k_buf.ptr(),
+                    v: v_buf.ptr(),
+                    out: attn_buf.ptr(),
+                    q_len: tokens as u32,
+                    kv_len: tokens as u32,
+                    q_heads: self.cfg.num_attention_heads as u32,
+                    kv_heads: self.cfg.num_attention_heads as u32,
+                    head_dim: self.cfg.attention_head_dim as u32,
+                    scale: 1.0 / (self.cfg.attention_head_dim as f32).sqrt(),
+                    mask: AttentionMaskMode::Bidirectional,
+                },
+            )?;
+            linear.forward(
+                ops,
+                stream,
+                &out_w.weight,
+                attn_buf.ptr(),
+                proj_buf.ptr(),
+                tokens,
+                loaded_lora_slice(&lora_out),
+            )?;
             ops.add_inplace(stream, hidden.ptr(), proj_buf.ptr(), (tokens * h) as u32)?;
 
-            ops.rmsnorm(stream, RmsNormArgs { x: hidden.ptr(), weight: n2.ptr(), out: norm_buf.ptr(), rows: tokens as u32, dim: h as u32, eps: self.cfg.norm_eps })?;
-            linear.forward(ops, stream, &fc1_w.weight, norm_buf.ptr(), ffn_gu.ptr(), tokens, loaded_lora_slice(&lora_fc1))?;
-            ops.swiglu_fused_bf16(stream, ffn_gu.ptr(), ffn_act.ptr(), tokens as u32, self.cfg.ffn_hidden_size as u32, true)?;
-            linear.forward(ops, stream, &fc2_w.weight, ffn_act.ptr(), proj_buf.ptr(), tokens, loaded_lora_slice(&lora_fc2))?;
+            ops.rmsnorm(
+                stream,
+                RmsNormArgs {
+                    x: hidden.ptr(),
+                    weight: n2.ptr(),
+                    out: norm_buf.ptr(),
+                    rows: tokens as u32,
+                    dim: h as u32,
+                    eps: self.cfg.norm_eps,
+                },
+            )?;
+            linear.forward(
+                ops,
+                stream,
+                &fc1_w.weight,
+                norm_buf.ptr(),
+                ffn_gu.ptr(),
+                tokens,
+                loaded_lora_slice(&lora_fc1),
+            )?;
+            ops.swiglu_fused_bf16(
+                stream,
+                ffn_gu.ptr(),
+                ffn_act.ptr(),
+                tokens as u32,
+                self.cfg.ffn_hidden_size as u32,
+                true,
+            )?;
+            linear.forward(
+                ops,
+                stream,
+                &fc2_w.weight,
+                ffn_act.ptr(),
+                proj_buf.ptr(),
+                tokens,
+                loaded_lora_slice(&lora_fc2),
+            )?;
             ops.add_inplace(stream, hidden.ptr(), proj_buf.ptr(), (tokens * h) as u32)?;
         }
         stream.synchronize()?;
@@ -759,44 +904,223 @@ impl MiniMaxH3DiT {
         //   row 2: curve 1 (t_a), tag 2 (audio)
         //   row 3: curve 2 (t_clean), tag 0 (cond frame)
         unsafe {
-            linear.forward(ops, stream, &block.adaln_w, curves_gpu.ptr(), raw_mod.ptr(), 3, &[])?;
-            mod_rows.ptr().copy_from_device_async(raw_mod.ptr(), 2 * slice_bytes, stream)?;
+            linear.forward(
+                ops,
+                stream,
+                &block.adaln_w,
+                curves_gpu.ptr(),
+                raw_mod.ptr(),
+                3,
+                &[],
+            )?;
+            mod_rows
+                .ptr()
+                .copy_from_device_async(raw_mod.ptr(), 2 * slice_bytes, stream)?;
             mod_rows
                 .ptr()
                 .offset(2 * slice_bytes)
-                .copy_from_device_async(raw_mod.ptr().offset(5 * slice_bytes), slice_bytes, stream)?;
+                .copy_from_device_async(
+                    raw_mod.ptr().offset(5 * slice_bytes),
+                    slice_bytes,
+                    stream,
+                )?;
             mod_rows
                 .ptr()
                 .offset(3 * slice_bytes)
-                .copy_from_device_async(raw_mod.ptr().offset(6 * slice_bytes), slice_bytes, stream)?;
+                .copy_from_device_async(
+                    raw_mod.ptr().offset(6 * slice_bytes),
+                    slice_bytes,
+                    stream,
+                )?;
 
             // Attention sublayer (NVFP4 + SVDQuant + optional Turbo LoRA).
-            ops.rmsnorm(stream, RmsNormArgs { x: hidden.ptr(), weight: block.n1, out: norm_buf.ptr(), rows: tokens as u32, dim: h as u32, eps: self.cfg.norm_eps })?;
-            ops.adaln_modulate_bf16(stream, &AdalnModulateArgs { x_norm: norm_buf.ptr(), scale: scale1, shift: Some(shift1), mod_indices: Some(mod_idx_gpu.ptr()), out: mod_buf.ptr(), tokens: tokens as u32, dim: h as u32, mod_stride: stride6 })?;
-            linear.forward(ops, stream, &block.qkv_w, mod_buf.ptr(), qkv_buf.ptr(), tokens, opt_lora_slice(&block.lora_qkv))?;
-            ops.split_qkv_rows_bf16(stream, qkv_buf.ptr(), q_buf.ptr(), k_buf.ptr(), v_buf.ptr(), tokens as u32, attn_dim as u32)?;
-            ops.head_rmsnorm_bf16(stream, q_buf.ptr(), Some(block.qn), tokens as u32, self.cfg.num_attention_heads as u32, self.cfg.attention_head_dim as u32, self.cfg.qk_norm_eps)?;
-            ops.head_rmsnorm_bf16(stream, k_buf.ptr(), Some(block.kn), tokens as u32, self.cfg.num_attention_heads as u32, self.cfg.attention_head_dim as u32, self.cfg.qk_norm_eps)?;
-            let rq = RopeTableArgs { x: q_buf.ptr(), cos_table: cos_ptr, sin_table: sin_ptr, tokens: tokens as u32, heads: self.cfg.num_attention_heads as u32, head_dim: self.cfg.attention_head_dim as u32, rot_half: ROPE_PAIRS as u32, interleaved: false };
+            ops.rmsnorm(
+                stream,
+                RmsNormArgs {
+                    x: hidden.ptr(),
+                    weight: block.n1,
+                    out: norm_buf.ptr(),
+                    rows: tokens as u32,
+                    dim: h as u32,
+                    eps: self.cfg.norm_eps,
+                },
+            )?;
+            ops.adaln_modulate_bf16(
+                stream,
+                &AdalnModulateArgs {
+                    x_norm: norm_buf.ptr(),
+                    scale: scale1,
+                    shift: Some(shift1),
+                    mod_indices: Some(mod_idx_gpu.ptr()),
+                    out: mod_buf.ptr(),
+                    tokens: tokens as u32,
+                    dim: h as u32,
+                    mod_stride: stride6,
+                },
+            )?;
+            linear.forward(
+                ops,
+                stream,
+                &block.qkv_w,
+                mod_buf.ptr(),
+                qkv_buf.ptr(),
+                tokens,
+                opt_lora_slice(&block.lora_qkv),
+            )?;
+            ops.split_qkv_rows_bf16(
+                stream,
+                qkv_buf.ptr(),
+                q_buf.ptr(),
+                k_buf.ptr(),
+                v_buf.ptr(),
+                tokens as u32,
+                attn_dim as u32,
+            )?;
+            ops.head_rmsnorm_bf16(
+                stream,
+                q_buf.ptr(),
+                Some(block.qn),
+                tokens as u32,
+                self.cfg.num_attention_heads as u32,
+                self.cfg.attention_head_dim as u32,
+                self.cfg.qk_norm_eps,
+            )?;
+            ops.head_rmsnorm_bf16(
+                stream,
+                k_buf.ptr(),
+                Some(block.kn),
+                tokens as u32,
+                self.cfg.num_attention_heads as u32,
+                self.cfg.attention_head_dim as u32,
+                self.cfg.qk_norm_eps,
+            )?;
+            let rq = RopeTableArgs {
+                x: q_buf.ptr(),
+                cos_table: cos_ptr,
+                sin_table: sin_ptr,
+                tokens: tokens as u32,
+                heads: self.cfg.num_attention_heads as u32,
+                head_dim: self.cfg.attention_head_dim as u32,
+                rot_half: ROPE_PAIRS as u32,
+                interleaved: false,
+            };
             ops.rope_table_bf16(stream, &rq)?;
-            ops.rope_table_bf16(stream, &RopeTableArgs { x: k_buf.ptr(), ..rq })?;
-            ops.dense_sdpa_bf16(stream, &DenseSdpaArgs { q: q_buf.ptr(), k: k_buf.ptr(), v: v_buf.ptr(), out: attn_buf.ptr(), q_len: tokens as u32, kv_len: tokens as u32, q_heads: self.cfg.num_attention_heads as u32, kv_heads: self.cfg.num_attention_heads as u32, head_dim: self.cfg.attention_head_dim as u32, scale: 1.0 / (self.cfg.attention_head_dim as f32).sqrt(), mask: AttentionMaskMode::Bidirectional })?;
-            linear.forward(ops, stream, &block.out_w, attn_buf.ptr(), proj_buf.ptr(), tokens, opt_lora_slice(&block.lora_out))?;
-            ops.adaln_gate_add_bf16(stream, &AdalnGateAddArgs { residual: hidden.ptr(), sublayer: proj_buf.ptr(), gate: gate1, mod_indices: Some(mod_idx_gpu.ptr()), tokens: tokens as u32, dim: h as u32, mod_stride: stride6, use_tanh: false })?;
+            ops.rope_table_bf16(
+                stream,
+                &RopeTableArgs {
+                    x: k_buf.ptr(),
+                    ..rq
+                },
+            )?;
+            ops.dense_sdpa_bf16(
+                stream,
+                &DenseSdpaArgs {
+                    q: q_buf.ptr(),
+                    k: k_buf.ptr(),
+                    v: v_buf.ptr(),
+                    out: attn_buf.ptr(),
+                    q_len: tokens as u32,
+                    kv_len: tokens as u32,
+                    q_heads: self.cfg.num_attention_heads as u32,
+                    kv_heads: self.cfg.num_attention_heads as u32,
+                    head_dim: self.cfg.attention_head_dim as u32,
+                    scale: 1.0 / (self.cfg.attention_head_dim as f32).sqrt(),
+                    mask: AttentionMaskMode::Bidirectional,
+                },
+            )?;
+            linear.forward(
+                ops,
+                stream,
+                &block.out_w,
+                attn_buf.ptr(),
+                proj_buf.ptr(),
+                tokens,
+                opt_lora_slice(&block.lora_out),
+            )?;
+            ops.adaln_gate_add_bf16(
+                stream,
+                &AdalnGateAddArgs {
+                    residual: hidden.ptr(),
+                    sublayer: proj_buf.ptr(),
+                    gate: gate1,
+                    mod_indices: Some(mod_idx_gpu.ptr()),
+                    tokens: tokens as u32,
+                    dim: h as u32,
+                    mod_stride: stride6,
+                    use_tanh: false,
+                },
+            )?;
 
             // MLP sublayer (chunked along tokens when `tokens > MLP_TOKEN_CHUNK`).
-            ops.rmsnorm(stream, RmsNormArgs { x: hidden.ptr(), weight: block.n2, out: norm_buf.ptr(), rows: tokens as u32, dim: h as u32, eps: self.cfg.norm_eps })?;
-            ops.adaln_modulate_bf16(stream, &AdalnModulateArgs { x_norm: norm_buf.ptr(), scale: scale2, shift: Some(shift2), mod_indices: Some(mod_idx_gpu.ptr()), out: mod_buf.ptr(), tokens: tokens as u32, dim: h as u32, mod_stride: stride6 })?;
+            ops.rmsnorm(
+                stream,
+                RmsNormArgs {
+                    x: hidden.ptr(),
+                    weight: block.n2,
+                    out: norm_buf.ptr(),
+                    rows: tokens as u32,
+                    dim: h as u32,
+                    eps: self.cfg.norm_eps,
+                },
+            )?;
+            ops.adaln_modulate_bf16(
+                stream,
+                &AdalnModulateArgs {
+                    x_norm: norm_buf.ptr(),
+                    scale: scale2,
+                    shift: Some(shift2),
+                    mod_indices: Some(mod_idx_gpu.ptr()),
+                    out: mod_buf.ptr(),
+                    tokens: tokens as u32,
+                    dim: h as u32,
+                    mod_stride: stride6,
+                },
+            )?;
             let mut t0 = 0usize;
             while t0 < tokens {
                 let n = (tokens - t0).min(mlp_chunk);
                 let row_off = t0 * h * 2;
-                linear.forward(ops, stream, &block.fc1_w, mod_buf.ptr().offset(row_off), ffn_gu.ptr(), n, opt_lora_slice(&block.lora_fc1))?;
-                ops.swiglu_fused_bf16(stream, ffn_gu.ptr(), ffn_act.ptr(), n as u32, self.cfg.ffn_hidden_size as u32, true)?;
-                linear.forward(ops, stream, &block.fc2_w, ffn_act.ptr(), proj_buf.ptr().offset(row_off), n, opt_lora_slice(&block.lora_fc2))?;
+                linear.forward(
+                    ops,
+                    stream,
+                    &block.fc1_w,
+                    mod_buf.ptr().offset(row_off),
+                    ffn_gu.ptr(),
+                    n,
+                    opt_lora_slice(&block.lora_fc1),
+                )?;
+                ops.swiglu_fused_bf16(
+                    stream,
+                    ffn_gu.ptr(),
+                    ffn_act.ptr(),
+                    n as u32,
+                    self.cfg.ffn_hidden_size as u32,
+                    true,
+                )?;
+                linear.forward(
+                    ops,
+                    stream,
+                    &block.fc2_w,
+                    ffn_act.ptr(),
+                    proj_buf.ptr().offset(row_off),
+                    n,
+                    opt_lora_slice(&block.lora_fc2),
+                )?;
                 t0 += n;
             }
-            ops.adaln_gate_add_bf16(stream, &AdalnGateAddArgs { residual: hidden.ptr(), sublayer: proj_buf.ptr(), gate: gate2, mod_indices: Some(mod_idx_gpu.ptr()), tokens: tokens as u32, dim: h as u32, mod_stride: stride6, use_tanh: false })?;
+            ops.adaln_gate_add_bf16(
+                stream,
+                &AdalnGateAddArgs {
+                    residual: hidden.ptr(),
+                    sublayer: proj_buf.ptr(),
+                    gate: gate2,
+                    mod_indices: Some(mod_idx_gpu.ptr()),
+                    tokens: tokens as u32,
+                    dim: h as u32,
+                    mod_stride: stride6,
+                    use_tanh: false,
+                },
+            )?;
         }
         Ok(())
     }
@@ -817,7 +1141,15 @@ impl MiniMaxH3DiT {
         let h = self.cfg.hidden_size;
         let final_mod = GpuBuffer::alloc(2 * 2 * h * 2)?; // curve 0 (video), curve 1 (audio)
         unsafe {
-            linear.forward(ops, stream, &self.final_adaln.weight, curves_gpu.ptr(), final_mod.ptr(), 2, &[])?;
+            linear.forward(
+                ops,
+                stream,
+                &self.final_adaln.weight,
+                curves_gpu.ptr(),
+                final_mod.ptr(),
+                2,
+                &[],
+            )?;
         }
 
         let v_ptr = hidden.ptr().offset(txt_len * h * 2);
@@ -826,18 +1158,49 @@ impl MiniMaxH3DiT {
         let v_bf16 = GpuBuffer::alloc(vid_tokens * 96 * 2)?;
         let v_f32 = GpuBuffer::alloc(vid_tokens * 96 * 4)?;
         unsafe {
-            ops.rmsnorm(stream, RmsNormArgs { x: v_ptr, weight: self.final_norm.ptr(), out: v_norm.ptr(), rows: vid_tokens as u32, dim: h as u32, eps: self.cfg.final_norm_eps })?;
-            ops.adaln_modulate_bf16(stream, &AdalnModulateArgs { x_norm: v_norm.ptr(), scale: final_mod.ptr().offset(h * 2), shift: Some(final_mod.ptr()), mod_indices: None, out: v_mod.ptr(), tokens: vid_tokens as u32, dim: h as u32, mod_stride: (2 * h) as u32 })?;
-            linear.forward(ops, stream, &self.video_out.weight, v_mod.ptr(), v_bf16.ptr(), vid_tokens, &[])?;
+            ops.rmsnorm(
+                stream,
+                RmsNormArgs {
+                    x: v_ptr,
+                    weight: self.final_norm.ptr(),
+                    out: v_norm.ptr(),
+                    rows: vid_tokens as u32,
+                    dim: h as u32,
+                    eps: self.cfg.final_norm_eps,
+                },
+            )?;
+            ops.adaln_modulate_bf16(
+                stream,
+                &AdalnModulateArgs {
+                    x_norm: v_norm.ptr(),
+                    scale: final_mod.ptr().offset(h * 2),
+                    shift: Some(final_mod.ptr()),
+                    mod_indices: None,
+                    out: v_mod.ptr(),
+                    tokens: vid_tokens as u32,
+                    dim: h as u32,
+                    mod_stride: (2 * h) as u32,
+                },
+            )?;
+            linear.forward(
+                ops,
+                stream,
+                &self.video_out.weight,
+                v_mod.ptr(),
+                v_bf16.ptr(),
+                vid_tokens,
+                &[],
+            )?;
             ops.bf16_to_f32(stream, v_bf16.ptr(), v_f32.ptr(), (vid_tokens * 96) as u64)?;
         }
 
         let audio_f32 = if aud_tokens > 0 {
-            let aud_out_w = self
-                .audio_out
-                .as_ref()
-                .ok_or_else(|| EngineError::MissingWeight(self.k("final_layer.audio_out.weight")))?;
-            let a_ptr = hidden.ptr().offset((txt_len + vid_tokens + cond_tokens) * h * 2);
+            let aud_out_w = self.audio_out.as_ref().ok_or_else(|| {
+                EngineError::MissingWeight(self.k("final_layer.audio_out.weight"))
+            })?;
+            let a_ptr = hidden
+                .ptr()
+                .offset((txt_len + vid_tokens + cond_tokens) * h * 2);
             let a_norm = GpuBuffer::alloc(aud_tokens * h * 2)?;
             let a_mod = GpuBuffer::alloc(aud_tokens * h * 2)?;
             let a_bf16 = GpuBuffer::alloc(aud_tokens * 32 * 2)?;
@@ -845,9 +1208,39 @@ impl MiniMaxH3DiT {
             let a_shift = final_mod.ptr().offset(2 * h * 2);
             let a_scale = final_mod.ptr().offset(3 * h * 2);
             unsafe {
-                ops.rmsnorm(stream, RmsNormArgs { x: a_ptr, weight: self.final_norm.ptr(), out: a_norm.ptr(), rows: aud_tokens as u32, dim: h as u32, eps: self.cfg.final_norm_eps })?;
-                ops.adaln_modulate_bf16(stream, &AdalnModulateArgs { x_norm: a_norm.ptr(), scale: a_scale, shift: Some(a_shift), mod_indices: None, out: a_mod.ptr(), tokens: aud_tokens as u32, dim: h as u32, mod_stride: (2 * h) as u32 })?;
-                linear.forward(ops, stream, &aud_out_w.weight, a_mod.ptr(), a_bf16.ptr(), aud_tokens, &[])?;
+                ops.rmsnorm(
+                    stream,
+                    RmsNormArgs {
+                        x: a_ptr,
+                        weight: self.final_norm.ptr(),
+                        out: a_norm.ptr(),
+                        rows: aud_tokens as u32,
+                        dim: h as u32,
+                        eps: self.cfg.final_norm_eps,
+                    },
+                )?;
+                ops.adaln_modulate_bf16(
+                    stream,
+                    &AdalnModulateArgs {
+                        x_norm: a_norm.ptr(),
+                        scale: a_scale,
+                        shift: Some(a_shift),
+                        mod_indices: None,
+                        out: a_mod.ptr(),
+                        tokens: aud_tokens as u32,
+                        dim: h as u32,
+                        mod_stride: (2 * h) as u32,
+                    },
+                )?;
+                linear.forward(
+                    ops,
+                    stream,
+                    &aud_out_w.weight,
+                    a_mod.ptr(),
+                    a_bf16.ptr(),
+                    aud_tokens,
+                    &[],
+                )?;
                 ops.bf16_to_f32(stream, a_bf16.ptr(), a_f32.ptr(), (aud_tokens * 32) as u64)?;
             }
             stream.synchronize()?;
@@ -914,11 +1307,21 @@ fn load_resident_dit_block(
     let ffn = cfg.ffn_hidden_size;
 
     Ok(ResidentH3Block {
-        adaln_w: LoadedLinear::load_checked(weights, &format!("{wp}.adaln_proj.linear"), 18 * h, 8)?,
+        adaln_w: LoadedLinear::load_checked(
+            weights,
+            &format!("{wp}.adaln_proj.linear"),
+            18 * h,
+            8,
+        )?,
         n1: load_bf16_vec_checked(weights, &format!("{wp}.norm1.weight"), h)?,
         qn: load_bf16_vec_checked(weights, &format!("{wp}.attn.q_norm.weight"), hd)?,
         kn: load_bf16_vec_checked(weights, &format!("{wp}.attn.k_norm.weight"), hd)?,
-        qkv_w: LoadedLinear::load_checked(weights, &format!("{wp}.attn.qkv_proj"), 3 * attn_dim, h)?,
+        qkv_w: LoadedLinear::load_checked(
+            weights,
+            &format!("{wp}.attn.qkv_proj"),
+            3 * attn_dim,
+            h,
+        )?,
         out_w: LoadedLinear::load_checked(weights, &format!("{wp}.attn.out_proj"), h, attn_dim)?,
         n2: load_bf16_vec_checked(weights, &format!("{wp}.norm2.weight"), h)?,
         fc1_w: LoadedLinear::load_checked(weights, &format!("{wp}.mlp.fc1"), 2 * ffn, h)?,
@@ -946,11 +1349,21 @@ fn stage_dit_block(
     let ffn = cfg.ffn_hidden_size;
 
     Ok(H3BlockView {
-        adaln_w: slot.stage_linear_checked(weights, &format!("{wp}.adaln_proj.linear"), 18 * h, 8)?,
+        adaln_w: slot.stage_linear_checked(
+            weights,
+            &format!("{wp}.adaln_proj.linear"),
+            18 * h,
+            8,
+        )?,
         n1: slot.stage_bf16_vec_checked(weights, &format!("{wp}.norm1.weight"), h)?,
         qn: slot.stage_bf16_vec_checked(weights, &format!("{wp}.attn.q_norm.weight"), hd)?,
         kn: slot.stage_bf16_vec_checked(weights, &format!("{wp}.attn.k_norm.weight"), hd)?,
-        qkv_w: slot.stage_linear_checked(weights, &format!("{wp}.attn.qkv_proj"), 3 * attn_dim, h)?,
+        qkv_w: slot.stage_linear_checked(
+            weights,
+            &format!("{wp}.attn.qkv_proj"),
+            3 * attn_dim,
+            h,
+        )?,
         out_w: slot.stage_linear_checked(weights, &format!("{wp}.attn.out_proj"), h, attn_dim)?,
         n2: slot.stage_bf16_vec_checked(weights, &format!("{wp}.norm2.weight"), h)?,
         fc1_w: slot.stage_linear_checked(weights, &format!("{wp}.mlp.fc1"), 2 * ffn, h)?,

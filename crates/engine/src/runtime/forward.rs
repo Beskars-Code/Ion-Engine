@@ -126,6 +126,24 @@ impl LinearDispatcher {
         x: DevicePtr,
         tokens: usize,
     ) -> Result<()> {
+        let _ = unsafe { self.forward_pair_with_silu(stream, w1, y1, w2, y2, x, tokens, 0.0)? };
+        Ok(())
+    }
+
+    /// Runs a pair projection and, when a fused mixed-format kernel handles it, applies
+    /// `silu(y1 * silu_scale_y1)` inside the reduction epilogue (returning `true` when fused).
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn forward_pair_with_silu(
+        &self,
+        stream: &Stream,
+        w1: &LinearWeights,
+        y1: DevicePtr,
+        w2: &LinearWeights,
+        y2: DevicePtr,
+        x: DevicePtr,
+        tokens: usize,
+        silu_scale_y1: f32,
+    ) -> Result<bool> {
         if w1.format != w2.format {
             let handled = {
                 let mut map = self.backends.borrow_mut();
@@ -138,15 +156,27 @@ impl LinearDispatcher {
                     slot.insert(backend);
                 }
                 let backend = map.get(&w1.format).expect("inserted above");
-                unsafe { backend.try_forward_mixed_pair(stream, w1, y1, w2, y2, x, tokens)? }
+                unsafe {
+                    backend.try_forward_mixed_pair(
+                        stream,
+                        w1,
+                        y1,
+                        w2,
+                        y2,
+                        x,
+                        tokens,
+                        silu_scale_y1,
+                    )?
+                }
             };
             if handled {
-                return Ok(());
+                return Ok(silu_scale_y1 > 0.0);
             }
             unsafe {
                 self.forward(stream, w1, x, y1, tokens)?;
-                return self.forward(stream, w2, x, y2, tokens);
+                self.forward(stream, w2, x, y2, tokens)?;
             }
+            return Ok(false);
         }
         let mut map = self.backends.borrow_mut();
         if let std::collections::hash_map::Entry::Vacant(slot) = map.entry(w1.format) {
@@ -159,7 +189,7 @@ impl LinearDispatcher {
         }
         let backend = map.get(&w1.format).expect("inserted above");
         unsafe { backend.forward_pair(stream, w1, y1, w2, y2, x, tokens)? };
-        Ok(())
+        Ok(false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -257,12 +287,15 @@ impl PleAsyncRing {
 }
 
 /// Pinned host staging for non-blocking async HtoD of decode and verify inputs
-/// (`token_id`, `decode_pos`, and `TreeVerifyMeta`) prior to `cuGraphLaunch`.
+/// (`token_id`, `decode_pos`, and `TreeVerifyMeta`) prior to `cuGraphLaunch`,
+/// plus a pinned DtoH readout slot for tree-verify results.
 struct DecodeInputStaging {
     arena: TieredHostOffload,
     tok_pinned: Region,
     pos_pinned: Region,
     meta_pinned: Region,
+    seed_pinned: Region,
+    verify_result_pinned: Region,
     upload_done: Event,
     in_flight: bool,
 }
@@ -270,18 +303,41 @@ struct DecodeInputStaging {
 impl DecodeInputStaging {
     fn new() -> Result<Self> {
         let meta_size = size_of::<ion_kernels::ops::TreeVerifyMeta>().next_multiple_of(PLE_ALIGN);
-        let mut arena = TieredHostOffload::new(3 * PLE_ALIGN + meta_size)?;
+        let mut arena = TieredHostOffload::new(5 * PLE_ALIGN + meta_size)?;
         let tok_pinned = arena.reserve(PLE_ALIGN, PLE_ALIGN)?;
         let pos_pinned = arena.reserve(PLE_ALIGN, PLE_ALIGN)?;
         let meta_pinned = arena.reserve(meta_size, PLE_ALIGN)?;
+        let seed_pinned = arena.reserve(PLE_ALIGN, PLE_ALIGN)?;
+        let verify_result_pinned = arena.reserve(PLE_ALIGN, PLE_ALIGN)?;
         Ok(Self {
             arena,
             tok_pinned,
             pos_pinned,
             meta_pinned,
+            seed_pinned,
+            verify_result_pinned,
             upload_done: Event::new_sync_only()?,
             in_flight: false,
         })
+    }
+
+    fn read_verify_result_on_stream(
+        &self,
+        src: &Region,
+        dst: &mut [u8],
+        stream: &Stream,
+    ) -> Result<()> {
+        // SAFETY: `verify_result_pinned` is page-locked and exclusively owned by `self`;
+        // `stream.synchronize()` completes the DMA before copying out.
+        unsafe {
+            self.verify_result_pinned
+                .copy_from_region_async(src, dst.len(), stream)?;
+        }
+        stream.synchronize()?;
+        unsafe {
+            self.verify_result_pinned.read_host_mapped(dst)?;
+        }
+        Ok(())
     }
 
     fn upload_async(
@@ -314,23 +370,28 @@ impl DecodeInputStaging {
         token_bytes: &[u8],
         pos: u32,
         meta_bytes: &[u8],
+        sample_seed: u64,
         dst_tok: &Region,
         dst_pos: &Region,
         dst_meta: &Region,
+        dst_seed: &Region,
         stream: &Stream,
     ) -> Result<()> {
         if self.in_flight {
             self.upload_done.synchronize()?;
             self.in_flight = false;
         }
-        // SAFETY: `upload_done` completed so no DMA reads `tok_pinned`, `pos_pinned`, or `meta_pinned`.
+        // SAFETY: `upload_done` completed so no DMA reads the staging slots.
         unsafe {
             self.tok_pinned.write_host_mapped(token_bytes)?;
             self.pos_pinned.write_host_mapped(&pos.to_le_bytes())?;
             self.meta_pinned.write_host_mapped(meta_bytes)?;
+            self.seed_pinned
+                .write_host_mapped(&sample_seed.to_le_bytes())?;
             dst_tok.copy_from_region_async(&self.tok_pinned, token_bytes.len(), stream)?;
             dst_pos.copy_from_region_async(&self.pos_pinned, 4, stream)?;
             dst_meta.copy_from_region_async(&self.meta_pinned, meta_bytes.len(), stream)?;
+            dst_seed.copy_from_region_async(&self.seed_pinned, 8, stream)?;
         }
         self.upload_done.record(stream)?;
         self.in_flight = true;
@@ -351,23 +412,36 @@ enum CapturedDecodeGraph {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct VerifyTreeTailKey {
+    pub(super) greedy: bool,
+    pub(super) temp_bits: u32,
+    pub(super) top_k: u32,
+    pub(super) top_p_bits: u32,
+    pub(super) use_typical: bool,
+    pub(super) kv_staged: bool,
+}
+
 #[derive(Default)]
 struct DecodeGraphCache {
-    greedy: Option<CapturedDecodeGraph>,
-    logits: Option<CapturedDecodeGraph>,
-    verify: Option<CudaGraph>,
+    /// Indexed by `usize::from(kv_staged)`: `[0]` = all-hot VRAM KV, `[1]` = staged cold KV.
+    greedy: [Option<CapturedDecodeGraph>; 2],
+    logits: [Option<CapturedDecodeGraph>; 2],
+    verify: [Option<CudaGraph>; 2],
     verify_warmed: bool,
-    verify_tree: Option<CapturedDecodeGraph>,
+    verify_tree_pre_ple: [Option<CudaGraph>; 2],
+    verify_tree_tail: Option<(VerifyTreeTailKey, CapturedDecodeGraph)>,
     verify_tree_warmed: bool,
 }
 
 impl DecodeGraphCache {
     fn clear(&mut self) {
-        self.greedy = None;
-        self.logits = None;
-        self.verify = None;
+        self.greedy = [None, None];
+        self.logits = [None, None];
+        self.verify = [None, None];
         self.verify_warmed = false;
-        self.verify_tree = None;
+        self.verify_tree_pre_ple = [None, None];
+        self.verify_tree_tail = None;
         self.verify_tree_warmed = false;
     }
 }
@@ -527,7 +601,7 @@ impl Qwen4Runtime {
             let start = slot_idx * pages_per_seq;
             let default_blocks: Vec<u32> =
                 (start..start + pages_per_seq).map(|b| b as u32).collect();
-            slot.set_kv_blocks(&default_blocks, total_kv_blocks)?;
+            slot.set_kv_blocks(&default_blocks, total_kv_blocks, kv_pool.hot_vram_blocks())?;
         }
 
         let spec_ring = if state_mem.effective_spec_depth > 0 {
@@ -610,6 +684,15 @@ impl Qwen4Runtime {
     /// Configures the opt-in speculative [`crate::speculative::AcceptancePolicy`] seam.
     pub fn set_acceptance_policy(&mut self, policy: crate::speculative::AcceptancePolicy) {
         self.acceptance_policy = policy;
+    }
+
+    /// Marks the host PLE mmap as preloaded so hot decode skips redundant `PrefetchVirtualMemory`.
+    pub fn set_ple_preloaded(&mut self, preloaded: bool) {
+        if let Some(ring) = &mut self.ple_ring
+            && let PleSource::Official(official) = &mut ring.source
+        {
+            official.set_preloaded(preloaded);
+        }
     }
 
     fn active_experts_per_layer(&self) -> usize {
@@ -793,7 +876,11 @@ impl Qwen4Runtime {
         self.decode_inputs.in_flight = false;
         self.slots[0].reset(&self.stream)?;
         let default_blocks: Vec<u32> = (0..self.pages_per_seq).map(|b| b as u32).collect();
-        self.slots[0].set_kv_blocks(&default_blocks, self.kv_pool.total_blocks())?;
+        self.slots[0].set_kv_blocks(
+            &default_blocks,
+            self.kv_pool.total_blocks(),
+            self.kv_pool.hot_vram_blocks(),
+        )?;
         self.last_logits_rows = 0;
         self.seq_draw_counter = 0;
         self.slot_draw_counters[0] = 0;
@@ -817,7 +904,11 @@ impl Qwen4Runtime {
         let default_blocks: Vec<u32> = (start..start + self.pages_per_seq)
             .map(|b| b as u32)
             .collect();
-        self.slots[slot].set_kv_blocks(&default_blocks, self.kv_pool.total_blocks())?;
+        self.slots[slot].set_kv_blocks(
+            &default_blocks,
+            self.kv_pool.total_blocks(),
+            self.kv_pool.hot_vram_blocks(),
+        )?;
         self.slot_draw_counters[slot] = 0;
         self.slot_map.insert(id, slot);
         Ok(slot)
@@ -830,7 +921,11 @@ impl Qwen4Runtime {
             return Err(EngineError::InvalidSequence(id.0));
         };
         let raw: Vec<u32> = blocks.iter().map(|b| b.0).collect();
-        self.slots[slot].set_kv_blocks(&raw, self.kv_pool.total_blocks())
+        self.slots[slot].set_kv_blocks(
+            &raw,
+            self.kv_pool.total_blocks(),
+            self.kv_pool.hot_vram_blocks(),
+        )
     }
 
     /// Copies the first `rem_tokens` (`< KV_PAGE_TOKENS`) KV slots from `src` to `dst`
@@ -921,7 +1016,7 @@ impl Qwen4Runtime {
         let snap_bytes: usize = self
             .snapshots
             .iter()
-            .map(RecurrentSnapshot::used_bytes)
+            .map(RecurrentSnapshot::vram_used_bytes)
             .sum();
         let spec_bytes = self
             .spec_ring
@@ -945,6 +1040,11 @@ impl Qwen4Runtime {
     }
 
     pub fn host_pinned_bytes(&self) -> usize {
+        let host_snap_bytes: usize = self
+            .snapshots
+            .iter()
+            .map(RecurrentSnapshot::pinned_host_used_bytes)
+            .sum();
         self.weights.pinned_used_bytes()
             + self
                 .dflash
@@ -955,6 +1055,7 @@ impl Qwen4Runtime {
                 .as_ref()
                 .map_or(0, TieredExpertCache::host_pinned_bytes)
             + self.kv_pool.pinned_host_used_bytes()
+            + host_snap_bytes
             + self.ple_ring.as_ref().map_or(0, PleAsyncRing::used_bytes)
             + self.decode_inputs.used_bytes()
     }
@@ -1032,7 +1133,6 @@ impl Qwen4Runtime {
                     let idx_read = if self.kv_pool.layer(layer_idx).compressed_block_size > 0 {
                         u64::from(seq_len / indexer.block_tokens.max(1))
                             * u64::from(indexer.head_dim)
-                            * 2
                     } else {
                         u64::from(seq_len) * u64::from(indexer.head_dim) * 2
                     };
@@ -1221,7 +1321,9 @@ impl Qwen4Runtime {
 
         let greedy = params.temperature <= 0.0 || params.top_k == 1;
         let fused_greedy = greedy && self.weights.lm_head.format == WeightFormat::Bf16;
-        self.ensure_decode_graph(fused_greedy)?;
+        let kv_staged = !self.slots[0].all_kv_hot(pos + 1);
+        let stage_idx = usize::from(kv_staged);
+        self.ensure_decode_graph(fused_greedy, kv_staged)?;
         self.prepare_tiered_step()?;
 
         self.decode_inputs.upload_async(
@@ -1235,9 +1337,13 @@ impl Qwen4Runtime {
         let has_ple = self.ple_ring.is_some();
         if has_ple {
             let graph = if fused_greedy {
-                self.graphs.greedy.as_ref().expect("just captured")
+                self.graphs.greedy[stage_idx]
+                    .as_ref()
+                    .expect("just captured")
             } else {
-                self.graphs.logits.as_ref().expect("just captured")
+                self.graphs.logits[stage_idx]
+                    .as_ref()
+                    .expect("just captured")
             };
             match graph {
                 CapturedDecodeGraph::SplitPle { pre_ple, .. } => {
@@ -1247,9 +1353,13 @@ impl Qwen4Runtime {
             }
             self.enqueue_ple_prefetch_slot(0, 1, pos, true)?;
             let graph = if fused_greedy {
-                self.graphs.greedy.as_ref().expect("just captured")
+                self.graphs.greedy[stage_idx]
+                    .as_ref()
+                    .expect("just captured")
             } else {
-                self.graphs.logits.as_ref().expect("just captured")
+                self.graphs.logits[stage_idx]
+                    .as_ref()
+                    .expect("just captured")
             };
             match graph {
                 CapturedDecodeGraph::SplitPle { post_ple, .. } => {
@@ -1268,9 +1378,13 @@ impl Qwen4Runtime {
                 self.enqueue_ple_prefetch_slot(0, 1, pos, false)?;
             }
             let graph = if fused_greedy {
-                self.graphs.greedy.as_ref().expect("just captured")
+                self.graphs.greedy[stage_idx]
+                    .as_ref()
+                    .expect("just captured")
             } else {
-                self.graphs.logits.as_ref().expect("just captured")
+                self.graphs.logits[stage_idx]
+                    .as_ref()
+                    .expect("just captured")
             };
             match graph {
                 CapturedDecodeGraph::Single(g) => g.replay(&self.stream)?,
@@ -1576,15 +1690,16 @@ impl Qwen4Runtime {
                 .spec_ring
                 .as_ref()
                 .is_some_and(|ring| ring.steps.len() == n);
+        let kv_staged = !self.slots[slot].all_kv_hot(base_pos + n);
+        let stage_idx = usize::from(kv_staged);
         if full_dflash_block && self.graphs.verify_warmed {
-            if self.graphs.verify.is_none() {
+            if self.graphs.verify[stage_idx].is_none() {
                 self.stream.synchronize()?;
                 let capture = GraphCapture::begin(&self.stream)?;
                 self.record_verify(&slot_indices, &start_positions, greedy_only)?;
-                self.graphs.verify = Some(capture.finish()?);
+                self.graphs.verify[stage_idx] = Some(capture.finish()?);
             }
-            self.graphs
-                .verify
+            self.graphs.verify[stage_idx]
                 .as_ref()
                 .expect("captured verification")
                 .replay(&self.stream)?;
@@ -2064,6 +2179,7 @@ impl Qwen4Runtime {
                             mtp_pos as u32,
                             None,
                             false,
+                            true,
                             *q_heads,
                             *kv_heads,
                             *head_dim,
@@ -2661,6 +2777,7 @@ impl Qwen4Runtime {
                 let qsa_idx_tail = self.slots[slot_indices[0]].qsa_idx_tails[layer_idx]
                     .as_ref()
                     .map(Region::device_ptr);
+                let all_hot = self.slots[slot_indices[0]].all_kv_hot(start_positions[0] + batch);
                 run_qsa_mixer(
                     &self.ops,
                     &self.linear,
@@ -2675,6 +2792,7 @@ impl Qwen4Runtime {
                     start_positions[0] as u32,
                     Some(self.scratch.decode_pos.device_ptr()),
                     true,
+                    all_hot,
                     *q_heads,
                     *kv_heads,
                     *head_dim,
@@ -2848,6 +2966,8 @@ impl Qwen4Runtime {
                             && w.idx_k_norm.is_some()
                             && qsa_tail_ptr.is_some();
                         let append_idx_dim = if use_compressed { 0 } else { indexer.head_dim };
+                        let (cold_k, cold_v, cold_ks, cold_vs, hot_vram_tokens) =
+                            kv_layer.cold_ptrs();
                         if kv_mode == 0 {
                             self.ops.kv_cache_append(
                                 &self.stream,
@@ -2858,6 +2978,9 @@ impl Qwen4Runtime {
                                     k_cache: kv_layer.k_cache.device_ptr(),
                                     v_cache: kv_layer.v_cache.device_ptr(),
                                     idx_k_cache: kv_layer.idx_k_cache.device_ptr(),
+                                    cold_k_cache: cold_k,
+                                    cold_v_cache: cold_v,
+                                    hot_vram_tokens,
                                     pos_ptr: None,
                                     block_table,
                                     tokens: 1,
@@ -2878,6 +3001,11 @@ impl Qwen4Runtime {
                                     k_scales: ks_ptr.expect("quantized KV scales"),
                                     v_scales: vs_ptr.expect("quantized KV scales"),
                                     idx_k_cache: kv_layer.idx_k_cache.device_ptr(),
+                                    cold_k_cache: cold_k,
+                                    cold_v_cache: cold_v,
+                                    cold_k_scales: cold_ks,
+                                    cold_v_scales: cold_vs,
+                                    hot_vram_tokens,
                                     pos_ptr: None,
                                     block_table,
                                     tokens: 1,
@@ -2986,11 +3114,12 @@ impl Qwen4Runtime {
                                 },
                             )?;
                         }
+                        let row_all_hot = self.slots[slot].all_kv_hot(start_pos as usize + 1);
                         let stage = self
                             .scratch
                             .qsa_kv_stage
                             .as_ref()
-                            .filter(|_| kv_layer.kv_on_pinned_host());
+                            .filter(|_| kv_layer.needs_staging(row_all_hot));
                         let (k_p, v_p, ks_p, vs_p, sb_p, bt_p, stage_orig) = if let Some(stage) =
                             stage
                         {
@@ -3008,6 +3137,11 @@ impl Qwen4Runtime {
                                     src_v: kv_layer.v_cache.device_ptr(),
                                     src_k_scales: ks_ptr,
                                     src_v_scales: vs_ptr,
+                                    cold_src_k: cold_k,
+                                    cold_src_v: cold_v,
+                                    cold_src_k_scales: cold_ks,
+                                    cold_src_v_scales: cold_vs,
+                                    hot_vram_tokens,
                                     dst_k: stage.k.device_ptr(),
                                     dst_v: stage.v.device_ptr(),
                                     dst_k_scales: stage.k_scales.as_ref().map(Region::device_ptr),
@@ -3178,27 +3312,33 @@ impl Qwen4Runtime {
         Ok(())
     }
 
-    fn ensure_decode_graph(&mut self, fused_greedy: bool) -> Result<()> {
+    fn ensure_decode_graph(&mut self, fused_greedy: bool, kv_staged: bool) -> Result<()> {
+        let stage_idx = usize::from(kv_staged);
         let present = if fused_greedy {
-            self.graphs.greedy.is_some()
+            self.graphs.greedy[stage_idx].is_some()
         } else {
-            self.graphs.logits.is_some()
+            self.graphs.logits[stage_idx].is_some()
         };
         if present {
             return Ok(());
         }
         self.stream.synchronize()?;
-        let captured = self.capture_decode_graph(fused_greedy)?;
+        let captured = self.capture_decode_graph(fused_greedy, kv_staged)?;
         if fused_greedy {
-            self.graphs.greedy = Some(captured);
+            self.graphs.greedy[stage_idx] = Some(captured);
         } else {
-            self.graphs.logits = Some(captured);
+            self.graphs.logits[stage_idx] = Some(captured);
         }
         Ok(())
     }
 
-    fn capture_decode_graph(&self, fused_greedy: bool) -> Result<CapturedDecodeGraph> {
+    fn capture_decode_graph(
+        &self,
+        fused_greedy: bool,
+        kv_staged: bool,
+    ) -> Result<CapturedDecodeGraph> {
         let pos_ptr = Some(self.scratch.decode_pos.device_ptr());
+        let all_hot = !kv_staged;
         let ple_layer = self
             .ple_ring
             .as_ref()
@@ -3215,6 +3355,7 @@ impl Qwen4Runtime {
                     0,
                     pos_ptr,
                     true,
+                    all_hot,
                     self.expert_cache.as_ref(),
                     None,
                     None,
@@ -3231,6 +3372,7 @@ impl Qwen4Runtime {
                     0,
                     pos_ptr,
                     true,
+                    all_hot,
                     self.expert_cache.as_ref(),
                     None,
                     None,
@@ -3251,6 +3393,7 @@ impl Qwen4Runtime {
                     0,
                     pos_ptr,
                     true,
+                    all_hot,
                     self.expert_cache.as_ref(),
                     None,
                     None,
@@ -3419,6 +3562,7 @@ impl Qwen4Runtime {
                 start_pos,
                 None,
                 false,
+                self.slots[slot].all_kv_hot(start_pos + t),
                 self.expert_cache.as_ref(),
                 capture.as_deref_mut(),
                 match moe_capture.as_mut() {
@@ -3443,6 +3587,16 @@ impl Qwen4Runtime {
             &self.config,
             t,
         )?;
+        if let Some(sink) = moe_capture {
+            let fn_bytes_len = t * h as usize * 2;
+            let mut fn_buf = vec![0u8; fn_bytes_len];
+            self.scratch
+                .final_norm
+                .subregion(0, fn_bytes_len)?
+                .read_to_host_on_stream(&mut fn_buf, &self.stream)?;
+            self.stream.synchronize()?;
+            sink(self.config.layers.len(), &fn_buf, &[], &[])?;
+        }
         if let Some(sink) = capture.as_deref_mut() {
             capture_bf16(
                 &self.stream,
@@ -3725,6 +3879,9 @@ impl Qwen4Runtime {
                             k_cache: kv_layer.k_cache.device_ptr(),
                             v_cache: kv_layer.v_cache.device_ptr(),
                             idx_k_cache: kv_layer.idx_k_cache.device_ptr(),
+                            cold_k_cache: None,
+                            cold_v_cache: None,
+                            hot_vram_tokens: u32::MAX,
                             pos_ptr: None,
                             block_table,
                             tokens: c_u32,
@@ -3745,6 +3902,11 @@ impl Qwen4Runtime {
                             k_scales: k_scale_ptr.expect("quantized KV scales"),
                             v_scales: v_scale_ptr.expect("quantized KV scales"),
                             idx_k_cache: kv_layer.idx_k_cache.device_ptr(),
+                            cold_k_cache: None,
+                            cold_v_cache: None,
+                            cold_k_scales: None,
+                            cold_v_scales: None,
+                            hot_vram_tokens: u32::MAX,
                             pos_ptr: None,
                             block_table,
                             tokens: c_u32,
@@ -3770,6 +3932,7 @@ impl Qwen4Runtime {
         start_pos: usize,
         pos_ptr: Option<DevicePtr>,
         for_graph: bool,
+        all_hot: bool,
         expert_cache: Option<&TieredExpertCache>,
         mut capture: Option<&mut Vec<CapturedTensor>>,
         moe_capture: Option<MoeCaptureCallback<'_>>,
@@ -3886,6 +4049,7 @@ impl Qwen4Runtime {
                     start_pos as u32,
                     pos_ptr,
                     for_graph,
+                    all_hot,
                     *q_heads,
                     *kv_heads,
                     *head_dim,
@@ -3927,26 +4091,39 @@ impl Qwen4Runtime {
             )?;
         }
 
-        run_hyperconn_out(
+        let ffn_normed = run_hyperconn_out_and_norm(
             &self.ops,
             &self.linear,
             &self.stream,
             &self.weights.layers[layer_idx].mixer_hc,
             self.scratch.mixer_out.device_ptr(),
+            Some(&self.weights.layers[layer_idx].ffn_hc),
             &self.scratch,
             &self.config,
             t,
         )?;
 
-        run_hyperconn_in(
-            &self.ops,
-            &self.linear,
-            &self.stream,
-            &self.weights.layers[layer_idx].ffn_hc,
-            &self.scratch,
-            &self.config,
-            t,
-        )?;
+        if ffn_normed {
+            run_hyperconn_in_from_normed(
+                &self.ops,
+                &self.linear,
+                &self.stream,
+                &self.weights.layers[layer_idx].ffn_hc,
+                &self.scratch,
+                &self.config,
+                t,
+            )?;
+        } else {
+            run_hyperconn_in(
+                &self.ops,
+                &self.linear,
+                &self.stream,
+                &self.weights.layers[layer_idx].ffn_hc,
+                &self.scratch,
+                &self.config,
+                t,
+            )?;
+        }
 
         let FfnSpec::Moe {
             routed_experts,
@@ -4804,7 +4981,7 @@ fn run_hyperconn_in(
                         eps: config.rms_norm_eps,
                     },
                 )?;
-                linear.forward_pair(
+                let fused_silu = linear.forward_pair_with_silu(
                     stream,
                     in_down,
                     scratch.hc_hid.device_ptr(),
@@ -4812,13 +4989,16 @@ fn run_hyperconn_in(
                     scratch.hc_logits.device_ptr(),
                     scratch.hc_normed.device_ptr(),
                     t,
-                )?;
-                ops.silu_scale_inplace(
-                    stream,
-                    scratch.hc_hid.device_ptr(),
-                    t_u32 * config.hyper_rank,
                     1.0 / b as f32,
                 )?;
+                if !fused_silu {
+                    ops.silu_scale_inplace(
+                        stream,
+                        scratch.hc_hid.device_ptr(),
+                        t_u32 * config.hyper_rank,
+                        1.0 / b as f32,
+                    )?;
+                }
                 run_gated_up_mix(
                     ops,
                     linear,
@@ -4833,6 +5013,106 @@ fn run_hyperconn_in(
         }
     }
     Ok(())
+}
+
+/// Runs `GatedResidual` hyper-connection input when `scratch.hc_normed` was already computed
+/// by a fused `ion_hc_inject_norm2048` on the preceding residual write-back.
+fn run_hyperconn_in_from_normed(
+    ops: &KernelOps,
+    linear: &LinearDispatcher,
+    stream: &Stream,
+    hc: &HyperConnWeights,
+    scratch: &ForwardScratch,
+    config: &ModelConfig,
+    t: usize,
+) -> Result<()> {
+    let t_u32 = t as u32;
+    let b = config.hyper_branches;
+    match hc {
+        HyperConnWeights::GatedResidual {
+            in_down,
+            in_up,
+            block_inject,
+            ..
+        } => {
+            // SAFETY: `scratch.hc_normed` was produced by `hc_inject_norm2048` on `stream`.
+            unsafe {
+                let fused_silu = linear.forward_pair_with_silu(
+                    stream,
+                    in_down,
+                    scratch.hc_hid.device_ptr(),
+                    block_inject,
+                    scratch.hc_logits.device_ptr(),
+                    scratch.hc_normed.device_ptr(),
+                    t,
+                    1.0 / b as f32,
+                )?;
+                if !fused_silu {
+                    ops.silu_scale_inplace(
+                        stream,
+                        scratch.hc_hid.device_ptr(),
+                        t_u32 * config.hyper_rank,
+                        1.0 / b as f32,
+                    )?;
+                }
+                run_gated_up_mix(
+                    ops,
+                    linear,
+                    stream,
+                    in_up,
+                    scratch,
+                    scratch.x_norm.device_ptr(),
+                    config,
+                    t,
+                )?;
+            }
+            Ok(())
+        }
+        HyperConnWeights::Legacy { .. } => {
+            run_hyperconn_in(ops, linear, stream, hc, scratch, config, t)
+        }
+    }
+}
+
+/// Runs residual write-back and, when `hc` and `next_hc` are both `GatedResidual` on the
+/// `4 x 2048` Qwen4 shape, fuses the inject and next grouped RMSNorm into one kernel
+/// (returning `true` when `scratch.hc_normed` is already populated for `next_hc`).
+#[allow(clippy::too_many_arguments)]
+fn run_hyperconn_out_and_norm(
+    ops: &KernelOps,
+    linear: &LinearDispatcher,
+    stream: &Stream,
+    hc: &HyperConnWeights,
+    y: DevicePtr,
+    next_hc: Option<&HyperConnWeights>,
+    scratch: &ForwardScratch,
+    config: &ModelConfig,
+    t: usize,
+) -> Result<bool> {
+    if config.hyper_branches == 4
+        && config.hidden_size == 2048
+        && matches!(hc, HyperConnWeights::GatedResidual { .. })
+        && let Some(HyperConnWeights::GatedResidual {
+            hc_norm: next_norm, ..
+        }) = next_hc
+    {
+        // SAFETY: `residual_stream`, `y`, `hc_logits`, `next_norm`, and `hc_normed` stay live on `stream`.
+        unsafe {
+            ops.hc_inject_norm2048(
+                stream,
+                scratch.residual_stream.device_ptr(),
+                y,
+                scratch.hc_logits.device_ptr(),
+                *next_norm,
+                scratch.hc_normed.device_ptr(),
+                t as u32,
+                config.rms_norm_eps,
+            )?;
+        }
+        return Ok(true);
+    }
+    run_hyperconn_out(ops, linear, stream, hc, y, scratch, config, t)?;
+    Ok(false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5020,6 +5300,7 @@ fn run_qsa_mixer(
     start_pos: u32,
     pos_ptr: Option<DevicePtr>,
     for_graph: bool,
+    all_hot: bool,
     q_heads: u32,
     kv_heads: u32,
     head_dim: u32,
@@ -5047,10 +5328,11 @@ fn run_qsa_mixer(
     };
     let k_scale_ptr = kv_layer.k_scales.as_ref().map(Region::device_ptr);
     let v_scale_ptr = kv_layer.v_scales.as_ref().map(Region::device_ptr);
+    let (cold_k, cold_v, cold_ks, cold_vs, hot_vram_tokens) = kv_layer.cold_ptrs();
     let qsa_kv_stage = scratch
         .qsa_kv_stage
         .as_ref()
-        .filter(|_| kv_layer.kv_on_pinned_host());
+        .filter(|_| kv_layer.needs_staging(all_hot));
 
     // SAFETY: QSA caches and scratch buffers are sized for `max_context` and `t <= scratch.max_tokens`.
     unsafe {
@@ -5150,6 +5432,9 @@ fn run_qsa_mixer(
                     k_cache: kv_layer.k_cache.device_ptr(),
                     v_cache: kv_layer.v_cache.device_ptr(),
                     idx_k_cache: kv_layer.idx_k_cache.device_ptr(),
+                    cold_k_cache: cold_k,
+                    cold_v_cache: cold_v,
+                    hot_vram_tokens,
                     pos_ptr,
                     block_table,
                     tokens: t_u32,
@@ -5170,6 +5455,11 @@ fn run_qsa_mixer(
                     k_scales: k_scale_ptr.expect("quantized KV always allocates k_scales"),
                     v_scales: v_scale_ptr.expect("quantized KV always allocates v_scales"),
                     idx_k_cache: kv_layer.idx_k_cache.device_ptr(),
+                    cold_k_cache: cold_k,
+                    cold_v_cache: cold_v,
+                    cold_k_scales: cold_ks,
+                    cold_v_scales: cold_vs,
+                    hot_vram_tokens,
                     pos_ptr,
                     block_table,
                     tokens: t_u32,
@@ -5354,6 +5644,11 @@ fn run_qsa_mixer(
                         src_v: kv_layer.v_cache.device_ptr(),
                         src_k_scales: k_scale_ptr,
                         src_v_scales: v_scale_ptr,
+                        cold_src_k: cold_k,
+                        cold_src_v: cold_v,
+                        cold_src_k_scales: cold_ks,
+                        cold_src_v_scales: cold_vs,
+                        hot_vram_tokens,
                         dst_k: stage.k.device_ptr(),
                         dst_v: stage.v.device_ptr(),
                         dst_k_scales: stage.k_scales.as_ref().map(Region::device_ptr),
@@ -5446,6 +5741,11 @@ fn run_qsa_mixer(
                         src_v: kv_layer.v_cache.device_ptr(),
                         src_k_scales: k_scale_ptr,
                         src_v_scales: v_scale_ptr,
+                        cold_src_k: cold_k,
+                        cold_src_v: cold_v,
+                        cold_src_k_scales: cold_ks,
+                        cold_src_v_scales: cold_vs,
+                        hot_vram_tokens,
                         dst_k: stage.k.device_ptr(),
                         dst_v: stage.v.device_ptr(),
                         dst_k_scales: stage.k_scales.as_ref().map(Region::device_ptr),
@@ -5832,6 +6132,7 @@ fn run_moe_ffn(
                         moe.gu_data_ptrs,
                         gate_format,
                         moe.gu_splits,
+                        moe.gu_tensor_scales,
                         scratch.x_norm.device_ptr().offset(start * h as usize * 2),
                         &sub_down,
                         scratch.moe_sorted_routes.device_ptr(),
@@ -5844,7 +6145,44 @@ fn run_moe_ffn(
                     )?;
                 }
             } else if matches!(moe.expert_format, super::weights::RoutedFormat::W3(_)) {
-                ops.w3_moe(stream, gate_up, down, &scratch.logits, verify)?;
+                if verify
+                    && t == 16
+                    && routed_experts <= 512
+                    && active_experts == 8
+                    && h == 2048
+                    && expert_inter == 512
+                    && ops.has_w3_fp4()
+                {
+                    ops.moe_build_expert_tiles_m16(
+                        stream,
+                        MoeBuildTilesArgs {
+                            topk_ids: scratch.topk_ids.device_ptr(),
+                            sorted_routes: scratch.moe_sorted_routes.device_ptr(),
+                            tile_experts: scratch.moe_tile_experts.device_ptr(),
+                            tile_starts: scratch.moe_tile_starts.device_ptr(),
+                            tile_lens: scratch.moe_tile_lens.device_ptr(),
+                            tile_count: scratch.moe_tile_count.device_ptr(),
+                            out_expert_counts: None,
+                            total_items,
+                            num_experts: routed_experts,
+                        },
+                    )?;
+                    ops.w3_moe_compact_m16(
+                        stream,
+                        gate_up,
+                        down,
+                        ion_kernels::ops::W3CompactTiles {
+                            sorted_routes: scratch.moe_sorted_routes.device_ptr(),
+                            tile_experts: scratch.moe_tile_experts.device_ptr(),
+                            tile_starts: scratch.moe_tile_starts.device_ptr(),
+                            tile_lens: scratch.moe_tile_lens.device_ptr(),
+                            tile_count: scratch.moe_tile_count.device_ptr(),
+                        },
+                        &scratch.logits,
+                    )?;
+                } else {
+                    ops.w3_moe(stream, gate_up, down, &scratch.logits, verify)?;
+                }
             } else if t <= 8
                 && (1..=8).contains(&active_experts)
                 && h == 2048

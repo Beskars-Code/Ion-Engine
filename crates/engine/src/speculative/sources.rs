@@ -262,17 +262,28 @@ impl DraftSource for HybridDraftSource {
                 && !(ctx.runtime.stochastic_dflash_enabled()
                     && ctx.sampling.temperature > 0.0
                     && ctx.sampling.top_k != 1)
-                && let Some(tree) =
+            {
+                let sam_tokens: Vec<u32> = sam_rows
+                    .as_ref()
+                    .map(|rows| rows.iter().map(|r| r.token).collect())
+                    .unwrap_or_default();
+                if ctx.runtime.fused_dflash_tree_enabled(ctx.seq_id) {
+                    return Ok(DraftBlock::FusedDflashTree {
+                        sam_tokens,
+                        tree_temp: 1.0,
+                    });
+                }
+                if let Some(tree) =
                     ctx.runtime
                         .draft_dflash_tree(ctx.seq_id, ctx.last_token, 1.0)?
-            {
-                let merged = if let Some(rows) = sam_rows {
-                    let sam_tokens: Vec<u32> = rows.iter().map(|r| r.token).collect();
-                    tree.merge_branch(&sam_tokens)
-                } else {
-                    tree
-                };
-                return Ok(DraftBlock::Tree(merged));
+                {
+                    let merged = if !sam_tokens.is_empty() {
+                        tree.merge_branch(&sam_tokens)
+                    } else {
+                        tree
+                    };
+                    return Ok(DraftBlock::Tree(merged));
+                }
             }
             if let Some(rows) = sam_rows {
                 return Ok(DraftBlock::Tokens(rows));

@@ -216,7 +216,8 @@ impl Flux2DiT {
         let out_ch = cfg.effective_out_channels();
 
         // Load global projections (~0.71 GB on 9B BF16).
-        let x_embedder = LoadedLinear::load_checked(&weights, "x_embedder", inner, cfg.in_channels)?;
+        let x_embedder =
+            LoadedLinear::load_checked(&weights, "x_embedder", inner, cfg.in_channels)?;
         let context_embedder = LoadedLinear::load_checked(
             &weights,
             "context_embedder",
@@ -331,8 +332,8 @@ impl Flux2DiT {
             } else {
                 double_stage_pair
             };
-            let mut budget = free_vram_bytes
-                .saturating_sub(global_bytes + stage_reserve + ACT_RESERVE_STREAM);
+            let mut budget =
+                free_vram_bytes.saturating_sub(global_bytes + stage_reserve + ACT_RESERVE_STREAM);
 
             for i in 0..cfg.num_layers {
                 if budget >= double_est {
@@ -436,9 +437,25 @@ impl Flux2DiT {
         let mod_out_buf = GpuBuffer::alloc(2 * inner * 2)?;
 
         unsafe {
-            linear.forward(ops, stream, &self.time_lin1.weight, t_sin_gpu.ptr(), t_mid.ptr(), 1, &[])?;
+            linear.forward(
+                ops,
+                stream,
+                &self.time_lin1.weight,
+                t_sin_gpu.ptr(),
+                t_mid.ptr(),
+                1,
+                &[],
+            )?;
             ops.silu_bf16(stream, t_mid.ptr(), t_mid.ptr(), inner as u64)?;
-            linear.forward(ops, stream, &self.time_lin2.weight, t_mid.ptr(), temb.ptr(), 1, &[])?;
+            linear.forward(
+                ops,
+                stream,
+                &self.time_lin2.weight,
+                t_mid.ptr(),
+                temb.ptr(),
+                1,
+                &[],
+            )?;
 
             if let (Some(g1), Some(g2)) = (&self.guidance_lin1, &self.guidance_lin2) {
                 let g_sin = sinusoidal_timestep_embed(
@@ -447,7 +464,15 @@ impl Flux2DiT {
                 );
                 let g_sin_gpu = GpuBuffer::from_bytes(&f32_to_bf16_bytes(&g_sin))?;
                 let g_out = GpuBuffer::alloc(inner * 2)?;
-                linear.forward(ops, stream, &g1.weight, g_sin_gpu.ptr(), t_mid.ptr(), 1, &[])?;
+                linear.forward(
+                    ops,
+                    stream,
+                    &g1.weight,
+                    g_sin_gpu.ptr(),
+                    t_mid.ptr(),
+                    1,
+                    &[],
+                )?;
                 ops.silu_bf16(stream, t_mid.ptr(), t_mid.ptr(), inner as u64)?;
                 linear.forward(ops, stream, &g2.weight, t_mid.ptr(), g_out.ptr(), 1, &[])?;
                 ops.add_inplace(stream, temb.ptr(), g_out.ptr(), inner as u32)?;
@@ -455,10 +480,42 @@ impl Flux2DiT {
             }
 
             ops.silu_bf16(stream, temb.ptr(), temb_silu.ptr(), inner as u64)?;
-            linear.forward(ops, stream, &self.mod_img.weight, temb_silu.ptr(), mod_img_buf.ptr(), 1, &[])?;
-            linear.forward(ops, stream, &self.mod_txt.weight, temb_silu.ptr(), mod_txt_buf.ptr(), 1, &[])?;
-            linear.forward(ops, stream, &self.mod_single.weight, temb_silu.ptr(), mod_single_buf.ptr(), 1, &[])?;
-            linear.forward(ops, stream, &self.norm_out_linear.weight, temb_silu.ptr(), mod_out_buf.ptr(), 1, &[])?;
+            linear.forward(
+                ops,
+                stream,
+                &self.mod_img.weight,
+                temb_silu.ptr(),
+                mod_img_buf.ptr(),
+                1,
+                &[],
+            )?;
+            linear.forward(
+                ops,
+                stream,
+                &self.mod_txt.weight,
+                temb_silu.ptr(),
+                mod_txt_buf.ptr(),
+                1,
+                &[],
+            )?;
+            linear.forward(
+                ops,
+                stream,
+                &self.mod_single.weight,
+                temb_silu.ptr(),
+                mod_single_buf.ptr(),
+                1,
+                &[],
+            )?;
+            linear.forward(
+                ops,
+                stream,
+                &self.norm_out_linear.weight,
+                temb_silu.ptr(),
+                mod_out_buf.ptr(),
+                1,
+                &[],
+            )?;
         }
 
         // Unpack modulation pointers:
@@ -494,8 +551,24 @@ impl Flux2DiT {
             let x_in = GpuBuffer::from_bytes(img_latents_bf16)?;
             let c_in = GpuBuffer::from_bytes(txt_embeds_bf16)?;
             unsafe {
-                linear.forward(ops, stream, &self.context_embedder.weight, c_in.ptr(), txt_ptr, txt_len, &[])?;
-                linear.forward(ops, stream, &self.x_embedder.weight, x_in.ptr(), img_ptr, img_len, &[])?;
+                linear.forward(
+                    ops,
+                    stream,
+                    &self.context_embedder.weight,
+                    c_in.ptr(),
+                    txt_ptr,
+                    txt_len,
+                    &[],
+                )?;
+                linear.forward(
+                    ops,
+                    stream,
+                    &self.x_embedder.weight,
+                    x_in.ptr(),
+                    img_ptr,
+                    img_len,
+                    &[],
+                )?;
             }
             stream.synchronize()?;
         }
@@ -552,7 +625,10 @@ impl Flux2DiT {
             dispatch_double_block(&self.cfg, ops, linear, stream, &blk.as_view(), &ws, &d_mods)?;
         }
         if res_d_count < self.cfg.num_layers {
-            let staging = self.staging.as_mut().expect("staging allocated for streamed blocks");
+            let staging = self
+                .staging
+                .as_mut()
+                .expect("staging allocated for streamed blocks");
             let mut cur_blk = {
                 let slot = staging.begin_pack(0)?;
                 let b = stage_double_block(&self.weights, &self.cfg, slot, res_d_count)?;
@@ -601,7 +677,10 @@ impl Flux2DiT {
             )?;
         }
         if res_s_count < self.cfg.num_single_layers {
-            let staging = self.staging.as_mut().expect("staging allocated for streamed blocks");
+            let staging = self
+                .staging
+                .as_mut()
+                .expect("staging allocated for streamed blocks");
             let mut cur_blk = {
                 let slot = staging.begin_pack(0)?;
                 let b = stage_single_block(&self.weights, &self.cfg, slot, res_s_count)?;
@@ -764,11 +843,51 @@ fn dispatch_double_block(
                 mod_stride: inner as u32,
             },
         )?;
-        linear.forward(ops, stream, blk.add_q, norm_txt, ws.q_joint, ws.txt_len, &[])?;
-        linear.forward(ops, stream, blk.add_k, norm_txt, ws.k_joint, ws.txt_len, &[])?;
-        linear.forward(ops, stream, blk.add_v, norm_txt, ws.v_joint, ws.txt_len, &[])?;
-        ops.head_rmsnorm_bf16(stream, ws.q_joint, Some(blk.norm_added_q), ws.txt_len as u32, heads, hd, cfg.eps)?;
-        ops.head_rmsnorm_bf16(stream, ws.k_joint, Some(blk.norm_added_k), ws.txt_len as u32, heads, hd, cfg.eps)?;
+        linear.forward(
+            ops,
+            stream,
+            blk.add_q,
+            norm_txt,
+            ws.q_joint,
+            ws.txt_len,
+            &[],
+        )?;
+        linear.forward(
+            ops,
+            stream,
+            blk.add_k,
+            norm_txt,
+            ws.k_joint,
+            ws.txt_len,
+            &[],
+        )?;
+        linear.forward(
+            ops,
+            stream,
+            blk.add_v,
+            norm_txt,
+            ws.v_joint,
+            ws.txt_len,
+            &[],
+        )?;
+        ops.head_rmsnorm_bf16(
+            stream,
+            ws.q_joint,
+            Some(blk.norm_added_q),
+            ws.txt_len as u32,
+            heads,
+            hd,
+            cfg.eps,
+        )?;
+        ops.head_rmsnorm_bf16(
+            stream,
+            ws.k_joint,
+            Some(blk.norm_added_k),
+            ws.txt_len as u32,
+            heads,
+            hd,
+            cfg.eps,
+        )?;
 
         ops.layernorm_bf16(
             stream,
@@ -798,8 +917,24 @@ fn dispatch_double_block(
         linear.forward(ops, stream, blk.to_q, norm_img, q_img, ws.img_len, &[])?;
         linear.forward(ops, stream, blk.to_k, norm_img, k_img, ws.img_len, &[])?;
         linear.forward(ops, stream, blk.to_v, norm_img, v_img, ws.img_len, &[])?;
-        ops.head_rmsnorm_bf16(stream, q_img, Some(blk.norm_q), ws.img_len as u32, heads, hd, cfg.eps)?;
-        ops.head_rmsnorm_bf16(stream, k_img, Some(blk.norm_k), ws.img_len as u32, heads, hd, cfg.eps)?;
+        ops.head_rmsnorm_bf16(
+            stream,
+            q_img,
+            Some(blk.norm_q),
+            ws.img_len as u32,
+            heads,
+            hd,
+            cfg.eps,
+        )?;
+        ops.head_rmsnorm_bf16(
+            stream,
+            k_img,
+            Some(blk.norm_k),
+            ws.img_len as u32,
+            heads,
+            hd,
+            cfg.eps,
+        )?;
 
         // 2. Joint 4D interleaved RoPE + joint bidirectional SDPA (FP8 SageAttention2 on Blackwell).
         ops.rope_table_bf16(
@@ -846,7 +981,15 @@ fn dispatch_double_block(
         )?;
 
         // 3. Separate output projections + linear-gated residuals.
-        linear.forward(ops, stream, blk.to_add_out, ws.attn_joint, ws.proj_buf, ws.txt_len, &[])?;
+        linear.forward(
+            ops,
+            stream,
+            blk.to_add_out,
+            ws.attn_joint,
+            ws.proj_buf,
+            ws.txt_len,
+            &[],
+        )?;
         ops.adaln_gate_add_bf16(
             stream,
             &AdalnGateAddArgs {
@@ -861,7 +1004,15 @@ fn dispatch_double_block(
             },
         )?;
 
-        linear.forward(ops, stream, blk.to_out, attn_img, ws.proj_buf, ws.img_len, &[])?;
+        linear.forward(
+            ops,
+            stream,
+            blk.to_out,
+            attn_img,
+            ws.proj_buf,
+            ws.img_len,
+            &[],
+        )?;
         ops.adaln_gate_add_bf16(
             stream,
             &AdalnGateAddArgs {
@@ -902,9 +1053,32 @@ fn dispatch_double_block(
                 mod_stride: inner as u32,
             },
         )?;
-        linear.forward(ops, stream, blk.ff_ctx_in, norm_txt, ws.mlp_gu_buf, ws.txt_len, &[])?;
-        ops.swiglu_fused_bf16(stream, ws.mlp_gu_buf, ws.mlp_act_buf, ws.txt_len as u32, mlp_h as u32, true)?;
-        linear.forward(ops, stream, blk.ff_ctx_out, ws.mlp_act_buf, ws.proj_buf, ws.txt_len, &[])?;
+        linear.forward(
+            ops,
+            stream,
+            blk.ff_ctx_in,
+            norm_txt,
+            ws.mlp_gu_buf,
+            ws.txt_len,
+            &[],
+        )?;
+        ops.swiglu_fused_bf16(
+            stream,
+            ws.mlp_gu_buf,
+            ws.mlp_act_buf,
+            ws.txt_len as u32,
+            mlp_h as u32,
+            true,
+        )?;
+        linear.forward(
+            ops,
+            stream,
+            blk.ff_ctx_out,
+            ws.mlp_act_buf,
+            ws.proj_buf,
+            ws.txt_len,
+            &[],
+        )?;
         ops.adaln_gate_add_bf16(
             stream,
             &AdalnGateAddArgs {
@@ -949,9 +1123,32 @@ fn dispatch_double_block(
         while off < ws.img_len {
             let chunk = (ws.img_len - off).min(MLP_TOKEN_CHUNK);
             let byte_off = off * inner * 2;
-            linear.forward(ops, stream, blk.ff_in, norm_img.offset(byte_off), ws.mlp_gu_buf, chunk, &[])?;
-            ops.swiglu_fused_bf16(stream, ws.mlp_gu_buf, ws.mlp_act_buf, chunk as u32, mlp_h as u32, true)?;
-            linear.forward(ops, stream, blk.ff_out, ws.mlp_act_buf, ws.proj_buf, chunk, &[])?;
+            linear.forward(
+                ops,
+                stream,
+                blk.ff_in,
+                norm_img.offset(byte_off),
+                ws.mlp_gu_buf,
+                chunk,
+                &[],
+            )?;
+            ops.swiglu_fused_bf16(
+                stream,
+                ws.mlp_gu_buf,
+                ws.mlp_act_buf,
+                chunk as u32,
+                mlp_h as u32,
+                true,
+            )?;
+            linear.forward(
+                ops,
+                stream,
+                blk.ff_out,
+                ws.mlp_act_buf,
+                ws.proj_buf,
+                chunk,
+                &[],
+            )?;
             ops.adaln_gate_add_bf16(
                 stream,
                 &AdalnGateAddArgs {
@@ -1019,12 +1216,52 @@ fn dispatch_single_block(
             },
         )?;
 
-        linear.forward(ops, stream, &w_q, ws.norm_joint, ws.q_joint, ws.total_len, &[])?;
-        linear.forward(ops, stream, &w_k, ws.norm_joint, ws.k_joint, ws.total_len, &[])?;
-        linear.forward(ops, stream, &w_v, ws.norm_joint, ws.v_joint, ws.total_len, &[])?;
+        linear.forward(
+            ops,
+            stream,
+            &w_q,
+            ws.norm_joint,
+            ws.q_joint,
+            ws.total_len,
+            &[],
+        )?;
+        linear.forward(
+            ops,
+            stream,
+            &w_k,
+            ws.norm_joint,
+            ws.k_joint,
+            ws.total_len,
+            &[],
+        )?;
+        linear.forward(
+            ops,
+            stream,
+            &w_v,
+            ws.norm_joint,
+            ws.v_joint,
+            ws.total_len,
+            &[],
+        )?;
 
-        ops.head_rmsnorm_bf16(stream, ws.q_joint, Some(blk.norm_q), ws.total_len as u32, heads, hd, cfg.eps)?;
-        ops.head_rmsnorm_bf16(stream, ws.k_joint, Some(blk.norm_k), ws.total_len as u32, heads, hd, cfg.eps)?;
+        ops.head_rmsnorm_bf16(
+            stream,
+            ws.q_joint,
+            Some(blk.norm_q),
+            ws.total_len as u32,
+            heads,
+            hd,
+            cfg.eps,
+        )?;
+        ops.head_rmsnorm_bf16(
+            stream,
+            ws.k_joint,
+            Some(blk.norm_k),
+            ws.total_len as u32,
+            heads,
+            hd,
+            cfg.eps,
+        )?;
         ops.rope_table_bf16(
             stream,
             &RopeTableArgs {
@@ -1082,7 +1319,14 @@ fn dispatch_single_block(
                 chunk,
                 &[],
             )?;
-            ops.swiglu_fused_bf16(stream, ws.mlp_gu_buf, ws.mlp_act_buf, chunk as u32, mlp_h as u32, true)?;
+            ops.swiglu_fused_bf16(
+                stream,
+                ws.mlp_gu_buf,
+                ws.mlp_act_buf,
+                chunk as u32,
+                mlp_h as u32,
+                true,
+            )?;
             ops.concat_cols_bf16(
                 stream,
                 ws.attn_joint.offset(byte_off),
@@ -1203,7 +1447,12 @@ fn load_resident_double_block(
         add_q: LoadedLinear::load_checked(weights, &format!("{p}.attn.add_q_proj"), inner, inner)?,
         add_k: LoadedLinear::load_checked(weights, &format!("{p}.attn.add_k_proj"), inner, inner)?,
         add_v: LoadedLinear::load_checked(weights, &format!("{p}.attn.add_v_proj"), inner, inner)?,
-        to_add_out: LoadedLinear::load_checked(weights, &format!("{p}.attn.to_add_out"), inner, inner)?,
+        to_add_out: LoadedLinear::load_checked(
+            weights,
+            &format!("{p}.attn.to_add_out"),
+            inner,
+            inner,
+        )?,
         ff_in: LoadedLinear::load_checked(weights, &format!("{p}.ff.linear_in"), 2 * mlp_h, inner)?,
         ff_out: LoadedLinear::load_checked(weights, &format!("{p}.ff.linear_out"), inner, mlp_h)?,
         ff_ctx_in: LoadedLinear::load_checked(
@@ -1397,9 +1646,8 @@ pub fn build_flux2_rope_tables(
     target_hw: (usize, usize),
     ref_hws: &[(usize, usize)],
 ) -> (Vec<f32>, Vec<f32>) {
-    let total_tokens = txt_len
-        + target_hw.0 * target_hw.1
-        + ref_hws.iter().map(|&(h, w)| h * w).sum::<usize>();
+    let total_tokens =
+        txt_len + target_hw.0 * target_hw.1 + ref_hws.iter().map(|&(h, w)| h * w).sum::<usize>();
     let mut coords: Vec<[i32; 4]> = Vec::with_capacity(total_tokens);
 
     for l in 0..txt_len {

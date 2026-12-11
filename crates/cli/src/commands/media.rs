@@ -102,8 +102,16 @@ pub fn run_video(args: VideoCliArgs) -> anyhow::Result<()> {
         .enable_all()
         .build()?;
     rt.block_on(async move {
-        let first_b64 = args.first_frame.as_deref().map(encode_file_b64).transpose()?;
-        let last_b64 = args.last_frame.as_deref().map(encode_file_b64).transpose()?;
+        let first_b64 = args
+            .first_frame
+            .as_deref()
+            .map(encode_file_b64)
+            .transpose()?;
+        let last_b64 = args
+            .last_frame
+            .as_deref()
+            .map(encode_file_b64)
+            .transpose()?;
         let payload = json!({
             "prompt": args.prompt,
             "negative_prompt": args.negative_prompt,

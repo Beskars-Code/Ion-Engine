@@ -160,7 +160,8 @@ impl MiniMaxH3Pipeline {
         check_cancelled(cancel)?;
         let started = Instant::now();
 
-        let dit_cfg = MiniMaxH3DiTConfig::from_json(&self.manifest.read_component_json("transformer")?)?;
+        let dit_cfg =
+            MiniMaxH3DiTConfig::from_json(&self.manifest.read_component_json("transformer")?)?;
         if dit_cfg.patch_size != [1, 2, 2]
             || dit_cfg.latents_dim != 24
             || dit_cfg.audio_latents_dim != 32
@@ -173,8 +174,10 @@ impl MiniMaxH3Pipeline {
                 ),
             });
         }
-        let vvae_cfg = MiniMaxH3VideoVaeConfig::from_json(&self.manifest.read_component_json("video_vae")?)?;
-        let avae_cfg = MiniMaxH3AudioVaeConfig::from_json(&self.manifest.read_component_json("audio_vae")?)?;
+        let vvae_cfg =
+            MiniMaxH3VideoVaeConfig::from_json(&self.manifest.read_component_json("video_vae")?)?;
+        let avae_cfg =
+            MiniMaxH3AudioVaeConfig::from_json(&self.manifest.read_component_json("audio_vae")?)?;
         let te_cfg = Qwen3VlConfig::from_json(&self.manifest.read_component_json("text_encoder")?)?;
         if te_cfg.text_config.hidden_size != dit_cfg.text_dim {
             return Err(EngineError::InvalidWeight {
@@ -316,7 +319,9 @@ impl MiniMaxH3Pipeline {
         check_cancelled(cancel)?;
         let lh = (req.height as usize) / 16;
         let lw = (req.width as usize) / 16;
-        let lt = ((req.frames as usize) + vvae_cfg.vae_token_drop).div_ceil(4).max(1);
+        let lt = ((req.frames as usize) + vvae_cfg.vae_token_drop)
+            .div_ceil(4)
+            .max(1);
         let ph = lh / dit_cfg.patch_size[1];
         let pw = lw / dit_cfg.patch_size[2];
         let vvae_weights = self.manifest.component_weight_paths("video_vae")?;
@@ -338,7 +343,8 @@ impl MiniMaxH3Pipeline {
             if let Some(first) = &req.first_frame {
                 check_cancelled(cancel)?;
                 let aligned = resize_image(first, req.width, req.height)?;
-                let lat = vvae.encode_single_frame(&self.ops, &self.linear, &self.stream, &aligned)?;
+                let lat =
+                    vvae.encode_single_frame(&self.ops, &self.linear, &self.stream, &aligned)?;
                 keyframes.push(KeyframeCond {
                     frame_index: 0,
                     patches_f32: patchify_2x2(&lat, 24, lh, lw),
@@ -347,7 +353,8 @@ impl MiniMaxH3Pipeline {
             if let Some(last) = &req.last_frame {
                 check_cancelled(cancel)?;
                 let aligned = resize_image(last, req.width, req.height)?;
-                let lat = vvae.encode_single_frame(&self.ops, &self.linear, &self.stream, &aligned)?;
+                let lat =
+                    vvae.encode_single_frame(&self.ops, &self.linear, &self.stream, &aligned)?;
                 keyframes.push(KeyframeCond {
                     frame_index: (req.frames as usize).saturating_sub(1),
                     patches_f32: patchify_2x2(&lat, 24, lh, lw),
@@ -417,7 +424,11 @@ impl MiniMaxH3Pipeline {
         let sched_comp = self.manifest.components.get("scheduler");
         let v_shift = sched_comp.and_then(|c| c.video_shift).unwrap_or(12.0);
         let a_shift = sched_comp.and_then(|c| c.audio_shift).unwrap_or(3.0);
-        let audio_scale = if a_shift > 0.0 { v_shift / a_shift } else { 1.0 };
+        let audio_scale = if a_shift > 0.0 {
+            v_shift / a_shift
+        } else {
+            1.0
+        };
         let v_sched = FlowMatchEulerScheduler::new(FlowMatchConfig::fixed_shift(v_shift));
         let a_sched = FlowMatchEulerScheduler::new(FlowMatchConfig::fixed_shift(a_shift));
 
@@ -428,7 +439,12 @@ impl MiniMaxH3Pipeline {
             0
         };
         let mut aud_latents = if audio_steps > 0 {
-            sample_noise_gpu(&self.ops, &self.stream, audio_steps * 2 * 32, req.seed.wrapping_add(1))?
+            sample_noise_gpu(
+                &self.ops,
+                &self.stream,
+                audio_steps * 2 * 32,
+                req.seed.wrapping_add(1),
+            )?
         } else {
             Vec::new()
         };
@@ -490,7 +506,14 @@ impl MiniMaxH3Pipeline {
             } else {
                 v_sched.step_host(&mut vid_patches, &vid_vel, dt_v);
             }
-            step_audio_latents(&mut aud_latents, &aud_vel, sigma_v, sigma_a, audio_scale, dt_v);
+            step_audio_latents(
+                &mut aud_latents,
+                &aud_vel,
+                sigma_v,
+                sigma_a,
+                audio_scale,
+                dt_v,
+            );
             let step_ms = step_t0.elapsed().as_millis() as u64;
             self.emit(
                 on_progress,
@@ -662,7 +685,12 @@ impl MiniMaxH3Pipeline {
             sigma_v,
             sigma_a,
         )?;
-        let vid = blend_true_cfg(&pos.video_patches_f32, &neg.video_patches_f32, guidance_scale, 96);
+        let vid = blend_true_cfg(
+            &pos.video_patches_f32,
+            &neg.video_patches_f32,
+            guidance_scale,
+            96,
+        );
         let aud = if !pos.audio_f32.is_empty() {
             blend_true_cfg(&pos.audio_f32, &neg.audio_f32, guidance_scale, 32)
         } else {

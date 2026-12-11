@@ -21,10 +21,27 @@ pub enum WorkflowStage {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WorkflowArtifact {
-    Text { content: String },
-    Image { artifact_id: String, width: u32, height: u32 },
-    Video { artifact_id: String, width: u32, height: u32, frames: u32, fps: u32, has_audio: bool },
-    Audio { artifact_id: String, sample_rate: u32, channels: u16 },
+    Text {
+        content: String,
+    },
+    Image {
+        artifact_id: String,
+        width: u32,
+        height: u32,
+    },
+    Video {
+        artifact_id: String,
+        width: u32,
+        height: u32,
+        frames: u32,
+        fps: u32,
+        has_audio: bool,
+    },
+    Audio {
+        artifact_id: String,
+        sample_rate: u32,
+        channels: u16,
+    },
 }
 
 /// One node in a local workflow DAG.
@@ -45,7 +62,11 @@ pub struct WorkflowGraph {
 }
 
 impl WorkflowGraph {
-    pub fn single(id: impl Into<String>, model_id: impl Into<String>, stage: WorkflowStage) -> Self {
+    pub fn single(
+        id: impl Into<String>,
+        model_id: impl Into<String>,
+        stage: WorkflowStage,
+    ) -> Self {
         let mut graph = Self::default();
         graph.push_node(id, model_id, stage, Vec::new());
         graph

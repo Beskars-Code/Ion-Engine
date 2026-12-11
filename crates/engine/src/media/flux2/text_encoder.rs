@@ -431,9 +431,33 @@ impl Flux2TextEncoder {
                     eps: c.rms_norm_eps,
                 },
             )?;
-            linear.forward(ops, stream, &layer.q_proj, norm_buf.ptr(), q_buf.ptr(), seq_len, &[])?;
-            linear.forward(ops, stream, &layer.k_proj, norm_buf.ptr(), k_buf.ptr(), seq_len, &[])?;
-            linear.forward(ops, stream, &layer.v_proj, norm_buf.ptr(), v_buf.ptr(), seq_len, &[])?;
+            linear.forward(
+                ops,
+                stream,
+                &layer.q_proj,
+                norm_buf.ptr(),
+                q_buf.ptr(),
+                seq_len,
+                &[],
+            )?;
+            linear.forward(
+                ops,
+                stream,
+                &layer.k_proj,
+                norm_buf.ptr(),
+                k_buf.ptr(),
+                seq_len,
+                &[],
+            )?;
+            linear.forward(
+                ops,
+                stream,
+                &layer.v_proj,
+                norm_buf.ptr(),
+                v_buf.ptr(),
+                seq_len,
+                &[],
+            )?;
 
             if let Some(qn) = layer.q_norm {
                 ops.head_rmsnorm_bf16(
@@ -523,7 +547,15 @@ impl Flux2TextEncoder {
                 )?;
             }
 
-            linear.forward(ops, stream, &layer.o_proj, attn_buf.ptr(), proj_buf.ptr(), seq_len, &[])?;
+            linear.forward(
+                ops,
+                stream,
+                &layer.o_proj,
+                attn_buf.ptr(),
+                proj_buf.ptr(),
+                seq_len,
+                &[],
+            )?;
             ops.add_inplace(
                 stream,
                 hidden.ptr(),
@@ -551,7 +583,15 @@ impl Flux2TextEncoder {
                 seq_len,
                 &[],
             )?;
-            linear.forward(ops, stream, &layer.up_proj, norm_buf.ptr(), up_buf.ptr(), seq_len, &[])?;
+            linear.forward(
+                ops,
+                stream,
+                &layer.up_proj,
+                norm_buf.ptr(),
+                up_buf.ptr(),
+                seq_len,
+                &[],
+            )?;
             ops.swiglu_pair_bf16(
                 stream,
                 gate_buf.ptr(),

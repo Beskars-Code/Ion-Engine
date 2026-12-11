@@ -306,20 +306,18 @@ impl KernelOps {
         Ok(())
     }
 
-    /// 4x-parallel read-only GDN tree verification (`head_dim == 128`, `M <= 16`).
+    /// Immutable-state zero-checkpoint read-only GDN tree verification (`head_dim == 128`, `M <= 16`).
     ///
     /// # Safety
-    /// `tree_checkpoints` holds `MAX_TREE_CHECKPOINTS * v_heads * 128 * 128` FP32 floats;
-    /// `load_slots` and `save_slots` hold `MAX_TREE_NODES` i32 entries.
+    /// `gdn_parent` holds `MAX_TREE_NODES` topological parent indices (`gdn_parent[0] == -1`,
+    /// `0 <= gdn_parent[t] < t` for `t > 0`).
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn gdn_verify_readonly128_tree(
         &self,
         stream: &Stream,
         args: GdnRecurrenceArgs,
         updates: DevicePtr,
-        tree_checkpoints: DevicePtr,
-        load_slots: DevicePtr,
-        save_slots: DevicePtr,
+        gdn_parent: DevicePtr,
     ) -> Result<()> {
         debug_assert_eq!(args.head_dim, 128);
         let func = self.deltanet.function(c"ion_gdn_verify_readonly128_tree")?;
@@ -336,7 +334,7 @@ impl KernelOps {
             (args.tokens, args.qk_heads, args.v_heads, args.eps);
         let mut updates_p = updates.0;
         let mut stride = (args.v_heads as u64) * 257 * size_of::<f32>() as u64;
-        let (mut ckpt_p, mut ld_p, mut sv_p) = (tree_checkpoints.0, load_slots.0, save_slots.0);
+        let mut parent_p = gdn_parent.0;
         let mut params = [
             (&raw mut qkv_conv).cast::<c_void>(),
             (&raw mut ab_raw).cast::<c_void>(),
@@ -350,9 +348,7 @@ impl KernelOps {
             (&raw mut eps).cast::<c_void>(),
             (&raw mut updates_p).cast::<c_void>(),
             (&raw mut stride).cast::<c_void>(),
-            (&raw mut ckpt_p).cast::<c_void>(),
-            (&raw mut ld_p).cast::<c_void>(),
-            (&raw mut sv_p).cast::<c_void>(),
+            (&raw mut parent_p).cast::<c_void>(),
         ];
         let cfg = LaunchConfig {
             grid: [v_heads, 8, 1],

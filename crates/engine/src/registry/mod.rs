@@ -10,9 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use ion_hal::Context;
-use ion_model::{
-    MediaDefaults, ModelCapability, ModelKind, ModelManifest, discover_models,
-};
+use ion_model::{MediaDefaults, ModelCapability, ModelKind, ModelManifest, discover_models};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{EngineError, Result};
@@ -73,9 +71,8 @@ impl ModelRegistry {
                 manifests.insert(manifest.id.clone(), manifest);
             }
         }
-        let default_id = first_id.ok_or_else(|| {
-            EngineError::InvalidMediaRequest("no valid models discovered".into())
-        })?;
+        let default_id = first_id
+            .ok_or_else(|| EngineError::InvalidMediaRequest("no valid models discovered".into()))?;
         Ok(Self {
             manifests,
             default_id,

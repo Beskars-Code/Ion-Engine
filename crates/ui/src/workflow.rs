@@ -52,8 +52,12 @@ pub struct WorkflowSession {
 
 impl WorkflowSession {
     pub fn record(&mut self, item: SessionItem, stage: WorkflowStage, input_node_ids: Vec<String>) {
-        self.graph
-            .push_node(item.id.clone(), item.model_id.clone(), stage, input_node_ids);
+        self.graph.push_node(
+            item.id.clone(),
+            item.model_id.clone(),
+            stage,
+            input_node_ids,
+        );
         self.items.push(item);
         self.selected_index = Some(self.items.len() - 1);
     }

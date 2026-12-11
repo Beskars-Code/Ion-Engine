@@ -160,9 +160,21 @@ pub struct ModelObject {
     pub active: bool,
 }
 
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct TextRuntimeOverrides {
+    #[serde(default)]
+    pub context: Option<u64>,
+    #[serde(default)]
+    pub speculate: Option<bool>,
+    #[serde(default)]
+    pub preload_ple: Option<bool>,
+}
+
 #[derive(Deserialize)]
 pub struct SelectModelRequest {
     pub model: String,
+    #[serde(flatten)]
+    pub runtime: TextRuntimeOverrides,
 }
 
 #[derive(Deserialize)]

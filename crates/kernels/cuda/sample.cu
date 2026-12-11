@@ -556,6 +556,215 @@ extern "C" __global__ void ion_sample_topk_merge_rows(const SampleKey* input, Sa
     sample_tile<true>(nullptr, nullptr, input + offset, output + offset, n, 0, k);
 }
 
+// 1-pass raw BF16 top-k shortlist for large vocabularies (vocab >= 8192):
+// avoids both full-vocab normalizer passes (3x -> 1x logits read) and runs expf() ONLY on
+// the <= 64 shortlisted candidates, cutting 16-row tree sampling from 14 -> 4 kernel launches.
+__device__ __forceinline__ uint32_t bf16_to_sort_ord(uint16_t raw) {
+    if ((raw & 0x7FFFu) > 0x7F80u) return 0u;
+    const uint32_t r = (raw == 0x8000u) ? 0u : static_cast<uint32_t>(raw);
+    return (r & 0x8000u) ? (~r & 0xFFFFu) : (r | 0x8000u);
+}
+
+__device__ __forceinline__ float sort_ord_to_f32(uint32_t ord) {
+    const uint16_t bits = static_cast<uint16_t>(
+        (ord & 0x8000u) ? (ord & 0x7FFFu) : (~ord & 0xFFFFu)
+    );
+    return __bfloat162float(__ushort_as_bfloat16(bits));
+}
+
+extern "C" __global__ void ion_sample_raw_topk_tiles(
+    const __nv_bfloat16* __restrict__ logits,
+    SampleKey* __restrict__ output,
+    uint32_t vocab,
+    uint32_t k,
+    uint32_t row_keys
+) {
+    logits += static_cast<size_t>(blockIdx.y) * vocab;
+    output += static_cast<size_t>(blockIdx.y) * row_keys;
+    __shared__ SampleKey keys[SAMPLE_TILE];
+    const uint32_t tile_base = blockIdx.x * SAMPLE_TILE;
+    const bool vec8 = ((vocab & 7u) == 0u) && ((reinterpret_cast<uintptr_t>(logits) & 15u) == 0u);
+    if (vec8) {
+        const uint32_t base_i = tile_base + threadIdx.x * SAMPLE_ITEMS;
+        const uint32_t local_base = threadIdx.x * SAMPLE_ITEMS;
+        if (base_i + 7u < vocab) {
+            const uint4 pack = __ldg(reinterpret_cast<const uint4*>(logits + base_i));
+            const uint16_t* raw = reinterpret_cast<const uint16_t*>(&pack);
+            #pragma unroll
+            for (unsigned j = 0u; j < SAMPLE_ITEMS; ++j) {
+                const uint32_t i = base_i + j;
+                const uint32_t ord = bf16_to_sort_ord(raw[j]);
+                keys[local_base + j] = (static_cast<SampleKey>(ord) << 32) | static_cast<SampleKey>(~i);
+            }
+        } else {
+            #pragma unroll
+            for (unsigned j = 0u; j < SAMPLE_ITEMS; ++j) {
+                const uint32_t i = base_i + j;
+                if (i < vocab) {
+                    const uint32_t ord = bf16_to_sort_ord(__bfloat16_as_ushort(__ldg(logits + i)));
+                    keys[local_base + j] = (static_cast<SampleKey>(ord) << 32) | static_cast<SampleKey>(~i);
+                } else {
+                    keys[local_base + j] = 0ULL;
+                }
+            }
+        }
+    } else {
+        #pragma unroll
+        for (unsigned j = 0u; j < SAMPLE_ITEMS; ++j) {
+            const uint32_t i = tile_base + j * SAMPLE_THREADS + threadIdx.x;
+            const unsigned local = j * SAMPLE_THREADS + threadIdx.x;
+            if (i < vocab) {
+                const uint32_t ord = bf16_to_sort_ord(__bfloat16_as_ushort(__ldg(logits + i)));
+                keys[local] = (static_cast<SampleKey>(ord) << 32) | static_cast<SampleKey>(~i);
+            } else {
+                keys[local] = 0ULL;
+            }
+        }
+    }
+    __syncthreads();
+    for (unsigned width = 2u; width <= SAMPLE_TILE; width <<= 1) {
+        for (unsigned gap = width >> 1; gap; gap >>= 1) {
+            #pragma unroll
+            for (unsigned j = 0u; j < SAMPLE_ITEMS / 2u; ++j) {
+                const unsigned pair = j * SAMPLE_THREADS + threadIdx.x;
+                const unsigned a = (pair / gap) * (2u * gap) + pair % gap;
+                const unsigned b = a + gap;
+                SampleKey x = keys[a], y = keys[b];
+                if ((a & width) ? x > y : x < y) { keys[a] = y; keys[b] = x; }
+            }
+            __syncthreads();
+        }
+    }
+    if (threadIdx.x < k) output[blockIdx.x * k + threadIdx.x] = keys[threadIdx.x];
+}
+
+extern "C" __global__ void ion_sample_raw_topk_merge_rows(
+    const SampleKey* input,
+    SampleKey* output,
+    uint32_t n,
+    uint32_t k,
+    uint32_t row_keys
+) {
+    const size_t offset = static_cast<size_t>(blockIdx.y) * row_keys;
+    sample_tile<true>(nullptr, nullptr, input + offset, output + offset, n, 0.0f, k);
+}
+
+__device__ __forceinline__ void finish_raw_shortlist(
+    const SampleKey* shortlist,
+    uint32_t* out,
+    float temperature,
+    uint32_t k,
+    float top_p,
+    uint64_t seed
+) {
+    __shared__ uint32_t id[64];
+    __shared__ float logit[64];
+    __shared__ float p[64];
+    __shared__ float g_val[64];
+    __shared__ uint32_t g_id[64];
+    __shared__ uint32_t s_keep_n;
+    __shared__ int s_fallback;
+    const uint32_t t = threadIdx.x;
+    if (t < k) {
+        const SampleKey key = shortlist[t];
+        id[t] = ~static_cast<uint32_t>(key);
+        const uint32_t ord = static_cast<uint32_t>(key >> 32);
+        logit[t] = (ord == 0u) ? -1.0e30f : sort_ord_to_f32(ord);
+    }
+    __syncthreads();
+
+    const float max_logit = logit[0];
+    const uint32_t greedy_id = id[0];
+    const float inv_temp = 1.0f / temperature;
+    if (t < k) {
+        const float d = (logit[t] - max_logit) * inv_temp;
+        p[t] = (isfinite(max_logit) && d >= -25.0f) ? expf(d) : 0.0f;
+    }
+    __syncthreads();
+
+    if (t == 0u) {
+        float sum = 0.0f;
+        for (uint32_t j = 0u; j < k; ++j) sum += p[j];
+        if (!(sum > 0.0f && isfinite(sum))) {
+            s_fallback = 1;
+            *out = greedy_id;
+        } else {
+            s_fallback = 0;
+            const float inv_sum = 1.0f / sum;
+            for (uint32_t j = 0u; j < k; ++j) p[j] *= inv_sum;
+            uint32_t keep_n = k;
+            if (top_p > 0.0f && top_p < 1.0f) {
+                float total = 0.0f;
+                for (uint32_t j = 0u; j < k; ++j) total += p[j];
+                const float target = total * top_p;
+                float cum = 0.0f;
+                keep_n = 1u;
+                for (uint32_t j = 0u; j < k; ++j) {
+                    cum += p[j];
+                    keep_n = j + 1u;
+                    if (cum >= target) break;
+                }
+            }
+            s_keep_n = keep_n;
+        }
+    }
+    __syncthreads();
+    if (s_fallback) return;
+
+    float best = -1.0e30f;
+    uint32_t tok = greedy_id;
+    if (t < s_keep_n && p[t] > 0.0f) {
+        best = logf(p[t]) - logf(-logf(uniform_open01(seed, id[t])));
+        tok = id[t];
+    }
+    g_val[t] = best;
+    g_id[t] = tok;
+    __syncthreads();
+    for (uint32_t s = 32u; s > 0u; s >>= 1) {
+        if (t < s && (g_val[t + s] > g_val[t] || (g_val[t + s] == g_val[t] && g_id[t + s] < g_id[t]))) {
+            g_val[t] = g_val[t + s];
+            g_id[t] = g_id[t + s];
+        }
+        __syncthreads();
+    }
+    if (t == 0u) *out = g_id[0];
+}
+
+extern "C" __global__ void ion_sample_raw_topk_finish(
+    const SampleKey* shortlist, uint32_t* out, float temperature, uint32_t k, float top_p, uint64_t seed
+) {
+    finish_raw_shortlist(shortlist, out, temperature, k, top_p, seed);
+}
+
+extern "C" __global__ void ion_sample_raw_topk_finish_rows(
+    const SampleKey* shortlist, uint32_t* out, float temperature, uint32_t k, float top_p,
+    uint64_t seed, uint64_t seed_stride, uint32_t row_keys
+) {
+    const size_t row = blockIdx.y;
+    finish_raw_shortlist(shortlist + row * row_keys, out + row, temperature, k, top_p,
+        seed + row * seed_stride);
+}
+
+extern "C" __global__ void ion_sample_raw_topk_finish_tree(
+    const SampleKey* shortlist, uint32_t* out, float temperature, uint32_t k, float top_p,
+    uint64_t seed, uint64_t seed_stride, const uint32_t* node_depths, uint32_t row_keys
+) {
+    const size_t row = blockIdx.y;
+    const uint64_t depth = static_cast<uint64_t>(node_depths[row]);
+    finish_raw_shortlist(shortlist + row * row_keys, out + row, temperature, k, top_p,
+        seed + depth * seed_stride);
+}
+
+extern "C" __global__ void ion_sample_raw_topk_finish_tree_dynseed(
+    const SampleKey* shortlist, uint32_t* out, float temperature, uint32_t k, float top_p,
+    const uint64_t* seed_ptr, uint64_t seed_stride, const uint32_t* node_depths, uint32_t row_keys
+) {
+    const size_t row = blockIdx.y;
+    const uint64_t depth = static_cast<uint64_t>(node_depths[row]);
+    finish_raw_shortlist(shortlist + row * row_keys, out + row, temperature, k, top_p,
+        *seed_ptr + depth * seed_stride);
+}
+
 // Traverse each lane's surviving tokens in ascending token ID, exactly as in
 // the full-vocab kernel. Only k records, spread over 256 lanes, contribute.
 template <bool TiesOnly>
@@ -682,6 +891,17 @@ extern "C" __global__ void ion_sample_topk_finish_tree(const __nv_bfloat16* logi
     uint64_t depth = static_cast<uint64_t>(node_depths[row]);
     finish_shortlist(logits + row * vocab, stats + offset, out + row, vocab, temperature, k,
         top_p, seed + depth * seed_stride, shortlist + offset / 2, nullptr);
+}
+
+// Graph-capturable depth-indexed tree sampler: reads base seed from device memory `*seed_ptr`.
+extern "C" __global__ void ion_sample_topk_finish_tree_dynseed(const __nv_bfloat16* logits, float* stats,
+    uint32_t* out, uint32_t vocab, float temperature, uint32_t k, float top_p,
+    const uint64_t* seed_ptr, const SampleKey* shortlist, uint64_t seed_stride,
+    const uint32_t* node_depths) {
+    size_t row = blockIdx.y, offset = row * sample_row_words(vocab);
+    uint64_t depth = static_cast<uint64_t>(node_depths[row]);
+    finish_shortlist(logits + row * vocab, stats + offset, out + row, vocab, temperature, k,
+        top_p, *seed_ptr + depth * seed_stride, shortlist + offset / 2, nullptr);
 }
 
 struct SparseProposalBatch {

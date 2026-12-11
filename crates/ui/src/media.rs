@@ -134,7 +134,9 @@ pub fn extract_wav_waveform(wav_bytes: &[u8], num_bars: usize) -> (Vec<f32>, f32
     let mut bars = Vec::with_capacity(num_bars);
     for bi in 0..num_bars {
         let f0 = (bi * total_frames) / num_bars;
-        let f1 = (((bi + 1) * total_frames) / num_bars).max(f0 + 1).min(total_frames);
+        let f1 = (((bi + 1) * total_frames) / num_bars)
+            .max(f0 + 1)
+            .min(total_frames);
         let mut peak = 0.0f32;
         for f in f0..f1 {
             let base = f * frame_bytes;

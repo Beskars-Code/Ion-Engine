@@ -74,7 +74,7 @@ pub async fn select_model(
         Ok(j) => j,
         Err(err) => return json_rejection_error(err),
     };
-    match hub.select_model(&req.model).await {
+    match hub.select_model(&req.model, &req.runtime).await {
         Ok(snapshot) => Json(snapshot).into_response(),
         Err(err) => hub_error_response(err),
     }
@@ -160,7 +160,10 @@ async fn handle_image_request(
         return api_error(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
-            format!("model `{}` is {:?}, not an image model", manifest.id, manifest.kind),
+            format!(
+                "model `{}` is {:?}, not an image model",
+                manifest.id, manifest.kind
+            ),
         );
     }
     if require_input_image && req.input_images.is_empty() {
@@ -170,7 +173,9 @@ async fn handle_image_request(
             "/v1/images/edits requires at least one base64 entry in `input_images`",
         );
     }
-    if !req.input_images.is_empty() && !manifest.has_capability(ion_model::ModelCapability::ImageEdit) {
+    if !req.input_images.is_empty()
+        && !manifest.has_capability(ion_model::ModelCapability::ImageEdit)
+    {
         return api_error(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
@@ -199,7 +204,11 @@ async fn handle_image_request(
         lora_strength: req.lora_strength.unwrap_or(1.0),
     };
     if let Err(e) = image_req.validate(&manifest) {
-        return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", e.to_string());
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            e.to_string(),
+        );
     }
     let mut running_pixels = 0u64;
     let raw_payloads_and_dims =
@@ -213,7 +222,11 @@ async fn handle_image_request(
         &dims,
         image_req.guidance_scale,
     ) {
-        return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", e.to_string());
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            e.to_string(),
+        );
     }
     let input_images: Vec<ImageBuffer> = match raw_payloads_and_dims
         .iter()
@@ -225,7 +238,11 @@ async fn handle_image_request(
     };
     image_req.input_images = input_images;
     if let Err(e) = image_req.validate(&manifest) {
-        return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", e.to_string());
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            e.to_string(),
+        );
     }
 
     let (job_id, done_rx) = match hub.submit_image_job(manifest, image_req) {
@@ -273,7 +290,10 @@ pub async fn video_generations(
         return api_error(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
-            format!("model `{}` is {:?}, not a video model", manifest.id, manifest.kind),
+            format!(
+                "model `{}` is {:?}, not a video model",
+                manifest.id, manifest.kind
+            ),
         );
     }
     if req.reference_images_b64.len() > MAX_VIDEO_REFERENCES {
@@ -304,7 +324,11 @@ pub async fn video_generations(
     };
     // Validate cheap scalar bounds & LoRA allowlist before inspecting or decoding frames.
     if let Err(e) = video_req.validate(&manifest) {
-        return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", e.to_string());
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            e.to_string(),
+        );
     }
     let has_frame_cond = req.first_frame_b64.is_some()
         || req.last_frame_b64.is_some()
@@ -379,7 +403,11 @@ pub async fn video_generations(
     video_req.last_frame = last_frame;
     video_req.reference_images = reference_images;
     if let Err(e) = video_req.validate(&manifest) {
-        return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", e.to_string());
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            e.to_string(),
+        );
     }
 
     let (job_id, done_rx) = match hub.submit_video_job(manifest, video_req) {
@@ -607,7 +635,9 @@ fn hub_error_response(err: HubError) -> Response {
             Some("request_cancelled"),
             msg,
         ),
-        HubError::Internal(msg) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", msg),
+        HubError::Internal(msg) => {
+            api_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", msg)
+        }
     }
 }
 

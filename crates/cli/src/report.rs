@@ -45,13 +45,15 @@ fn print_plan(plan: &ExecutionPlan) {
         size(experts.resident_bytes),
         size(experts.offloaded_bytes)
     );
-    if let KvResidency::SplitWithVramIndexer { vram_layers } = plan.kv_residency {
+    if let KvResidency::HybridPagesWithVramIndexer { hot_vram_blocks } = plan.kv_residency {
+        let hot_tokens = hot_vram_blocks * ion_engine::KV_PAGE_TOKENS;
         println!(
-            "  caches           {} KV ({:?}, PinnedHost) + {} VRAM ({} KV layers and indexers), {} recurrent state",
+            "  caches           {} hot VRAM ({} pages / {} tok + indexers) + {} cold PinnedHost ({:?}), {} recurrent state",
+            size(plan.kv_cache_bytes),
+            hot_vram_blocks,
+            hot_tokens,
             size(plan.kv_host_pinned_bytes),
             plan.kv_precision,
-            size(plan.kv_cache_bytes),
-            vram_layers,
             size(plan.recurrent_state_bytes)
         );
     } else if plan.kv_host_pinned_bytes > 0 {

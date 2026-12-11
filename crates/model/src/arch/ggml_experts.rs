@@ -18,6 +18,8 @@ pub enum IqFormat {
     W2E2m1G64 = 66,
     #[serde(rename = "ION_W2_W3_NEURON_SPLIT")]
     W2W3NeuronSplit = 67,
+    #[serde(rename = "ION_W2_W3_NEURON_SPLIT_V3")]
+    W2W3NeuronSplitV3 = 68,
     #[serde(rename = "IQ2_XXS")]
     Iq2Xxs = 16,
     #[serde(rename = "IQ2_XS")]
@@ -38,7 +40,11 @@ impl IqFormat {
     pub fn is_w3(self) -> bool {
         matches!(
             self,
-            Self::W3E2m1G64 | Self::W3E2m1G64V2 | Self::W2E2m1G64 | Self::W2W3NeuronSplit
+            Self::W3E2m1G64
+                | Self::W3E2m1G64V2
+                | Self::W2E2m1G64
+                | Self::W2W3NeuronSplit
+                | Self::W2W3NeuronSplitV3
         )
     }
 
@@ -47,7 +53,11 @@ impl IqFormat {
     }
 
     pub fn is_neuron_split(self) -> bool {
-        self == Self::W2W3NeuronSplit
+        matches!(self, Self::W2W3NeuronSplit | Self::W2W3NeuronSplitV3)
+    }
+
+    pub fn is_neuron_split_v3(self) -> bool {
+        self == Self::W2W3NeuronSplitV3
     }
 
     pub fn row_bytes(self, width: u32) -> Result<u64> {
@@ -55,7 +65,10 @@ impl IqFormat {
         // bytes (25 B/row/group); a 16x64 W2 tile stores two 128-byte planes + 16 scale bytes (17 B/row/group).
         // Neuron-split layers use the worst-case W3 row size for tiered slot sizing.
         let (group, bytes) = match self {
-            Self::W3E2m1G64 | Self::W3E2m1G64V2 | Self::W2W3NeuronSplit => (64, 25),
+            Self::W3E2m1G64
+            | Self::W3E2m1G64V2
+            | Self::W2W3NeuronSplit
+            | Self::W2W3NeuronSplitV3 => (64, 25),
             Self::W2E2m1G64 => (64, 17),
             Self::Iq2Xxs => (256, 66),
             Self::Iq2Xs => (256, 74),
@@ -238,6 +251,13 @@ pub(super) fn parse(raw: &Value, layers: u32) -> Result<Option<Vec<RoutedLayerFo
         {
             Family::ExactTc(IqFormat::W2W3NeuronSplit)
         }
+        (5, "ion_w2_w3_neuron_split_v3")
+            if m.group_size == 64
+                && m.global_scale.is_none()
+                && !matches!(m.decode_activations, DecodeActivations::Q8) =>
+        {
+            Family::ExactTc(IqFormat::W2W3NeuronSplitV3)
+        }
         _ => {
             return Err(ModelError::InvalidConfig(format!(
                 "unsupported routed version {}, encoding, group size, scale or decode mode for {}",
@@ -288,6 +308,7 @@ pub(crate) fn validate(index: &WeightIndex, architecture: &dyn Architecture) -> 
                 || n.ends_with(".ion_gate_up")
                 || n.ends_with(".ion_down")
                 || n.ends_with(".ion_splits")
+                || n.ends_with(".ion_bank_scales")
         }) {
             return Err(ModelError::InvalidConfig(
                 "packed routed weights require ion_routed_experts in config.json".into(),
@@ -347,6 +368,66 @@ pub(crate) fn validate(index: &WeightIndex, architecture: &dyn Architecture) -> 
                 ))
         {
             return Err(ModelError::InvalidConfig("W3 E2M1 G64 requires hidden size 2048, expert intermediate size 512 and eight active experts".into()));
+        }
+        if formats.gate_up.is_neuron_split_v3() {
+            let splits_name = format!("{base}.ion_splits");
+            let scales_name = format!("{base}.ion_bank_scales");
+            validate_tensor(
+                index,
+                &splits_name,
+                Dtype::U8,
+                &[u64::from(routed_experts), 3],
+            )?;
+            validate_tensor(
+                index,
+                &scales_name,
+                Dtype::F32,
+                &[u64::from(routed_experts), 3],
+            )?;
+            let (_, splits_bytes) = index.tensor(&splits_name).ok_or_else(|| {
+                ModelError::InvalidConfig(format!("missing declared routed tensor {splits_name}"))
+            })?;
+            let (_, scales_bytes) = index.tensor(&scales_name).ok_or_else(|| {
+                ModelError::InvalidConfig(format!("missing declared routed tensor {scales_name}"))
+            })?;
+            for (idx, chunk) in scales_bytes.chunks_exact(4).enumerate() {
+                let sc = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                if !sc.is_finite() || sc <= 0.0 {
+                    return Err(ModelError::InvalidConfig(format!(
+                        "{scales_name} entry {idx} has invalid non-positive scale {sc}"
+                    )));
+                }
+            }
+            let mut expected_gu = 0u64;
+            let mut expected_dn = 0u64;
+            for (e, triple) in splits_bytes.chunks_exact(3).enumerate() {
+                if triple[0] > NEURON_SPLIT_MAX_CHUNKS
+                    || triple[1] > NEURON_SPLIT_MAX_CHUNKS
+                    || triple[2] > NEURON_SPLIT_MAX_CHUNKS
+                {
+                    return Err(ModelError::InvalidConfig(format!(
+                        "{splits_name} expert {e} has invalid W3 chunk split ({}, {}, {}) > {NEURON_SPLIT_MAX_CHUNKS}",
+                        triple[0], triple[1], triple[2]
+                    )));
+                }
+                expected_gu +=
+                    neuron_split_bank_bytes(triple[0]) + neuron_split_bank_bytes(triple[1]);
+                expected_dn += neuron_split_bank_bytes(triple[2]);
+            }
+            validate_tensor(
+                index,
+                &format!("{base}.ion_gate_up"),
+                Dtype::U8,
+                &[expected_gu],
+            )?;
+            validate_tensor(
+                index,
+                &format!("{base}.ion_down"),
+                Dtype::U8,
+                &[expected_dn],
+            )?;
+            expected += 4;
+            continue;
         }
         if formats.gate_up.is_neuron_split() {
             let splits_name = format!("{base}.ion_splits");

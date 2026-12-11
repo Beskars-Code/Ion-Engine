@@ -201,7 +201,12 @@ impl DiTBlock {
             to_k: LoadedLinear::load_checked(weights, &format!("{p}.attn.to_k"), d, d)?,
             to_v: LoadedLinear::load_checked(weights, &format!("{p}.attn.to_v"), d, d)?,
             to_out: LoadedLinear::load_checked(weights, &format!("{p}.attn.to_out.0"), d, d)?,
-            mlp_gate_up: LoadedLinear::load_checked(weights, &format!("{p}.img_mlp.gate_up"), 2 * mlp, d)?,
+            mlp_gate_up: LoadedLinear::load_checked(
+                weights,
+                &format!("{p}.img_mlp.gate_up"),
+                2 * mlp,
+                d,
+            )?,
             mlp_out: LoadedLinear::load_checked(weights, &format!("{p}.img_mlp.out"), d, mlp)?,
         })
     }
@@ -290,7 +295,8 @@ impl QwenImage21DiT {
             .map(|v| v + 1.0)
             .collect();
         let txt_norm = GpuBuffer::from_bytes(&f32_to_bf16_bytes(&tn_plus_one))?;
-        let txt_in_1 = LoadedLinear::load_checked(&weights, "txt_in.in_layer", d, cfg.context_in_dim)?;
+        let txt_in_1 =
+            LoadedLinear::load_checked(&weights, "txt_in.in_layer", d, cfg.context_in_dim)?;
         let txt_in_2 = LoadedLinear::load_checked(&weights, "txt_in.out_layer", d, d)?;
         let t_lin1 = LoadedLinear::load_checked(
             &weights,
@@ -382,11 +388,12 @@ impl QwenImage21DiT {
     ) -> Result<Vec<f32>> {
         let d = self.cfg.hidden_dim();
         let target_tokens = lh * lw;
-        let expected_target_elems = target_tokens
-            .checked_mul(self.cfg.in_channels)
-            .ok_or_else(|| {
-                EngineError::InvalidMediaRequest("target latent size overflow".into())
-            })?;
+        let expected_target_elems =
+            target_tokens
+                .checked_mul(self.cfg.in_channels)
+                .ok_or_else(|| {
+                    EngineError::InvalidMediaRequest("target latent size overflow".into())
+                })?;
         if target_latents_f32.len() != expected_target_elems {
             return Err(EngineError::InvalidMediaRequest(format!(
                 "target latent length {} != expected {expected_target_elems} ({lh}x{lw}x{})",
@@ -396,8 +403,7 @@ impl QwenImage21DiT {
         }
 
         // 1. Timestep embedding -> shared modulation `[2, 16384]` (row 0 = t, row 1 = 0).
-        let (mod_gpu, final_scale_gpu) =
-            self.compute_modulation(ops, linear, stream, timestep)?;
+        let (mod_gpu, final_scale_gpu) = self.compute_modulation(ops, linear, stream, timestep)?;
 
         // 2. Build joint tokens (prefix on step 0, target-only when cached) + 3-axis RoPE.
         let extract_cache = cache.is_none();
@@ -462,7 +468,10 @@ impl QwenImage21DiT {
         // live for the entire async stream without per-layer alloc/free or drop-before-sync.
         let cached_kv_full = if !extract_cache {
             let full_kv_bytes = (cache.as_ref().unwrap().prefix_len + active_tokens) * d * 2;
-            Some((GpuBuffer::alloc(full_kv_bytes)?, GpuBuffer::alloc(full_kv_bytes)?))
+            Some((
+                GpuBuffer::alloc(full_kv_bytes)?,
+                GpuBuffer::alloc(full_kv_bytes)?,
+            ))
         } else {
             None
         };
@@ -564,7 +573,13 @@ impl QwenImage21DiT {
                     interleaved: true,
                 };
                 ops.rope_table_bf16(stream, &rope_q)?;
-                ops.rope_table_bf16(stream, &RopeTableArgs { x: k_buf.ptr(), ..rope_q })?;
+                ops.rope_table_bf16(
+                    stream,
+                    &RopeTableArgs {
+                        x: k_buf.ptr(),
+                        ..rope_q
+                    },
+                )?;
             }
 
             if extract_cache {
@@ -573,8 +588,10 @@ impl QwenImage21DiT {
                 let pv = GpuBuffer::alloc(prefix_bytes)?;
                 let attn_scale = 1.0 / (self.cfg.attention_head_dim as f32).sqrt();
                 unsafe {
-                    pk.ptr().copy_from_device_async(k_buf.ptr(), prefix_bytes, stream)?;
-                    pv.ptr().copy_from_device_async(v_buf.ptr(), prefix_bytes, stream)?;
+                    pk.ptr()
+                        .copy_from_device_async(k_buf.ptr(), prefix_bytes, stream)?;
+                    pv.ptr()
+                        .copy_from_device_async(v_buf.ptr(), prefix_bytes, stream)?;
                     // Exact Qwen-Image-2.1 block-causal prefill attention:
                     // text segments are strictly causal over `[0..end)`; each image block
                     // (condition or target) attends bidirectionally over `[0..end)`.
@@ -632,16 +649,26 @@ impl QwenImage21DiT {
                 let kv_bytes_p = cached.prefix_len * d * 2;
                 let kv_bytes_t = active_tokens * d * 2;
                 unsafe {
-                    k_full.ptr().copy_from_device_async(cached.k_layers[i].ptr(), kv_bytes_p, stream)?;
-                    k_full
-                        .ptr()
-                        .offset(kv_bytes_p)
-                        .copy_from_device_async(k_buf.ptr(), kv_bytes_t, stream)?;
-                    v_full.ptr().copy_from_device_async(cached.v_layers[i].ptr(), kv_bytes_p, stream)?;
-                    v_full
-                        .ptr()
-                        .offset(kv_bytes_p)
-                        .copy_from_device_async(v_buf.ptr(), kv_bytes_t, stream)?;
+                    k_full.ptr().copy_from_device_async(
+                        cached.k_layers[i].ptr(),
+                        kv_bytes_p,
+                        stream,
+                    )?;
+                    k_full.ptr().offset(kv_bytes_p).copy_from_device_async(
+                        k_buf.ptr(),
+                        kv_bytes_t,
+                        stream,
+                    )?;
+                    v_full.ptr().copy_from_device_async(
+                        cached.v_layers[i].ptr(),
+                        kv_bytes_p,
+                        stream,
+                    )?;
+                    v_full.ptr().offset(kv_bytes_p).copy_from_device_async(
+                        v_buf.ptr(),
+                        kv_bytes_t,
+                        stream,
+                    )?;
                     ops.dense_sdpa_bf16(
                         stream,
                         &DenseSdpaArgs {
@@ -774,7 +801,10 @@ impl QwenImage21DiT {
                 let can_probe = allow_fb_skip
                     && fbc.consecutive_skips == 0
                     && fbc.prev_blk0.as_ref().is_some_and(|b| b.bytes() == h_bytes)
-                    && fbc.prev_residual.as_ref().is_some_and(|b| b.bytes() == h_bytes);
+                    && fbc
+                        .prev_residual
+                        .as_ref()
+                        .is_some_and(|b| b.bytes() == h_bytes);
                 let mut skipped = false;
                 if can_probe {
                     let prev_b0 = fbc.prev_blk0.as_ref().unwrap();
@@ -791,12 +821,7 @@ impl QwenImage21DiT {
                         fbc.consecutive_skips += 1;
                         fbc.skipped_steps += 1;
                         unsafe {
-                            ops.add_inplace(
-                                stream,
-                                hidden.ptr(),
-                                prev_res.ptr(),
-                                h_elems as u32,
-                            )?;
+                            ops.add_inplace(stream, hidden.ptr(), prev_res.ptr(), h_elems as u32)?;
                         }
                         skipped = true;
                     } else {
@@ -819,7 +844,9 @@ impl QwenImage21DiT {
                 }
                 let prev_b0 = fbc.prev_blk0.as_ref().unwrap();
                 unsafe {
-                    prev_b0.ptr().copy_from_device_async(hidden.ptr(), h_bytes, stream)?;
+                    prev_b0
+                        .ptr()
+                        .copy_from_device_async(hidden.ptr(), h_bytes, stream)?;
                 }
             }
         }
@@ -830,7 +857,11 @@ impl QwenImage21DiT {
         {
             let h_bytes = active_tokens * d * 2;
             if prev_b0.bytes() == h_bytes {
-                if fbc.prev_residual.as_ref().is_none_or(|b| b.bytes() != h_bytes) {
+                if fbc
+                    .prev_residual
+                    .as_ref()
+                    .is_none_or(|b| b.bytes() != h_bytes)
+                {
                     stream.synchronize()?;
                     fbc.prev_residual = Some(GpuBuffer::alloc(h_bytes)?);
                 }
@@ -926,12 +957,44 @@ impl QwenImage21DiT {
         let final_scale = GpuBuffer::alloc(d * 2)?;
 
         unsafe {
-            linear.forward(ops, stream, &self.t_lin1.weight, t_in.ptr(), t_mid.ptr(), 2, &[])?;
+            linear.forward(
+                ops,
+                stream,
+                &self.t_lin1.weight,
+                t_in.ptr(),
+                t_mid.ptr(),
+                2,
+                &[],
+            )?;
             ops.silu_inplace(stream, t_mid.ptr(), (2 * d) as u32)?;
-            linear.forward(ops, stream, &self.t_lin2.weight, t_mid.ptr(), t_emb.ptr(), 2, &[])?;
+            linear.forward(
+                ops,
+                stream,
+                &self.t_lin2.weight,
+                t_mid.ptr(),
+                t_emb.ptr(),
+                2,
+                &[],
+            )?;
             ops.silu_inplace(stream, t_emb.ptr(), (2 * d) as u32)?;
-            linear.forward(ops, stream, &self.modulation.weight, t_emb.ptr(), mod_out.ptr(), 2, &[])?;
-            linear.forward(ops, stream, &self.norm_out_lin.weight, t_emb.ptr(), final_scale.ptr(), 1, &[])?;
+            linear.forward(
+                ops,
+                stream,
+                &self.modulation.weight,
+                t_emb.ptr(),
+                mod_out.ptr(),
+                2,
+                &[],
+            )?;
+            linear.forward(
+                ops,
+                stream,
+                &self.norm_out_lin.weight,
+                t_emb.ptr(),
+                final_scale.ptr(),
+                1,
+                &[],
+            )?;
         }
         stream.synchronize()?;
         Ok((mod_out, final_scale))
@@ -990,9 +1053,25 @@ impl QwenImage21DiT {
                     eps: self.cfg.eps,
                 },
             )?;
-            linear.forward(ops, stream, &self.txt_in_1.weight, txt_normed.ptr(), txt_mid.ptr(), txt_seq_len, &[])?;
+            linear.forward(
+                ops,
+                stream,
+                &self.txt_in_1.weight,
+                txt_normed.ptr(),
+                txt_mid.ptr(),
+                txt_seq_len,
+                &[],
+            )?;
             ops.gelu_tanh_inplace_bf16(stream, txt_mid.ptr(), (txt_seq_len * d) as u64)?;
-            linear.forward(ops, stream, &self.txt_in_2.weight, txt_mid.ptr(), txt_proj.ptr(), txt_seq_len, &[])?;
+            linear.forward(
+                ops,
+                stream,
+                &self.txt_in_2.weight,
+                txt_mid.ptr(),
+                txt_proj.ptr(),
+                txt_seq_len,
+                &[],
+            )?;
         }
 
         // Project condition images + target image through `img_in`.
@@ -1043,7 +1122,8 @@ impl QwenImage21DiT {
             joint_is_img.resize(txt_seq_len + target_tokens, true);
             let h = GpuBuffer::alloc((txt_seq_len + target_tokens) * row_bytes)?;
             unsafe {
-                h.ptr().copy_from_device_async(txt_proj.ptr(), txt_seq_len * row_bytes, stream)?;
+                h.ptr()
+                    .copy_from_device_async(txt_proj.ptr(), txt_seq_len * row_bytes, stream)?;
                 h.ptr()
                     .offset(txt_seq_len * row_bytes)
                     .copy_from_device_async(img_proj.ptr(), target_tokens * row_bytes, stream)?;
@@ -1138,11 +1218,12 @@ impl QwenImage21DiT {
     )> {
         let d = self.cfg.hidden_dim();
         let target_tokens = lh * lw;
-        let expected_target_elems = target_tokens
-            .checked_mul(self.cfg.in_channels)
-            .ok_or_else(|| {
-                EngineError::InvalidMediaRequest("target latent size overflow".into())
-            })?;
+        let expected_target_elems =
+            target_tokens
+                .checked_mul(self.cfg.in_channels)
+                .ok_or_else(|| {
+                    EngineError::InvalidMediaRequest("target latent size overflow".into())
+                })?;
         if target_latents_f32.len() != expected_target_elems {
             return Err(EngineError::InvalidMediaRequest(format!(
                 "target latent length {} != expected {expected_target_elems} ({lh}x{lw}x{})",
@@ -1164,12 +1245,8 @@ impl QwenImage21DiT {
             )?;
         }
         stream.synchronize()?;
-        let (cos_h, sin_h) = build_qwen_image21_rope_target_only(
-            &self.cfg.axes_dims_rope,
-            target_frame_pos,
-            lh,
-            lw,
-        );
+        let (cos_h, sin_h) =
+            build_qwen_image21_rope_target_only(&self.cfg.axes_dims_rope, target_frame_pos, lh, lw);
         Ok((
             hidden,
             target_tokens,

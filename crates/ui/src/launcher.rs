@@ -49,6 +49,7 @@ impl ManagedServer {
             &dir.to_string_lossy(),
             "--listen",
             &addr.to_string(),
+            "--preload-ple",
         ]);
         if let Some(model_id) = active {
             cmd.args(["--active", model_id]);
@@ -81,10 +82,7 @@ impl ManagedServer {
             }
             Err(e) => (
                 None,
-                Some(format!(
-                    "Failed to auto-start `{}`: {e}",
-                    ion_bin.display()
-                )),
+                Some(format!("Failed to auto-start `{}`: {e}", ion_bin.display())),
             ),
         }
     }
@@ -140,10 +138,7 @@ fn resolve_models_dir(explicit: Option<&str>) -> Option<PathBuf> {
             return Some(p);
         }
     }
-    let candidates = [
-        PathBuf::from("Z:/models"),
-        PathBuf::from("models"),
-    ];
+    let candidates = [PathBuf::from("Z:/models"), PathBuf::from("models")];
     for c in candidates {
         if c.is_dir() {
             return Some(c);

@@ -151,10 +151,7 @@ impl EventEmitter<TextInputEvent> for TextInput {}
 
 impl TextInput {
     pub fn new(config: TextInputConfig, cx: &mut Context<Self>) -> Self {
-        let focus_handle = cx
-            .focus_handle()
-            .tab_index(config.tab_index)
-            .tab_stop(true);
+        let focus_handle = cx.focus_handle().tab_index(config.tab_index).tab_stop(true);
         Self {
             focus_handle,
             config,
@@ -190,7 +187,11 @@ impl TextInput {
         cx.notify();
     }
 
-    pub fn set_placeholder(&mut self, placeholder: impl Into<SharedString>, cx: &mut Context<Self>) {
+    pub fn set_placeholder(
+        &mut self,
+        placeholder: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
         self.config.placeholder = placeholder.into();
         cx.notify();
     }
@@ -244,10 +245,7 @@ impl TextInput {
     fn sanitize_text(&self, raw: &str) -> String {
         let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
         if self.config.numeric_only {
-            normalized
-                .chars()
-                .filter(|c| c.is_ascii_digit())
-                .collect()
+            normalized.chars().filter(|c| c.is_ascii_digit()).collect()
         } else if self.config.multiline {
             normalized
         } else {
@@ -346,9 +344,7 @@ impl TextInput {
 
     fn line_start(&self, offset: usize) -> usize {
         let clamped = clamp_char_boundary(&self.content, offset);
-        self.content[..clamped]
-            .rfind('\n')
-            .map_or(0, |i| i + 1)
+        self.content[..clamped].rfind('\n').map_or(0, |i| i + 1)
     }
 
     fn line_end(&self, offset: usize) -> usize {
@@ -446,7 +442,11 @@ impl TextInput {
 
     fn move_vertical(&mut self, delta_lines: i32, select: bool, cx: &mut Context<Self>) {
         if !self.config.multiline {
-            let target = if delta_lines < 0 { 0 } else { self.content.len() };
+            let target = if delta_lines < 0 {
+                0
+            } else {
+                self.content.len()
+            };
             if select {
                 self.select_to(target, cx);
             } else {
@@ -590,7 +590,12 @@ impl TextInput {
         self.select_to(self.previous_word(self.cursor_offset()), cx);
     }
 
-    fn on_select_word_right(&mut self, _: &SelectWordRight, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_select_word_right(
+        &mut self,
+        _: &SelectWordRight,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.select_to(self.next_word(self.cursor_offset()), cx);
     }
 
@@ -741,12 +746,7 @@ impl TextInput {
         self.is_selecting = false;
     }
 
-    fn on_mouse_move(
-        &mut self,
-        event: &MouseMoveEvent,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.is_selecting {
             let idx = self.index_for_mouse_position(event.position);
             self.select_to(idx, cx);
@@ -957,9 +957,8 @@ impl Element for TextElement {
         let input_entity = self.input.clone();
         let mut style = Style::default();
         style.size.width = relative(1.0).into();
-        let layout_id = window.request_measured_layout(
-            style,
-            move |known_dims, available, window, cx| {
+        let layout_id =
+            window.request_measured_layout(style, move |known_dims, available, window, cx| {
                 let input = input_entity.read(cx);
                 let lh = input.line_height();
                 let width = known_dims.width.unwrap_or_else(|| match available.width {
@@ -1001,8 +1000,7 @@ impl Element for TextElement {
                     width,
                     height: lh * (clamped as f32),
                 }
-            },
-        );
+            });
         (layout_id, ())
     }
 
@@ -1050,9 +1048,7 @@ impl Element for TextElement {
             strikethrough: None,
         };
         let runs = build_text_runs(&display_text, base_run, is_placeholder, marked_range);
-        let wrap_width = config
-            .multiline
-            .then(|| bounds.size.width.max(px(40.0)));
+        let wrap_width = config.multiline.then(|| bounds.size.width.max(px(40.0)));
         let shaped = window
             .text_system()
             .shape_text(display_text, font_size, &runs, wrap_width, None)
@@ -1166,9 +1162,7 @@ impl Element for TextElement {
                     .line
                     .paint(origin, lh, TextAlign::Left, Some(bounds), window, cx);
             }
-            if is_focused
-                && let Some(cursor_quad) = prepaint.cursor.take()
-            {
+            if is_focused && let Some(cursor_quad) = prepaint.cursor.take() {
                 window.paint_quad(cursor_quad);
             }
         });
@@ -1310,7 +1304,10 @@ fn collect_selection_quads(
     if selected.end <= para_start || selected.start > para_end {
         return;
     }
-    let sel_start = selected.start.saturating_sub(para_start).min(para.line.len());
+    let sel_start = selected
+        .start
+        .saturating_sub(para_start)
+        .min(para.line.len());
     let sel_end = selected.end.saturating_sub(para_start).min(para.line.len());
     let spans_newline = selected.end > para_end;
 

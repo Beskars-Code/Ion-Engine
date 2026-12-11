@@ -1,4 +1,5 @@
 #pragma once
+#include "w3_hadamard.cuh"
 #include <cuda_bf16.h>
 #include <cuda_fp4.h>
 #include <cuda_fp8.h>
@@ -87,6 +88,66 @@ extern "C" __global__ void ion_pack_a4(PACK_ARGS) {
 }
 extern "C" __global__ void ion_pack_a4r(PACK_ARGS) {
     pack_impl<true>(x, values, scales, tensor, m, k);
+}
+
+// Fused orthogonal Q_in (H_2048 * D_in / sqrt(2048)) + 2-pass residual FP4 activation pack for K=2048.
+// Grid: (m, 1, 1), Block: (256, 1, 1). Uses 8 KiB shared memory and 0 extra launches.
+extern "C" __global__ void ion_pack_a4r_h2048(PACK_ARGS) {
+    __shared__ float smem[2048];
+    __shared__ float warp_max[8];
+    const unsigned row = blockIdx.x, t = threadIdx.x, lane = t & 31u, group = t >> 5;
+    float max_abs = ion_hadamard_2048_to_smem(x + static_cast<size_t>(row) * 2048u, smem);
+#pragma unroll
+    for (unsigned w = 16u; w; w >>= 1)
+        max_abs = fmaxf(max_abs, __shfl_down_sync(0xffffffffu, max_abs, w));
+    if (lane == 0u)
+        warp_max[group] = max_abs;
+    __syncthreads();
+    if (group == 0u) {
+        max_abs = lane < 8u ? warp_max[lane] : 0.0f;
+#pragma unroll
+        for (unsigned w = 4u; w; w >>= 1)
+            max_abs = fmaxf(max_abs, __shfl_down_sync(0xffffffffu, max_abs, w));
+        if (lane == 0u) {
+            float scale = max_abs == 0.0f ? 1.0f : fmaxf(max_abs * (1.0f / 2688.0f), 1e-35f);
+            tensor[row] = scale;
+            warp_max[0] = 1.0f / scale;
+        }
+    }
+    __syncthreads();
+    const float inv = warp_max[0];
+    values += static_cast<size_t>(row) * (2048u / 8u);
+    scales += static_cast<size_t>(row) * (2048u / 16u);
+    for (unsigned base = 0u; base < 1024u; base += 256u) {
+        const unsigned i = base + t;
+        float2 v = make_float2(smem[2u * i] * inv, smem[2u * i + 1u] * inv);
+#pragma unroll
+        for (unsigned pass = 0u; pass < 2u; ++pass) {
+            float mx = fmaxf(fabsf(v.x), fabsf(v.y));
+#pragma unroll
+            for (unsigned w = 4u; w; w >>= 1)
+                mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, w, 8));
+            const unsigned char sb = __nv_fp8_e4m3(mx * (1.0f / 6.0f)).__x;
+            const float sf = positive_scale(sb);
+            const float ri = sf > 0.0f ? 1.0f / sf : 0.0f;
+            const unsigned a = __nv_cvt_float2_to_fp4x2(make_float2(v.x * ri, v.y * ri),
+                                                        __NV_E2M1, cudaRoundNearest);
+            if (pass == 0u) {
+                const __half2_raw dq = __nv_cvt_fp4x2_to_halfraw2(a, __NV_E2M1);
+                const float2 f = __half22float2(*reinterpret_cast<const __half2 *>(&dq));
+                v.x -= sf * f.x;
+                v.y -= sf * f.y;
+            }
+            const unsigned shift = (lane & 3u) * 8u;
+            unsigned p = a << shift;
+            p |= __shfl_xor_sync(0xffffffffu, p, 1, 4);
+            p |= __shfl_xor_sync(0xffffffffu, p, 2, 4);
+            if ((lane & 3u) == 0u)
+                values[pass * static_cast<size_t>(m) * (2048u / 8u) + (i >> 2)] = p;
+            if ((lane & 7u) == 0u)
+                scales[pass * static_cast<size_t>(m) * (2048u / 16u) + (i >> 3)] = sb;
+        }
+    }
 }
 
 // For PTX scale_vec::4X, lane group*4 supplies row group of each scale matrix.

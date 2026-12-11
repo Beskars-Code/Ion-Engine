@@ -143,6 +143,22 @@ fn text_readings(engine: &ServedStatus) -> Readings {
             format!("{:.1} tok/s", engine.last_decode_tok_s),
         ),
         ("Speculation depth", engine.speculation_depth.to_string()),
+        (
+            "DFlash2 drafter",
+            if engine.dflash_planned_device_bytes > 0 {
+                "Active".to_owned()
+            } else {
+                "Off".to_owned()
+            },
+        ),
+        (
+            "PLE preload",
+            if engine.preload_ple {
+                "On".to_owned()
+            } else {
+                "Off".to_owned()
+            },
+        ),
         ("Expert promotions", grouped(engine.expert_promotions)),
         (
             "Expert transfers",

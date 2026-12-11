@@ -48,11 +48,20 @@ pub fn run_server(
             .route("/v1/models/unload", post(media_handlers::unload_model))
             .route("/v1/status", get(media_handlers::status))
             .route("/v1/telemetry", get(media_handlers::telemetry))
-            .route("/v1/chat/completions", post(media_handlers::chat_completions))
+            .route(
+                "/v1/chat/completions",
+                post(media_handlers::chat_completions),
+            )
             .route("/v1/completions", post(media_handlers::completions))
-            .route("/v1/images/generations", post(media_handlers::image_generations))
+            .route(
+                "/v1/images/generations",
+                post(media_handlers::image_generations),
+            )
             .route("/v1/images/edits", post(media_handlers::image_edits))
-            .route("/v1/videos/generations", post(media_handlers::video_generations))
+            .route(
+                "/v1/videos/generations",
+                post(media_handlers::video_generations),
+            )
             .route("/v1/jobs/{id}", get(media_handlers::get_job))
             .route("/v1/jobs/{id}/events", get(media_handlers::job_events))
             .route("/v1/jobs/{id}/cancel", post(media_handlers::cancel_job))

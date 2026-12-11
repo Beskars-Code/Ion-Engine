@@ -205,8 +205,9 @@ pub trait LinearBackend {
         }
     }
 
-    /// Optional fused mixed-format pair projection sharing input `x` (e.g., FP8 HyperConn
-    /// `in_down` + BF16 `block_inject`). Returns `Ok(true)` if handled, `Ok(false)` to fall back.
+    /// Optional fused mixed-format pair projection sharing input `x` (e.g., NVFP4/FP8 HyperConn
+    /// `in_down` + BF16 `block_inject`), with optional fused `silu(y1) * silu_scale_y1` when
+    /// `silu_scale_y1 > 0.0`. Returns `Ok(true)` if handled, `Ok(false)` to fall back.
     ///
     /// # Safety
     /// Same lifetime and sizing requirements as `forward_pair`.
@@ -220,6 +221,7 @@ pub trait LinearBackend {
         _y2: DevicePtr,
         _x: DevicePtr,
         _tokens: usize,
+        _silu_scale_y1: f32,
     ) -> Result<bool> {
         Ok(false)
     }

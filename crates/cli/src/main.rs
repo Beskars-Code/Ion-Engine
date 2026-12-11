@@ -354,12 +354,7 @@ fn main() -> anyhow::Result<()> {
             models_dir,
             active,
             no_autostart,
-        } => commands::run_ui(
-            &url,
-            models_dir.as_deref(),
-            active.as_deref(),
-            no_autostart,
-        ),
+        } => commands::run_ui(&url, models_dir.as_deref(), active.as_deref(), no_autostart),
         Command::Chat {
             url,
             prompt,

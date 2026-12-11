@@ -4,6 +4,7 @@
 pub mod codec;
 pub mod factory;
 pub mod flux2;
+pub mod ideogram46;
 pub mod minimax_h3;
 pub mod qwen3_vl;
 pub mod qwen_image21;
@@ -293,7 +294,11 @@ pub fn resolve_registered_lora(
 pub fn validate_input_image_extents(images: &[ImageBuffer]) -> Result<()> {
     let mut total_pixels = 0u64;
     for img in images {
-        if img.width == 0 || img.height == 0 || img.width > MAX_INPUT_IMAGE_DIM || img.height > MAX_INPUT_IMAGE_DIM {
+        if img.width == 0
+            || img.height == 0
+            || img.width > MAX_INPUT_IMAGE_DIM
+            || img.height > MAX_INPUT_IMAGE_DIM
+        {
             return Err(EngineError::InvalidMediaRequest(format!(
                 "input image {}x{} exceeds maximum 1..={MAX_INPUT_IMAGE_DIM}",
                 img.width, img.height

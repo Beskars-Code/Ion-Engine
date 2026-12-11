@@ -201,6 +201,7 @@ pub struct OfficialPleLookup {
     pub(crate) ngram_size: usize,
     heads_per_ngram: usize,
     eos_token_id: u32,
+    preloaded: bool,
 }
 
 impl OfficialPleLookup {
@@ -294,7 +295,12 @@ impl OfficialPleLookup {
             ngram_size,
             heads_per_ngram,
             eos_token_id,
+            preloaded: false,
         }))
+    }
+
+    pub(crate) fn set_preloaded(&mut self, preloaded: bool) {
+        self.preloaded = preloaded;
     }
 
     pub fn embed_dim(&self) -> usize {
@@ -371,7 +377,9 @@ impl OfficialPleLookup {
             });
         }
         #[cfg(windows)]
-        ion_hal::prefetch_readonly_rows(&rows);
+        if !self.preloaded {
+            ion_hal::prefetch_readonly_rows(&rows);
+        }
 
         let first_byte = out_bf16_bytes.len();
         out_bf16_bytes.resize(first_byte + rows.len() * dst_row_bytes, 0);

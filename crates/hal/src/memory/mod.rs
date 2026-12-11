@@ -341,19 +341,37 @@ impl Region {
         bytes: usize,
         stream: &Stream,
     ) -> Result<()> {
-        self.check_bounds(0, bytes)?;
-        src.check_bounds(0, bytes)?;
+        // SAFETY: forwarded with zero offsets and identical lifetime contract.
+        unsafe { self.copy_range_from_region_async(0, src, 0, bytes, stream) }
+    }
+
+    /// Enqueues an asynchronous copy of `bytes` from `src[src_offset..]` into
+    /// `self[dst_offset..]` on `stream`, selecting HtoD, DtoH, or DtoD by residency.
+    ///
+    /// # Safety
+    /// Both `self` and `src` must remain live and unmodified in their copied ranges
+    /// until `stream` completes the transfer.
+    pub unsafe fn copy_range_from_region_async(
+        &self,
+        dst_offset: usize,
+        src: &Region,
+        src_offset: usize,
+        bytes: usize,
+        stream: &Stream,
+    ) -> Result<()> {
+        self.check_bounds(dst_offset, bytes)?;
+        src.check_bounds(src_offset, bytes)?;
         if bytes == 0 {
             return Ok(());
         }
         if let Some(src_host) = src.host_ptr
             && self.host_ptr.is_none()
         {
-            // SAFETY: `src` is page-locked pinned host memory and stays live until `stream` finishes.
+            // SAFETY: bounds checked above; `src` is pinned host memory live until `stream` finishes.
             return check("cuMemcpyHtoDAsync", unsafe {
                 driver::cuMemcpyHtoDAsync_v2(
-                    self.device_ptr.0,
-                    src_host.as_ptr().cast(),
+                    self.device_ptr.offset(dst_offset).0,
+                    src_host.as_ptr().add(src_offset).cast(),
                     bytes,
                     stream.as_raw(),
                 )
@@ -362,11 +380,11 @@ impl Region {
         if let Some(dst_host) = self.host_ptr
             && src.host_ptr.is_none()
         {
-            // SAFETY: `self` is page-locked pinned host memory and stays live until `stream` finishes.
+            // SAFETY: bounds checked above; `self` is pinned host memory live until `stream` finishes.
             return check("cuMemcpyDtoHAsync", unsafe {
                 driver::cuMemcpyDtoHAsync_v2(
-                    dst_host.as_ptr().cast(),
-                    src.device_ptr.0,
+                    dst_host.as_ptr().add(dst_offset).cast(),
+                    src.device_ptr.offset(src_offset).0,
                     bytes,
                     stream.as_raw(),
                 )
@@ -374,13 +392,30 @@ impl Region {
         }
         // SAFETY: both regions are device-accessible and bounds were checked above.
         unsafe {
-            self.device_ptr
-                .copy_from_device_async(src.device_ptr, bytes, stream)
+            self.device_ptr.offset(dst_offset).copy_from_device_async(
+                src.device_ptr.offset(src_offset),
+                bytes,
+                stream,
+            )
         }
     }
 
     /// Asynchronous zero-fill of the entire region on `stream`.
     pub fn zero_async(&self, stream: &Stream) -> Result<()> {
+        if self.bytes == 0 {
+            return Ok(());
+        }
+        if self.residency == Residency::PinnedHostMapped
+            && let Some(host_ptr) = self.host_ptr
+        {
+            // `cuMemsetD8Async` is not universally valid on DEVICEMAP pinned host allocations.
+            stream.synchronize()?;
+            // SAFETY: stream is idle and `self.alloc` keeps `host_ptr` valid for `self.bytes`.
+            unsafe {
+                std::ptr::write_bytes(host_ptr.as_ptr(), 0, self.bytes);
+            }
+            return Ok(());
+        }
         // SAFETY: `self.alloc` keeps the region live for `self.bytes`.
         unsafe { self.device_ptr.zero_async(self.bytes, stream) }
     }

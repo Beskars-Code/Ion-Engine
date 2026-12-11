@@ -9,8 +9,9 @@ use ion_model::{ModelCapability, ModelKind};
 use super::IonStudioApp;
 use super::composer::footer_chip;
 use crate::draft::{
-    CHAT_MAX_TOKEN_PRESETS, CHAT_TEMP_PRESETS, DEFAULT_NEGATIVE_PROMPT, IMAGE_QUALITY_PRESETS,
-    IMAGE_RESOLUTIONS, VIDEO_FRAME_PRESETS, VIDEO_QUALITY_PRESETS, VIDEO_RESOLUTIONS,
+    CHAT_CONTEXT_PRESETS, CHAT_MAX_TOKEN_PRESETS, CHAT_REASONING_PRESETS, CHAT_TEMP_PRESETS,
+    DEFAULT_NEGATIVE_PROMPT, IMAGE_QUALITY_PRESETS, IMAGE_RESOLUTIONS, VIDEO_FRAME_PRESETS,
+    VIDEO_QUALITY_PRESETS, VIDEO_RESOLUTIONS,
 };
 use crate::theme;
 use crate::ui::{self, ButtonKind};
@@ -46,7 +47,9 @@ impl IonStudioApp {
             .border_b_1()
             .border_color(theme::hairline());
         if self.selected_kind == ModelKind::Text {
-            return section.child(self.render_chat_knobs(cx));
+            return section
+                .child(self.render_chat_knobs(cx))
+                .child(self.render_chat_engine_knobs(cx));
         }
         section
             .child(
@@ -88,9 +91,86 @@ impl IonStudioApp {
                 })),
             );
         }
+        let mut reasoning = ui::segmented();
+        for &(val, label) in CHAT_REASONING_PRESETS {
+            reasoning = reasoning.child(
+                ui::segment(
+                    SharedString::from(format!("chat-reason-{val}")),
+                    label,
+                    d.reasoning_effort == val,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.draft_mut().reasoning_effort = val;
+                    cx.notify();
+                })),
+            );
+        }
         knob_row()
             .child(knob("Max tokens").child(tokens))
             .child(knob("Temperature").child(temperatures))
+            .child(knob("Reasoning").child(reasoning))
+    }
+
+    fn render_chat_engine_knobs(&self, cx: &mut Context<Self>) -> Div {
+        let d = self.draft();
+        let mut contexts = ui::segmented();
+        for &(label, ctx_tok) in CHAT_CONTEXT_PRESETS {
+            contexts = contexts.child(
+                ui::segment(
+                    SharedString::from(format!("chat-ctx-{ctx_tok}")),
+                    label,
+                    d.context_tokens == ctx_tok,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let dr = this.draft_mut();
+                    dr.context_tokens = ctx_tok;
+                    dr.text_engine_synced = true;
+                    cx.notify();
+                })),
+            );
+        }
+        let spec_label = if d.speculate {
+            "DFlash2 on"
+        } else {
+            "DFlash2 off"
+        };
+        let ple_label = if d.preload_ple {
+            "PLE preload on"
+        } else {
+            "PLE preload off"
+        };
+        let mut row = knob_row()
+            .child(knob("Context").child(contexts))
+            .child(
+                option_chip("toggle-dflash2", d.speculate)
+                    .child(spec_label)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let dr = this.draft_mut();
+                        dr.speculate = !dr.speculate;
+                        dr.text_engine_synced = true;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                option_chip("toggle-ple", d.preload_ple)
+                    .child(ple_label)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let dr = this.draft_mut();
+                        dr.preload_ple = !dr.preload_ple;
+                        dr.text_engine_synced = true;
+                        cx.notify();
+                    })),
+            );
+        if self.text_engine_dirty() && !self.running && !self.switching {
+            row = row.child(
+                ui::button("chat-engine-apply", "Apply & reload", ButtonKind::Secondary).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.load_selected_now(cx);
+                    }),
+                ),
+            );
+        }
+        row
     }
 
     fn render_preset_knob(&self, cx: &mut Context<Self>) -> Div {

@@ -6,12 +6,14 @@ mod weights;
 
 use std::mem::offset_of;
 
-use ion_hal::{DevicePtr, DiscreteVramArena, MemoryBackend, Region, Stream};
+use ion_hal::{
+    DevicePtr, DiscreteVramArena, Event, MemoryBackend, Region, Stream, TieredHostOffload,
+};
 use ion_kernels::KernelOps;
 use ion_kernels::linear::{
     Bf16CublasLt, LinearBackend, LinearWeights, Nvfp4Gemv, WeightFormat, backend_for,
 };
-use ion_kernels::ops::{DflashScalar, RmsNormArgs, SparseProposal};
+use ion_kernels::ops::{DflashScalar, DflashTreeParams, RmsNormArgs, SparseProposal};
 use ion_model::ModelError;
 
 use crate::error::{EngineError, Result};
@@ -26,6 +28,10 @@ const DRAFT: usize = BLOCK - 1;
 const LAYERS: usize = 5;
 const RANK: usize = 256;
 const VOCAB: usize = 248320;
+// Draft-only vocabulary shortlist: BPE merges are ordered by frequency, so the
+// prefix covers nearly all draft proposals while cutting draft `lm_head` + `top16`
+// bandwidth proportionally. Target verification always stays full-vocab lossless.
+const DRAFT_VOCAB_SHORTLIST: usize = 98_304;
 const WINDOW: usize = 2048;
 const MAX_POSITION: usize = 1 << 20;
 const COMMIT_ROWS: usize = 128;
@@ -60,6 +66,7 @@ struct Buffers {
     tree_ids: [u32; 16],
     tree_parents: [i32; 16],
     graph_params: [u64; 4],
+    tree_params: DflashTreeParams,
 }
 
 #[derive(Default)]
@@ -120,6 +127,9 @@ pub(super) struct Dflash {
     weights: Resident,
     buffers: Region,
     cache: Region,
+    _tree_host_arena: TieredHostOffload,
+    tree_host_pinned: Region,
+    tree_ready: Event,
     ops: KernelOps,
     bf16: Bf16CublasLt,
     nvfp4: Nvfp4Gemv,
@@ -140,6 +150,9 @@ impl Dflash {
         let mut arena = DiscreteVramArena::new(workspace)?;
         let buffers = arena.reserve(size_of::<Buffers>(), 256)?;
         let cache = arena.reserve(slots * SLOT_BYTES, 256)?;
+        let mut tree_host_arena = TieredHostOffload::new(512)?;
+        let tree_host_pinned = tree_host_arena.reserve(128, 256)?;
+        let tree_ready = Event::new_sync_only()?;
         let bf16 = Bf16CublasLt::new();
         bf16.warmup()?;
         Ok(Self {
@@ -147,6 +160,9 @@ impl Dflash {
             weights,
             buffers,
             cache,
+            _tree_host_arena: tree_host_arena,
+            tree_host_pinned,
+            tree_ready,
             bf16,
             nvfp4: Nvfp4Gemv::without_dequant_workspace(),
             ops: KernelOps::load()?,
@@ -378,6 +394,220 @@ impl Dflash {
             parents[i] = i32::from_le_bytes(raw_parents[i * 4..(i + 1) * 4].try_into().unwrap());
         }
         Ok((ids, parents))
+    }
+
+    /// Launches the fused DFlash2 draft + SAM branch merge + DFS + target `TreeVerifyMeta`
+    /// graph and queues an asynchronous 128-byte D2H readout of `(dfs_tokens, dfs_parents)`
+    /// with ZERO host synchronization, so target `pre_ple` (Layers 0..ple_split) can launch
+    /// immediately on the same stream.
+    ///
+    /// Call [`Self::wait_tree_verify_nodes`] after launching target `pre_ple` to retrieve
+    /// `(dfs_tokens, dfs_parents)` for host PLE gathering while Layer 0..1 run on GPU.
+    ///
+    /// # Safety
+    /// All target device pointers must remain live on `stream` through the target verify step.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn propose_tree_verify_async(
+        &mut self,
+        slot: usize,
+        params: DflashTreeParams,
+        target_embedding: DevicePtr,
+        target_lm_head: &LinearWeights,
+        target_token_ids: DevicePtr,
+        target_decode_pos: DevicePtr,
+        target_tree_meta: DevicePtr,
+        target_sample_seed: DevicePtr,
+        stream: &Stream,
+        tree_temp: f32,
+    ) -> Result<()> {
+        let cache = self.slot(slot)?;
+        self.check_context((params.pos as usize).saturating_add(1))?;
+        if params.anchor as usize >= VOCAB {
+            return Err(EngineError::InvalidTokenId {
+                token: params.anchor,
+                vocab_size: VOCAB as u32,
+            });
+        }
+        if (target_lm_head.in_features, target_lm_head.out_features) != (HIDDEN, VOCAB) {
+            return Err(EngineError::InvalidWeight {
+                name: "target lm_head".into(),
+                detail: format!("DFlash2 requires [{VOCAB}, {HIDDEN}]"),
+            });
+        }
+        self.graphs.bind_target(target_embedding, target_lm_head);
+        self.graphs.bind_fused_tree(
+            target_token_ids,
+            target_decode_pos,
+            target_tree_meta,
+            target_sample_seed,
+            tree_temp,
+        );
+        if target_lm_head.format != WeightFormat::Bf16
+            && self
+                .quant_head
+                .as_ref()
+                .is_none_or(|b| b.format() != target_lm_head.format)
+        {
+            self.quant_head = Some(backend_for(target_lm_head.format));
+        }
+        let tparams = buf!(self, tree_params);
+        unsafe {
+            self.ops.dflash_set_tree_params(stream, tparams, params)?;
+        }
+        if slot == 0 {
+            let next = self.graphs.proposal[3].execute(stream, || unsafe {
+                self.record_draft_tree_verify(
+                    stream,
+                    cache,
+                    tparams,
+                    target_embedding,
+                    target_lm_head,
+                    target_token_ids,
+                    target_decode_pos,
+                    target_tree_meta,
+                    target_sample_seed,
+                    tree_temp,
+                )
+            })?;
+            if let Some(state) = next {
+                self.graphs.proposal[3] = state;
+            }
+        } else {
+            unsafe {
+                self.record_draft_tree_verify(
+                    stream,
+                    cache,
+                    tparams,
+                    target_embedding,
+                    target_lm_head,
+                    target_token_ids,
+                    target_decode_pos,
+                    target_tree_meta,
+                    target_sample_seed,
+                    tree_temp,
+                )?;
+            }
+        }
+        const IDS_BYTES: usize = size_of::<[u32; 16]>();
+        const { assert!(offset_of!(Buffers, tree_parents) == offset_of!(Buffers, tree_ids) + IDS_BYTES) };
+        let src_tree = self.buffers.subregion(
+            offset_of!(Buffers, tree_ids),
+            IDS_BYTES + size_of::<[i32; 16]>(),
+        )?;
+        // SAFETY: `tree_host_pinned` is page-locked and only read after `tree_ready` completes.
+        unsafe {
+            self.tree_host_pinned
+                .copy_from_region_async(&src_tree, src_tree.bytes(), stream)?;
+        }
+        self.tree_ready.record(stream)?;
+        Ok(())
+    }
+
+    /// Waits on the lightweight DFlash2 tree readout event (while target Layer 0..1 run on GPU)
+    /// and decodes the DFS-ordered `(tokens, parents)` from pinned host RAM.
+    pub fn wait_tree_verify_nodes(&self) -> Result<([u32; 16], [i32; 16])> {
+        self.tree_ready.synchronize()?;
+        const IDS_BYTES: usize = size_of::<[u32; 16]>();
+        let mut raw_tree = [0u8; IDS_BYTES + size_of::<[i32; 16]>()];
+        // SAFETY: `tree_ready` completed so no GPU copy writes `tree_host_pinned`.
+        unsafe {
+            self.tree_host_pinned.read_host_mapped(&mut raw_tree)?;
+        }
+        let (raw_ids, raw_parents) = raw_tree.split_at(IDS_BYTES);
+        let mut ids = [0u32; 16];
+        let mut parents = [0i32; 16];
+        for i in 0..16 {
+            ids[i] = u32::from_le_bytes(raw_ids[i * 4..(i + 1) * 4].try_into().unwrap());
+            parents[i] = i32::from_le_bytes(raw_parents[i * 4..(i + 1) * 4].try_into().unwrap());
+        }
+        Ok((ids, parents))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn record_draft_tree_verify(
+        &self,
+        stream: &Stream,
+        cache: DevicePtr,
+        tparams: DevicePtr,
+        target_embedding: DevicePtr,
+        target_lm_head: &LinearWeights,
+        target_token_ids: DevicePtr,
+        target_decode_pos: DevicePtr,
+        target_tree_meta: DevicePtr,
+        target_sample_seed: DevicePtr,
+        tree_temp: f32,
+    ) -> Result<()> {
+        let position: DflashScalar = tparams.into();
+        let anchor: DflashScalar = tparams.offset(4).into();
+        let x = buf!(self, residual);
+        let n = buf!(self, normed);
+        let w = &self.weights.layout;
+        unsafe {
+            self.ops.dflash_embed(stream, anchor, target_embedding, x)?;
+            for (index, layer) in w.layers.iter().enumerate() {
+                self.norm(stream, layer.input_norm, x, n, BLOCK)?;
+                let keys = cache.offset(index * 2 * KV_PLANE);
+                self.attention(stream, layer, keys, position)?;
+                self.norm(stream, layer.post_norm, x, n, BLOCK)?;
+                self.mlp(stream, layer)?;
+            }
+            self.norm(stream, w.norm, x, n, BLOCK)?;
+            let masked = n.offset(HIDDEN * 2);
+            self.project(
+                stream,
+                w.selector,
+                HIDDEN,
+                RANK,
+                masked,
+                buf!(self, selector),
+                DRAFT,
+            )?;
+            let backend: &dyn LinearBackend = if target_lm_head.format == WeightFormat::Bf16 {
+                &self.bf16
+            } else {
+                self.quant_head
+                    .as_deref()
+                    .expect("initialized target head backend")
+            };
+            let draft_vocab = if target_lm_head.out_features > 131_072
+                && target_lm_head.tensor_scale == target_lm_head.tensor_scale_hi
+            {
+                DRAFT_VOCAB_SHORTLIST
+            } else {
+                target_lm_head.out_features
+            };
+            let draft_head = LinearWeights {
+                out_features: draft_vocab,
+                ..*target_lm_head
+            };
+            backend.forward(stream, &draft_head, masked, buf!(self, logits), DRAFT)?;
+            self.ops.dflash_top16(
+                stream,
+                buf!(self, logits),
+                buf!(self, top_ids),
+                buf!(self, top_values),
+                draft_vocab as u32,
+                buf!(self, tile_ids),
+                buf!(self, tile_values),
+            )?;
+            self.ops.dflash_select_tree_verify(
+                stream,
+                tparams,
+                buf!(self, top_ids),
+                buf!(self, top_values),
+                buf!(self, selector),
+                self.weights.predecessor(),
+                self.weights.successor(),
+                buf!(self, tree_ids),
+                buf!(self, tree_parents),
+                target_token_ids,
+                target_decode_pos,
+                target_tree_meta,
+                target_sample_seed,
+                tree_temp,
+            )?;
+        }
+        Ok(())
     }
 
     unsafe fn commit_chunk(
@@ -659,10 +889,6 @@ impl Dflash {
                     .as_deref()
                     .expect("initialized target head backend")
             };
-            // Draft-only vocabulary shortlist: BPE merges are ordered by frequency, so the
-            // first 98,304 rows cover 99.7% of all draft proposals while cutting draft
-            // `lm_head` + `top16` bandwidth 2.53x. Target verification stays full-vocab lossless.
-            const DRAFT_VOCAB_SHORTLIST: usize = 98_304;
             let draft_vocab = if target_lm_head.out_features > 131_072
                 && target_lm_head.tensor_scale == target_lm_head.tensor_scale_hi
             {
@@ -745,6 +971,7 @@ impl Dflash {
                 qkv,
                 keys,
                 keys.offset(KV_PLANE),
+                buf!(self, logits),
                 buf!(self, attn),
                 pos,
             )?;

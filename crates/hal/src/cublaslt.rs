@@ -295,7 +295,17 @@ impl CublasLt {
         }
         #[cfg(not(ion_cublaslt))]
         {
-            let _ = (stream, w_fp8, x_fp8, y_bf16, ldy, a_scale_dev, b_scale_dev, alpha, beta);
+            let _ = (
+                stream,
+                w_fp8,
+                x_fp8,
+                y_bf16,
+                ldy,
+                a_scale_dev,
+                b_scale_dev,
+                alpha,
+                beta,
+            );
             Ok(false)
         }
     }
@@ -337,7 +347,8 @@ impl MatmulPlan {
         let desc = MatmulDesc::new_tn()?;
         let a_layout = MatrixLayout::bf16_col(in_features as u64, out_features as u64)?;
         let b_layout = MatrixLayout::bf16_col(in_features as u64, tokens as u64)?;
-        let c_layout = MatrixLayout::bf16_col_strided(out_features as u64, tokens as u64, ldy as i64)?;
+        let c_layout =
+            MatrixLayout::bf16_col_strided(out_features as u64, tokens as u64, ldy as i64)?;
         let pref = MatmulPreference::new(workspace_bytes)?;
 
         let mut heuristic = cublaslt::cublasLtMatmulHeuristicResult_t::default();
@@ -450,11 +461,13 @@ impl Fp8MatmulPlan {
 
     fn update_scales(&mut self, a_scale_dev: DevicePtr, b_scale_dev: DevicePtr) -> Result<()> {
         if self.a_scale != a_scale_dev.0 {
-            self.desc.set_scale_ptr(cublaslt::CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, a_scale_dev)?;
+            self.desc
+                .set_scale_ptr(cublaslt::CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, a_scale_dev)?;
             self.a_scale = a_scale_dev.0;
         }
         if self.b_scale != b_scale_dev.0 {
-            self.desc.set_scale_ptr(cublaslt::CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, b_scale_dev)?;
+            self.desc
+                .set_scale_ptr(cublaslt::CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, b_scale_dev)?;
             self.b_scale = b_scale_dev.0;
         }
         Ok(())

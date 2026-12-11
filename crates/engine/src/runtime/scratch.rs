@@ -7,7 +7,7 @@ use crate::error::Result;
 use crate::plan::KvPrecision;
 
 const ALIGN: usize = 256;
-pub const QSA_DECODE_SPLITS: usize = 8;
+pub const QSA_DECODE_SPLITS: usize = 16;
 pub const QSA_INDEX_CHUNK: usize = 32;
 pub const QSA_STAGE_ROWS: usize = 16;
 pub const LM_ARGMAX_BLOCKS: usize = 128;
@@ -296,6 +296,7 @@ pub struct ForwardScratch {
     pub lm_argmax_idx: Region,
     pub sample_probs: Region,
     pub sampled_token: Region,
+    pub sample_seed: Region,
 
     // M5 speculative MTP + unified GPU PLE gather
     pub mtp_combined: Region,
@@ -392,6 +393,7 @@ impl ForwardScratch {
             t * d.max_topk_experts * 4, // 61: moe_tile_lens
             4,                          // 62: moe_tile_count
             size_of::<ion_kernels::ops::TreeVerifyMeta>(), // 63: tree_meta
+            8,                          // 64: sample_seed
         ];
         let capacity: usize = sizes
             .iter()
@@ -461,6 +463,7 @@ impl ForwardScratch {
             lm_argmax_idx: take(sizes[40])?,
             sample_probs: take(sizes[41])?,
             sampled_token: take(sizes[42])?,
+            sample_seed: take(sizes[64])?,
             mtp_combined: take(sizes[43])?,
             mtp_hidden: take(sizes[44])?,
             mtp_normed: take(sizes[45])?,

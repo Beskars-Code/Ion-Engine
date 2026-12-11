@@ -15,8 +15,8 @@ use ion_kernels::ops::{AttentionMaskMode, Conv3dArgs, DenseSdpaArgs};
 use ion_model::{QwenImage21VaeConfig, WeightIndex};
 
 use crate::error::{EngineError, Result};
-use crate::media::{ImageBuffer, check_cancelled};
 use crate::media::streaming::{GpuBuffer, bf16_bytes_to_f32, f32_to_bf16_bytes};
+use crate::media::{ImageBuffer, check_cancelled};
 
 const VAE_RMS_EPS: f32 = 1e-12;
 const VAE_TILE_LATENT: usize = 48; // 768x768 px baseline tile (~2.3 GiB)
@@ -256,7 +256,20 @@ impl QwenImage21Vae {
         let mut cur_w = w;
 
         // encoder.conv1: 4 -> base_dim (96)
-        x = self.conv2d(ops, linear, stream, &x, "encoder.conv1", ch, self.cfg.base_dim, cur_h, cur_w, 3, 1, 1)?;
+        x = self.conv2d(
+            ops,
+            linear,
+            stream,
+            &x,
+            "encoder.conv1",
+            ch,
+            self.cfg.base_dim,
+            cur_h,
+            cur_w,
+            3,
+            1,
+            1,
+        )?;
         ch = self.cfg.base_dim;
 
         // encoder.downsamples.{0..4} (`is_residual = true`: `QwenImage21ResidualDownBlock`
@@ -293,15 +306,59 @@ impl QwenImage21Vae {
         }
 
         // encoder.middle.{0,1,2}
-        x = self.resblock(ops, linear, stream, &x, "encoder.middle.0", ch, ch, cur_h, cur_w)?;
-        x = self.mid_attention(ops, linear, stream, &x, "encoder.middle.1", ch, cur_h, cur_w)?;
-        x = self.resblock(ops, linear, stream, &x, "encoder.middle.2", ch, ch, cur_h, cur_w)?;
+        x = self.resblock(
+            ops,
+            linear,
+            stream,
+            &x,
+            "encoder.middle.0",
+            ch,
+            ch,
+            cur_h,
+            cur_w,
+        )?;
+        x = self.mid_attention(
+            ops,
+            linear,
+            stream,
+            &x,
+            "encoder.middle.1",
+            ch,
+            cur_h,
+            cur_w,
+        )?;
+        x = self.resblock(
+            ops,
+            linear,
+            stream,
+            &x,
+            "encoder.middle.2",
+            ch,
+            ch,
+            cur_h,
+            cur_w,
+        )?;
 
         // encoder.head -> conv1 (`2 * z_dim`)
         x = self.rmsnorm_silu(ops, stream, &x, "encoder.head.0.gamma", ch, cur_h, cur_w)?;
         let z2 = self.cfg.z_dim * 2;
-        x = self.conv2d(ops, linear, stream, &x, "encoder.head.2", ch, z2, cur_h, cur_w, 3, 1, 1)?;
-        x = self.conv2d(ops, linear, stream, &x, "conv1", z2, z2, cur_h, cur_w, 1, 1, 0)?;
+        x = self.conv2d(
+            ops,
+            linear,
+            stream,
+            &x,
+            "encoder.head.2",
+            ch,
+            z2,
+            cur_h,
+            cur_w,
+            3,
+            1,
+            1,
+        )?;
+        x = self.conv2d(
+            ops, linear, stream, &x, "conv1", z2, z2, cur_h, cur_w, 1, 1, 0,
+        )?;
 
         stream.synchronize()?;
         let moments = x.read_f32(z2 * cur_h * cur_w)?;
@@ -428,7 +485,9 @@ impl QwenImage21Vae {
         }
         let mut cur_h = lh;
         let mut cur_w = lw;
-        self.scratch.borrow_mut().write_slot_f32(0, &unnorm, stream)?;
+        self.scratch
+            .borrow_mut()
+            .write_slot_f32(0, &unnorm, stream)?;
 
         // conv2 (post_quant_conv) + decoder.conv1 (64 -> 1152)
         self.conv2d_slot(
@@ -464,9 +523,44 @@ impl QwenImage21Vae {
         )?;
 
         // decoder.middle.{0,1,2}
-        let mut cur = self.resblock_slot(ops, linear, stream, 0, 1, 2, "decoder.middle.0", ch, ch, cur_h, cur_w)?;
-        self.mid_attention_slot(ops, linear, stream, cur, 0, 1, "decoder.middle.1", ch, cur_h, cur_w)?;
-        cur = self.resblock_slot(ops, linear, stream, cur, 0, 1, "decoder.middle.2", ch, ch, cur_h, cur_w)?;
+        let mut cur = self.resblock_slot(
+            ops,
+            linear,
+            stream,
+            0,
+            1,
+            2,
+            "decoder.middle.0",
+            ch,
+            ch,
+            cur_h,
+            cur_w,
+        )?;
+        self.mid_attention_slot(
+            ops,
+            linear,
+            stream,
+            cur,
+            0,
+            1,
+            "decoder.middle.1",
+            ch,
+            cur_h,
+            cur_w,
+        )?;
+        cur = self.resblock_slot(
+            ops,
+            linear,
+            stream,
+            cur,
+            0,
+            1,
+            "decoder.middle.2",
+            ch,
+            ch,
+            cur_h,
+            cur_w,
+        )?;
 
         // decoder.upsamples.{0..4} (`is_residual = true`: 4 ResBlocks each + 2x nearest
         // upsample + GPU `QwenImage21DupUp3D` outer skip on stages 0..3 with `first_chunk = true`).
@@ -499,7 +593,9 @@ impl QwenImage21Vae {
                     2 => (0, 1),
                     _ => (1, 2),
                 };
-                cur = self.resblock_slot(ops, linear, stream, cur, tmp_a, tmp_b, &p, in_c, out_ch, cur_h, cur_w)?;
+                cur = self.resblock_slot(
+                    ops, linear, stream, cur, tmp_a, tmp_b, &p, in_c, out_ch, cur_h, cur_w,
+                )?;
             }
             ch = out_ch;
             if up_flag {
@@ -532,7 +628,9 @@ impl QwenImage21Vae {
                     )?;
                 }
                 let rs = format!("decoder.upsamples.{stage}.upsamples.3.resample.1");
-                self.conv2d_slot(ops, linear, stream, up_slot, out_slot, &rs, ch, ch, nh, nw, 3, 1, 1)?;
+                self.conv2d_slot(
+                    ops, linear, stream, up_slot, out_slot, &rs, ch, ch, nh, nw, 3, 1, 1,
+                )?;
                 cur_h = nh;
                 cur_w = nw;
 
@@ -554,7 +652,13 @@ impl QwenImage21Vae {
                         factor_t,
                         2,
                     )?;
-                    ops.scale_add_f32(stream, skip_ptr, out_ptr, 1.0, (out_ch * cur_h * cur_w) as u64)?;
+                    ops.scale_add_f32(
+                        stream,
+                        skip_ptr,
+                        out_ptr,
+                        1.0,
+                        (out_ch * cur_h * cur_w) as u64,
+                    )?;
                 }
                 cur = out_slot;
             }
@@ -566,7 +670,17 @@ impl QwenImage21Vae {
             1 => (0, 2),
             _ => (0, 1),
         };
-        self.rmsnorm_slot(ops, stream, cur, norm_slot, "decoder.head.0.gamma", ch, cur_h, cur_w, true)?;
+        self.rmsnorm_slot(
+            ops,
+            stream,
+            cur,
+            norm_slot,
+            "decoder.head.0.gamma",
+            ch,
+            cur_h,
+            cur_w,
+            true,
+        )?;
         self.conv2d_slot(
             ops,
             linear,
@@ -606,15 +720,77 @@ impl QwenImage21Vae {
         h: usize,
         w: usize,
     ) -> Result<usize> {
-        self.rmsnorm_slot(ops, stream, in_slot, tmp_a, &format!("{prefix}.residual.0.gamma"), cin, h, w, true)?;
-        self.conv2d_slot(ops, linear, stream, tmp_a, tmp_b, &format!("{prefix}.residual.2"), cin, cout, h, w, 3, 1, 1)?;
-        self.rmsnorm_slot(ops, stream, tmp_b, tmp_a, &format!("{prefix}.residual.3.gamma"), cout, h, w, true)?;
-        self.conv2d_slot(ops, linear, stream, tmp_a, tmp_b, &format!("{prefix}.residual.6"), cout, cout, h, w, 3, 1, 1)?;
+        self.rmsnorm_slot(
+            ops,
+            stream,
+            in_slot,
+            tmp_a,
+            &format!("{prefix}.residual.0.gamma"),
+            cin,
+            h,
+            w,
+            true,
+        )?;
+        self.conv2d_slot(
+            ops,
+            linear,
+            stream,
+            tmp_a,
+            tmp_b,
+            &format!("{prefix}.residual.2"),
+            cin,
+            cout,
+            h,
+            w,
+            3,
+            1,
+            1,
+        )?;
+        self.rmsnorm_slot(
+            ops,
+            stream,
+            tmp_b,
+            tmp_a,
+            &format!("{prefix}.residual.3.gamma"),
+            cout,
+            h,
+            w,
+            true,
+        )?;
+        self.conv2d_slot(
+            ops,
+            linear,
+            stream,
+            tmp_a,
+            tmp_b,
+            &format!("{prefix}.residual.6"),
+            cout,
+            cout,
+            h,
+            w,
+            3,
+            1,
+            1,
+        )?;
 
         let skip_key = format!("{prefix}.shortcut.weight");
         let elems = (cout * h * w) as u64;
         if self.weights.contains(&skip_key) {
-            self.conv2d_slot(ops, linear, stream, in_slot, tmp_a, &format!("{prefix}.shortcut"), cin, cout, h, w, 1, 1, 0)?;
+            self.conv2d_slot(
+                ops,
+                linear,
+                stream,
+                in_slot,
+                tmp_a,
+                &format!("{prefix}.shortcut"),
+                cin,
+                cout,
+                h,
+                w,
+                1,
+                1,
+                0,
+            )?;
             let (skip_ptr, out_ptr) = {
                 let sc = self.scratch.borrow();
                 (sc.slot_ptr(tmp_a), sc.slot_ptr(tmp_b))
@@ -649,8 +825,32 @@ impl QwenImage21Vae {
         w: usize,
     ) -> Result<()> {
         let hw = h * w;
-        self.rmsnorm_slot(ops, stream, cur_slot, tmp_a, &format!("{prefix}.norm.gamma"), ch, h, w, false)?;
-        self.conv2d_slot(ops, linear, stream, tmp_a, tmp_b, &format!("{prefix}.to_qkv"), ch, ch * 3, h, w, 1, 1, 0)?;
+        self.rmsnorm_slot(
+            ops,
+            stream,
+            cur_slot,
+            tmp_a,
+            &format!("{prefix}.norm.gamma"),
+            ch,
+            h,
+            w,
+            false,
+        )?;
+        self.conv2d_slot(
+            ops,
+            linear,
+            stream,
+            tmp_a,
+            tmp_b,
+            &format!("{prefix}.to_qkv"),
+            ch,
+            ch * 3,
+            h,
+            w,
+            1,
+            1,
+            0,
+        )?;
 
         if ch % 8 == 0 && (64..=8192).contains(&hw) {
             // Tensor-Core cuBLASLt BF16 single-head attention (`O = softmax(Q @ K^T / sqrt(ch)) @ V`).
@@ -695,7 +895,9 @@ impl QwenImage21Vae {
                 linear
                     .cublas()
                     .gemm_bf16_tn(stream, ch, hw, hw, vt_bf16, scores_bf16, out_bf16)?;
-                ops.bf16_hwc_to_chw_f32(stream, out_bf16, attn_ptr, ch as u32, hw as u32, 0, hw as u32)?;
+                ops.bf16_hwc_to_chw_f32(
+                    stream, out_bf16, attn_ptr, ch as u32, hw as u32, 0, hw as u32,
+                )?;
             }
         } else if ch <= 1280 {
             let (qkv_ptr, attn_ptr) = {
@@ -714,7 +916,21 @@ impl QwenImage21Vae {
                 .borrow_mut()
                 .write_slot_f32(tmp_a, &attn_out_host, stream)?;
         }
-        self.conv2d_slot(ops, linear, stream, tmp_a, tmp_b, &format!("{prefix}.proj"), ch, ch, h, w, 1, 1, 0)?;
+        self.conv2d_slot(
+            ops,
+            linear,
+            stream,
+            tmp_a,
+            tmp_b,
+            &format!("{prefix}.proj"),
+            ch,
+            ch,
+            h,
+            w,
+            1,
+            1,
+            0,
+        )?;
         let (proj_ptr, cur_ptr) = {
             let sc = self.scratch.borrow();
             (sc.slot_ptr(tmp_b), sc.slot_ptr(cur_slot))
@@ -781,7 +997,9 @@ impl QwenImage21Vae {
             let out = sc.ensure_slot(out_slot, cout * h * w * 4, stream)?;
             (sc.slot_ptr(in_slot), out)
         };
-        self.conv2d_into(ops, linear, stream, x_ptr, out_ptr, prefix, cin, cout, h, w, k, stride, pad)
+        self.conv2d_into(
+            ops, linear, stream, x_ptr, out_ptr, prefix, cin, cout, h, w, k, stride, pad,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -797,20 +1015,75 @@ impl QwenImage21Vae {
         h: usize,
         w: usize,
     ) -> Result<GpuBuffer> {
-        let h1 = self.rmsnorm_silu(ops, stream, x, &format!("{prefix}.residual.0.gamma"), cin, h, w)?;
-        let h2 = self.conv2d(ops, linear, stream, &h1, &format!("{prefix}.residual.2"), cin, cout, h, w, 3, 1, 1)?;
+        let h1 = self.rmsnorm_silu(
+            ops,
+            stream,
+            x,
+            &format!("{prefix}.residual.0.gamma"),
+            cin,
+            h,
+            w,
+        )?;
+        let h2 = self.conv2d(
+            ops,
+            linear,
+            stream,
+            &h1,
+            &format!("{prefix}.residual.2"),
+            cin,
+            cout,
+            h,
+            w,
+            3,
+            1,
+            1,
+        )?;
         stream.synchronize()?;
         drop(h1);
-        let h3 = self.rmsnorm_silu(ops, stream, &h2, &format!("{prefix}.residual.3.gamma"), cout, h, w)?;
+        let h3 = self.rmsnorm_silu(
+            ops,
+            stream,
+            &h2,
+            &format!("{prefix}.residual.3.gamma"),
+            cout,
+            h,
+            w,
+        )?;
         stream.synchronize()?;
         drop(h2);
-        let out = self.conv2d(ops, linear, stream, &h3, &format!("{prefix}.residual.6"), cout, cout, h, w, 3, 1, 1)?;
+        let out = self.conv2d(
+            ops,
+            linear,
+            stream,
+            &h3,
+            &format!("{prefix}.residual.6"),
+            cout,
+            cout,
+            h,
+            w,
+            3,
+            1,
+            1,
+        )?;
         stream.synchronize()?;
         drop(h3);
 
         let skip_key = format!("{prefix}.shortcut.weight");
         let skip = if self.weights.contains(&skip_key) {
-            self.conv2d(ops, linear, stream, x, &format!("{prefix}.shortcut"), cin, cout, h, w, 1, 1, 0)?
+            self.conv2d(
+                ops,
+                linear,
+                stream,
+                x,
+                &format!("{prefix}.shortcut"),
+                cin,
+                cout,
+                h,
+                w,
+                1,
+                1,
+                0,
+            )?
         } else {
             return add_f32_buffers(ops, stream, &out, x, cout * h * w);
         };
@@ -832,8 +1105,30 @@ impl QwenImage21Vae {
         w: usize,
     ) -> Result<GpuBuffer> {
         let hw = h * w;
-        let normed = self.rmsnorm_raw(ops, stream, x, &format!("{prefix}.norm.gamma"), ch, h, w, false)?;
-        let qkv = self.conv2d(ops, linear, stream, &normed, &format!("{prefix}.to_qkv"), ch, ch * 3, h, w, 1, 1, 0)?;
+        let normed = self.rmsnorm_raw(
+            ops,
+            stream,
+            x,
+            &format!("{prefix}.norm.gamma"),
+            ch,
+            h,
+            w,
+            false,
+        )?;
+        let qkv = self.conv2d(
+            ops,
+            linear,
+            stream,
+            &normed,
+            &format!("{prefix}.to_qkv"),
+            ch,
+            ch * 3,
+            h,
+            w,
+            1,
+            1,
+            0,
+        )?;
         stream.synchronize()?;
         drop(normed);
 
@@ -851,7 +1146,20 @@ impl QwenImage21Vae {
         };
         stream.synchronize()?;
         drop(qkv);
-        let proj = self.conv2d(ops, linear, stream, &attn_gpu, &format!("{prefix}.proj"), ch, ch, h, w, 1, 1, 0)?;
+        let proj = self.conv2d(
+            ops,
+            linear,
+            stream,
+            &attn_gpu,
+            &format!("{prefix}.proj"),
+            ch,
+            ch,
+            h,
+            w,
+            1,
+            1,
+            0,
+        )?;
         stream.synchronize()?;
         drop(attn_gpu);
         add_f32_buffers(ops, stream, &proj, x, ch * hw)
@@ -961,10 +1269,12 @@ impl QwenImage21Vae {
                 name: format!("{prefix}.weight"),
                 detail: "VAE conv2d input dim overflow".into(),
             })?;
-        let expected_w = cout.checked_mul(k_dim).ok_or_else(|| EngineError::InvalidWeight {
-            name: format!("{prefix}.weight"),
-            detail: "VAE conv2d weight size overflow".into(),
-        })?;
+        let expected_w = cout
+            .checked_mul(k_dim)
+            .ok_or_else(|| EngineError::InvalidWeight {
+                name: format!("{prefix}.weight"),
+                detail: "VAE conv2d weight size overflow".into(),
+            })?;
         let bias = self.get_optional_f32_tensor(&format!("{prefix}.bias"), cout)?;
         let hw = h * w;
 

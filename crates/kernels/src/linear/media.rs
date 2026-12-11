@@ -8,7 +8,9 @@
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
-use ion_hal::{CublasLt, DevicePtr, DiscreteVramArena, LaunchConfig, MemoryBackend, Module, Region, Stream};
+use ion_hal::{
+    CublasLt, DevicePtr, DiscreteVramArena, LaunchConfig, MemoryBackend, Module, Region, Stream,
+};
 
 use crate::error::{KernelError, Result};
 use crate::images;
@@ -252,12 +254,28 @@ impl MediaLinearRunner {
             if let Some(branch) = &svd_branch {
                 // Sfumato SVDQuant branch consumes the SmoothQuant-scaled input `x_eff`.
                 unsafe {
-                    self.apply_lora(stream, branch, x_eff, y_slice, n, w.in_features, w.out_features)?;
+                    self.apply_lora(
+                        stream,
+                        branch,
+                        x_eff,
+                        y_slice,
+                        n,
+                        w.in_features,
+                        w.out_features,
+                    )?;
                 }
             }
             for lora in loras {
                 unsafe {
-                    self.apply_lora(stream, lora, x_slice, y_slice, n, w.in_features, w.out_features)?;
+                    self.apply_lora(
+                        stream,
+                        lora,
+                        x_slice,
+                        y_slice,
+                        n,
+                        w.in_features,
+                        w.out_features,
+                    )?;
                 }
             }
             if w.bias_bf16.is_some() || w.bias_f32.is_some() {
@@ -365,7 +383,14 @@ impl MediaLinearRunner {
             let x_slice = x.offset(t0 * in_row_bytes);
             let n_elems = (n as u64) * (in_f as u64);
             unsafe {
-                ops.quantize_bf16_to_fp8_e4m3(stream, x_slice, x_fp8, amax_dev, b_scale_dev, n_elems)?;
+                ops.quantize_bf16_to_fp8_e4m3(
+                    stream,
+                    x_slice,
+                    x_fp8,
+                    amax_dev,
+                    b_scale_dev,
+                    n_elems,
+                )?;
             }
             for i in 0..3 {
                 let w = weights[i];
@@ -480,7 +505,11 @@ impl MediaLinearRunner {
         let x_scales = base.offset(code_bytes);
         let x_row_scales = base.offset(code_bytes + scale_bytes);
 
-        let pack_fn = module.function(if use_1pass { c"ion_pack_a4" } else { c"ion_pack_a4r" })?;
+        let pack_fn = module.function(if use_1pass {
+            c"ion_pack_a4"
+        } else {
+            c"ion_pack_a4r"
+        })?;
         let (mut x_p, mut xc_p, mut xs_p, mut xt_p) = (x.0, x_codes.0, x_scales.0, x_row_scales.0);
         let (mut m_u32, mut k_u32) = (tokens as u32, w.in_features as u32);
         let mut pack_params = [

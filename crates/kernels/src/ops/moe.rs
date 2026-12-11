@@ -525,7 +525,28 @@ impl KernelOps {
         stream: &Stream,
         args: MoeBuildTilesArgs,
     ) -> Result<()> {
-        let func = self.moe.function(c"ion_moe_build_expert_tiles")?;
+        unsafe { self.launch_build_expert_tiles(stream, c"ion_moe_build_expert_tiles", args) }
+    }
+
+    /// Builds compacted per-expert tiles (`len <= 16`) for M=16 speculative tree verification.
+    ///
+    /// # Safety
+    /// Same buffer contracts as `moe_build_expert_tiles`.
+    pub unsafe fn moe_build_expert_tiles_m16(
+        &self,
+        stream: &Stream,
+        args: MoeBuildTilesArgs,
+    ) -> Result<()> {
+        unsafe { self.launch_build_expert_tiles(stream, c"ion_moe_build_expert_tiles_m16", args) }
+    }
+
+    unsafe fn launch_build_expert_tiles(
+        &self,
+        stream: &Stream,
+        name: &std::ffi::CStr,
+        args: MoeBuildTilesArgs,
+    ) -> Result<()> {
+        let func = self.moe.function(name)?;
         let (mut ids, mut routes, mut exps, mut starts, mut lens, mut count, mut exp_counts) = (
             args.topk_ids.0,
             args.sorted_routes.0,

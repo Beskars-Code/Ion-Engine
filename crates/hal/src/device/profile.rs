@@ -48,6 +48,8 @@ pub struct DeviceProfile {
     pub sm: SmVersion,
     pub sm_count: u32,
     pub vram_bytes: u64,
+    /// Free VRAM reported by `cuMemGetInfo_v2` at probe time (`None` if unavailable).
+    pub free_vram_bytes: Option<u64>,
     pub memory: MemoryKind,
     pub l2_cache_bytes: u64,
     pub max_shared_mem_per_block_bytes: u64,
@@ -94,6 +96,7 @@ impl DeviceProfile {
             .into_owned();
 
         let integrated = attribute(attr::INTEGRATED, "cuDeviceGetAttribute(INTEGRATED)")?;
+        let free_vram_bytes = context.memory_info().ok().map(|(free, _)| free as u64);
         Ok(Self {
             ordinal,
             name,
@@ -109,6 +112,7 @@ impl DeviceProfile {
             },
             sm_count: attribute(attr::MULTIPROCESSOR_COUNT, "cuDeviceGetAttribute(SM_COUNT)")?,
             vram_bytes: vram_bytes as u64,
+            free_vram_bytes,
             memory: if integrated == 1 {
                 MemoryKind::UnifiedCoherent
             } else {

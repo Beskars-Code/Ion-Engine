@@ -218,4 +218,46 @@ impl Qwen4Runtime {
         }
         Ok(())
     }
+
+    /// Runs a forward pass over `tokens` on slot 0 (with DFlash2 enabled so
+    /// `df.taps` is populated at layers 20, 24, 28, 32, and 36) and invokes
+    /// `sink` after each chunk with `(taps_bf16_bytes, final_norm_bf16_bytes)`.
+    pub fn forward_capture_dflash_taps(
+        &mut self,
+        tokens: &[u32],
+        mut sink: impl FnMut(&[u8], &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        if self.dflash.is_none() {
+            return Err(EngineError::InvalidWeight {
+                name: "DFlash2 target".to_owned(),
+                detail: "enable_dflash must be called before forward_capture_dflash_taps"
+                    .to_owned(),
+            });
+        }
+        self.validate_input_tokens_slot(0, tokens)?;
+        let h_bytes = self.config.hidden_size as usize * 2;
+        for chunk in tokens.chunks(self.scratch.max_tokens) {
+            self.forward_chunk_slot(0, chunk, None, None)?;
+            let t = chunk.len();
+            let tap_bytes = t * TAP_ROW_BYTES;
+            let fn_bytes = t * h_bytes;
+            let mut tap_buf = vec![0u8; tap_bytes];
+            let mut fn_buf = vec![0u8; fn_bytes];
+            if let Some(df) = &self.dflash {
+                df.taps
+                    .subregion(0, tap_bytes)?
+                    .read_to_host_on_stream(&mut tap_buf, &self.stream)?;
+            }
+            self.scratch
+                .final_norm
+                .subregion(0, fn_bytes)?
+                .read_to_host_on_stream(&mut fn_buf, &self.stream)?;
+            self.stream.synchronize()?;
+            sink(&tap_buf, &fn_buf)?;
+        }
+        Ok(())
+    }
 }

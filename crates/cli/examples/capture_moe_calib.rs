@@ -20,6 +20,9 @@ struct Args {
     max_tokens: usize,
     #[arg(long, default_value_t = 512)]
     max_passage_tokens: usize,
+    /// Optional output path to save `[hidden]` FP32 `final_norm` channel RMS for `lm_head` quantization.
+    #[arg(long)]
+    lm_head_rms: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -122,6 +125,8 @@ fn main() -> Result<()> {
 
     let t0 = Instant::now();
     let mut cursor = 0usize;
+    let mut fn_sq_sum = vec![0.0f64; hidden];
+    let mut fn_tokens = 0usize;
     for (ci, ids) in chunks.iter().enumerate() {
         runtime.reset()?;
         let base_tok = cursor;
@@ -129,6 +134,18 @@ fn main() -> Result<()> {
         let mut io_err: Option<std::io::Error> = None;
         runtime.forward_capture_moe_inputs(ids, |layer_idx, x_raw, ids_raw, w_raw| {
             if io_err.is_some() {
+                return Ok(());
+            }
+            if layer_idx == num_layers {
+                let sub_tok = x_raw.len() / (hidden * 2);
+                fn_tokens += sub_tok;
+                for row in x_raw.chunks_exact(hidden * 2) {
+                    for (j, pair) in row.chunks_exact(2).enumerate() {
+                        let bits = u32::from(u16::from_le_bytes([pair[0], pair[1]])) << 16;
+                        let v = f64::from(f32::from_bits(bits));
+                        fn_sq_sum[j] += v * v;
+                    }
+                }
                 return Ok(());
             }
             let sub_tok = x_raw.len() / (hidden * 2);
@@ -169,6 +186,21 @@ fn main() -> Result<()> {
         }
     }
     file.flush()?;
+    if let Some(rms_path) = &args.lm_head_rms {
+        let denom = (fn_tokens.max(1)) as f64;
+        let mut out_bytes = Vec::with_capacity(hidden * 4);
+        for &s in &fn_sq_sum {
+            let rms = (s / denom).sqrt() as f32;
+            out_bytes.extend_from_slice(&rms.to_le_bytes());
+        }
+        std::fs::write(rms_path, &out_bytes)
+            .with_context(|| format!("write {}", rms_path.display()))?;
+        eprintln!(
+            "Saved {} ({} tokens final_norm RMS)",
+            rms_path.display(),
+            fn_tokens
+        );
+    }
     eprintln!(
         "Saved {} ({:.2} GiB) in {:.1}s",
         args.output.display(),

@@ -64,9 +64,8 @@ pub fn load_image_file(path: &Path) -> Result<ImageBuffer> {
 
 /// Encodes an RGBA8 [`ImageBuffer`] as PNG bytes.
 pub fn encode_png_bytes(img: &ImageBuffer) -> Result<Vec<u8>> {
-    let rgba = RgbaImage::from_raw(img.width, img.height, img.rgba.clone()).ok_or_else(|| {
-        EngineError::InvalidMediaRequest("invalid RGBA buffer dimensions".into())
-    })?;
+    let rgba = RgbaImage::from_raw(img.width, img.height, img.rgba.clone())
+        .ok_or_else(|| EngineError::InvalidMediaRequest("invalid RGBA buffer dimensions".into()))?;
     let mut buf = Cursor::new(Vec::new());
     rgba.write_to(&mut buf, ImageFormat::Png)
         .map_err(|e| EngineError::InvalidMediaRequest(format!("PNG encode failed: {e}")))?;
@@ -88,9 +87,8 @@ pub fn resize_image(img: &ImageBuffer, target_w: u32, target_h: u32) -> Result<I
     if img.width == target_w && img.height == target_h {
         return Ok(img.clone());
     }
-    let rgba = RgbaImage::from_raw(img.width, img.height, img.rgba.clone()).ok_or_else(|| {
-        EngineError::InvalidMediaRequest("invalid RGBA buffer dimensions".into())
-    })?;
+    let rgba = RgbaImage::from_raw(img.width, img.height, img.rgba.clone())
+        .ok_or_else(|| EngineError::InvalidMediaRequest("invalid RGBA buffer dimensions".into()))?;
     let resized = image::imageops::resize(
         &rgba,
         target_w,
@@ -144,7 +142,9 @@ pub fn save_wav_file(audio: &AudioBuffer, path: &Path) -> Result<()> {
 /// Never silently writes AVI bytes into an `.mp4` path.
 pub fn save_video_output(video: &VideoOutput, path: &Path) -> Result<()> {
     if video.frames.is_empty() {
-        return Err(EngineError::InvalidMediaRequest("video has 0 frames".into()));
+        return Err(EngineError::InvalidMediaRequest(
+            "video has 0 frames".into(),
+        ));
     }
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -233,7 +233,9 @@ pub fn remux_avi_to_mp4(dst: &Path, avi_bytes: &[u8], wav_bytes: Option<&[u8]>) 
     if let Some(wav) = &tmp_wav {
         cmd.arg("-i").arg(&wav.0);
     }
-    cmd.args(["-c:v", "libx264", "-crf", "16", "-preset", "medium", "-pix_fmt", "yuv420p"]);
+    cmd.args([
+        "-c:v", "libx264", "-crf", "16", "-preset", "medium", "-pix_fmt", "yuv420p",
+    ]);
     if tmp_wav.is_some() {
         cmd.args(["-c:a", "aac", "-b:a", "192k", "-shortest"]);
     }
@@ -291,9 +293,8 @@ pub fn encode_mjpeg_avi(video: &VideoOutput) -> Result<Vec<u8>> {
 }
 
 fn encode_jpeg_bytes(img: &ImageBuffer) -> Result<Vec<u8>> {
-    let rgba = RgbaImage::from_raw(img.width, img.height, img.rgba.clone()).ok_or_else(|| {
-        EngineError::InvalidMediaRequest("invalid frame RGBA buffer".into())
-    })?;
+    let rgba = RgbaImage::from_raw(img.width, img.height, img.rgba.clone())
+        .ok_or_else(|| EngineError::InvalidMediaRequest("invalid frame RGBA buffer".into()))?;
     let rgb = image::DynamicImage::ImageRgba8(rgba).to_rgb8();
     let mut out = Vec::new();
     let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 95);

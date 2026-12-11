@@ -272,6 +272,108 @@ pub fn flux2_empirical_mu(image_seq_len: usize, num_steps: usize) -> f32 {
     (a * (num_steps as f64) + b) as f32
 }
 
+/// Resolution-aware logit-normal schedule for `Ideogram-4.6-dev` (`V4_6_TURBO_12`:
+/// `mu = 1.25, std = 2.25, alpha = 0.25`).
+///
+/// Returns `steps + 1` time points advancing monotonically from `t_min` (pure noise, near 0)
+/// to `t_max` (clean image, near 1), matching `LogitNormalSchedule` in `ideogram4/scheduler.py`.
+pub fn build_ideogram46_schedule(
+    steps: usize,
+    height: usize,
+    width: usize,
+    mu: f32,
+    std: f32,
+    alpha: f32,
+) -> Vec<f32> {
+    let n = steps.max(1);
+    let num_pixels = (height.max(1) as f64) * (width.max(1) as f64);
+    let known_pixels = 512.0 * 512.0;
+    let mean = (mu as f64) + (alpha as f64) * (num_pixels / known_pixels).ln();
+    let std64 = std as f64;
+    let t_min = 1.0 / (1.0 + (0.5 * 18.0f64).exp());
+    let t_max = 1.0 / (1.0 + (0.5 * -15.0f64).exp());
+
+    let eval_u = |u: f64| -> f32 {
+        let t_val = if u <= 0.0 {
+            1.0
+        } else if u >= 1.0 {
+            0.0
+        } else {
+            let z = acklam_ndtri(u);
+            let y = mean + std64 * z;
+            // `1 - sigmoid(y) = 1 / (1 + exp(y))`
+            if y >= 0.0 {
+                let ey = (-y).exp();
+                ey / (1.0 + ey)
+            } else {
+                1.0 / (1.0 + y.exp())
+            }
+        };
+        t_val.clamp(t_min, t_max) as f32
+    };
+
+    // Official loop iterates `i` from `n - 1` down to `0` stepping from `u_{i+1}` to `u_i`,
+    // so chronological times are `eval(u_n), eval(u_{n-1}), ..., eval(u_0)`.
+    let mut times = Vec::with_capacity(n + 1);
+    for k in 0..=n {
+        let u = ((n - k) as f64) / (n as f64);
+        times.push(eval_u(u));
+    }
+    times
+}
+
+/// Inverse standard normal CDF (`torch.special.ndtri`), Acklam rational approximation
+/// with max relative error `< 1.15e-9` across `(0, 1)`.
+#[allow(clippy::excessive_precision)]
+fn acklam_ndtri(p: f64) -> f64 {
+    const A: [f64; 6] = [
+        -3.969683028665376e+01,
+        2.209460984245205e+02,
+        -2.759285104469687e+02,
+        1.383577518672690e+02,
+        -3.066479806614716e+01,
+        2.506628277459239e+00,
+    ];
+    const B: [f64; 5] = [
+        -5.447609879822406e+01,
+        1.615858368580409e+02,
+        -1.556989798598866e+02,
+        6.680131188771972e+01,
+        -1.328068155288572e+01,
+    ];
+    const C: [f64; 6] = [
+        -7.784894002430293e-03,
+        -3.223964580411365e-01,
+        -2.400758277161838e+00,
+        -2.549732539343734e+00,
+        4.374664141464968e+00,
+        2.938163982698783e+00,
+    ];
+    const D: [f64; 4] = [
+        7.784695709041462e-03,
+        3.224671290700398e-01,
+        2.445134137142996e+00,
+        3.754408661907416e+00,
+    ];
+    const P_LOW: f64 = 0.02425;
+    const P_HIGH: f64 = 1.0 - P_LOW;
+
+    if p < P_LOW {
+        let q = (-2.0 * p.ln()).sqrt();
+        (((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
+            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
+    } else if p <= P_HIGH {
+        let q = p - 0.5;
+        let r = q * q;
+        (((((A[0] * r + A[1]) * r + A[2]) * r + A[3]) * r + A[4]) * r + A[5]) * q
+            / (((((B[0] * r + B[1]) * r + B[2]) * r + B[3]) * r + B[4]) * r + 1.0)
+    } else {
+        let q = (-2.0 * (1.0 - p).ln()).sqrt();
+        -(((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
+            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
+    }
+}
+
 /// Official norm-rescaled True CFG across latent channels per token:
 /// `comb = v_neg + guidance * (v_pos - v_neg)`, then `comb * (norm(v_pos) / norm(comb))`.
 /// Prevents CFG velocity blow-up on high-frequency anatomy borders (toes, fingers, hair).

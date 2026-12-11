@@ -1,3 +1,4 @@
+#include "w3_hadamard.cuh"
 #include "w3_palette.cuh"
 #include <cuda_bf16.h>
 #include <cuda_fp4.h>
@@ -139,7 +140,7 @@ extern "C" __global__ void w2_down16(ARGS) {
 }
 
 static __device__ __forceinline__ float wns_gate_dot(const unsigned *bank, unsigned s, unsigned row,
-                                                     const __nv_bfloat16 *x) {
+                                                     const __nv_bfloat16 *x, float bank_scale) {
     const unsigned lane = threadIdx.x & 31u, grp = (row & 7u) * 4u, rt = row >> 4;
     const bool is_w3 = rt < s * 4u;
     const unsigned *wb = is_w3 ? bank : (bank + s * 12800u);
@@ -175,7 +176,7 @@ static __device__ __forceinline__ float wns_gate_dot(const unsigned *bank, unsig
             partial = fmaf(f.x, v.x, partial);
             partial = fmaf(f.y, v.y, partial);
         }
-        sum = fmaf(partial, positive_scale(flag & 127u) * (1.f / 512.f), sum);
+        sum = fmaf(partial, positive_scale(flag & 127u) * bank_scale, sum);
     }
 #pragma unroll
     for (int off = 16; off; off /= 2)
@@ -184,7 +185,7 @@ static __device__ __forceinline__ float wns_gate_dot(const unsigned *bank, unsig
 }
 
 static __device__ __forceinline__ float wns_down_dot(const unsigned *bank, unsigned s, unsigned row,
-                                                     const __nv_bfloat16 *x) {
+                                                     const __nv_bfloat16 *x, float bank_scale) {
     const unsigned lane = threadIdx.x & 31u, grp = (row & 7u) * 4u, rt = row >> 4;
     const unsigned *w3_b = bank;
     const auto *sc3 = reinterpret_cast<const unsigned char *>(w3_b + s * 12288u);
@@ -222,7 +223,7 @@ static __device__ __forceinline__ float wns_down_dot(const unsigned *bank, unsig
             partial = fmaf(f.x, v.x, partial);
             partial = fmaf(f.y, v.y, partial);
         }
-        sum = fmaf(partial, positive_scale(flag & 127u) * (1.f / 512.f), sum);
+        sum = fmaf(partial, positive_scale(flag & 127u) * bank_scale, sum);
     }
 #pragma unroll
     for (int off = 16; off; off /= 2)
@@ -239,7 +240,8 @@ extern "C" __global__ void wns_gate16(const unsigned long long *experts,
     const auto *bank = reinterpret_cast<const unsigned *>(experts[exp]);
     const unsigned side_u32 = 69632u + s * 4096u;
     x += (route / 8) * 2048;
-    float g = wns_gate_dot(bank, s, row, x), u = wns_gate_dot(bank + side_u32, s, row, x);
+    float g = wns_gate_dot(bank, s, row, x, 1.f / 512.f),
+          u = wns_gate_dot(bank + side_u32, s, row, x, 1.f / 512.f);
     if ((threadIdx.x & 31u) == 0u) {
         g = __bfloat162float(__float2bfloat16_rn(g));
         u = __bfloat162float(__float2bfloat16_rn(u));
@@ -254,7 +256,72 @@ extern "C" __global__ void wns_down16(const unsigned long long *experts,
     const unsigned exp = ids[route];
     const unsigned s = splits[exp];
     const auto *bank = reinterpret_cast<const unsigned *>(experts[exp]);
-    const float sum = wns_down_dot(bank, s, row, x + route * 512);
+    const float sum = wns_down_dot(bank, s, row, x + route * 512, 1.f / 512.f);
+    if ((threadIdx.x & 31u) == 0u)
+        out[route * 2048 + row] = __float2bfloat16_rn(sum);
+}
+
+// Stage B v3 (`version = 5`, `ION_W2_W3_NEURON_SPLIT_V3`) BF16 fallback kernels (`M < 8`).
+// Grid: (rows, 1, 1), Block: (256, 1, 1). Writes orthogonal Q_in * x to `y`.
+extern "C" __global__ void ion_hadamard_2048_bf16(const __nv_bfloat16 *__restrict__ x,
+                                                  __nv_bfloat16 *__restrict__ y) {
+    __shared__ float smem[2048];
+    const unsigned row = blockIdx.x, t = threadIdx.x;
+    (void)ion_hadamard_2048_to_smem(x + static_cast<size_t>(row) * 2048u, smem);
+    __nv_bfloat162 *dst = reinterpret_cast<__nv_bfloat162 *>(y + static_cast<size_t>(row) * 2048u);
+#pragma unroll
+    for (unsigned k = 0u; k < 4u; ++k) {
+        const unsigned i = k * 256u + t;
+        dst[i] = __float22bfloat162_rn(make_float2(smem[2u * i], smem[2u * i + 1u]));
+    }
+}
+
+// In-place chunk-local orthogonal Q_64 on `[rows, 512]` BF16 (0 SMEM, 0 CTA barriers).
+// Grid: (rows, 1, 1), Block: (256, 1, 1).
+extern "C" __global__ void ion_hadamard_64_bf16(__nv_bfloat16 *__restrict__ x) {
+    const unsigned row = blockIdx.x, t = threadIdx.x, lane = t & 31u;
+    __nv_bfloat162 *p = reinterpret_cast<__nv_bfloat162 *>(x + static_cast<size_t>(row) * 512u);
+    float2 v = __bfloat1622float2(p[t]);
+    ion_hadamard_64_warp(v, lane);
+    p[t] = __float22bfloat162_rn(v);
+}
+
+extern "C" __global__ void wns_v3_gate16(const unsigned long long *experts,
+                                         const unsigned char *splits,
+                                         const float *bank_scales,
+                                         const unsigned *ids,
+                                         const __nv_bfloat16 *x_rot,
+                                         __nv_bfloat16 *out) {
+    const unsigned route = blockIdx.y, row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    const unsigned exp = ids[route];
+    const unsigned s_gate = splits[2u * exp];
+    const unsigned s_up = splits[2u * exp + 1u];
+    const float sc_gate = bank_scales[2u * exp];
+    const float sc_up = bank_scales[2u * exp + 1u];
+    const auto *bank = reinterpret_cast<const unsigned *>(experts[exp]);
+    const unsigned up_u32 = 69632u + s_gate * 4096u;
+    x_rot += (route / 8) * 2048;
+    float g = wns_gate_dot(bank, s_gate, row, x_rot, sc_gate),
+          u = wns_gate_dot(bank + up_u32, s_up, row, x_rot, sc_up);
+    if ((threadIdx.x & 31u) == 0u) {
+        g = __bfloat162float(__float2bfloat16_rn(g));
+        u = __bfloat162float(__float2bfloat16_rn(u));
+        out[route * 512 + row] = __float2bfloat16_rn((g / (1.f + expf(-g))) * u);
+    }
+}
+
+extern "C" __global__ void wns_v3_down16(const unsigned long long *experts,
+                                         const unsigned char *splits,
+                                         const float *bank_scales,
+                                         const unsigned *ids,
+                                         const __nv_bfloat16 *x_rot,
+                                         __nv_bfloat16 *out) {
+    const unsigned route = blockIdx.y, row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    const unsigned exp = ids[route];
+    const unsigned s_dn = splits[exp];
+    const float sc_dn = bank_scales[exp];
+    const auto *bank = reinterpret_cast<const unsigned *>(experts[exp]);
+    const float sum = wns_down_dot(bank, s_dn, row, x_rot + route * 512, sc_dn);
     if ((threadIdx.x & 31u) == 0u)
         out[route * 2048 + row] = __float2bfloat16_rn(sum);
 }

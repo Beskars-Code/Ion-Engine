@@ -1,6 +1,7 @@
 // Core BF16 elementwise, normalization, HyperConnections, and activation kernels (M0).
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <math.h>
 #include <stdint.h>
@@ -644,6 +645,111 @@ extern "C" __global__ void ion_hc_norm2048(
     reinterpret_cast<uint4*>(output + offset)[lane] = ov;
 }
 
+// Vectorized 4-branch, 2048-hidden gated residual inject (`uint4` loads/stores, single `expf`/CTA).
+// Grid: [tokens, 4, 1], Block: [256, 1, 1].
+extern "C" __global__ void ion_hc_inject2048(
+    __nv_bfloat16* __restrict__ stream,
+    const __nv_bfloat16* __restrict__ y,
+    const __nv_bfloat16* __restrict__ inject_logits
+) {
+    const unsigned lane = threadIdx.x;
+    const unsigned t = blockIdx.x;
+    const unsigned branch = blockIdx.y;
+    __shared__ float s_beta;
+    if (lane == 0u) {
+        s_beta = 2.0f * sigmoid_f32(
+            __bfloat162float(inject_logits[static_cast<size_t>(t) * 4u + branch]) * 0.25f
+        );
+    }
+    __syncthreads();
+    const float beta = s_beta;
+    const size_t stream_off = (static_cast<size_t>(t) * 4u + branch) * 2048u;
+    const uint4 sv = reinterpret_cast<const uint4*>(stream + stream_off)[lane];
+    const uint4 yv = reinterpret_cast<const uint4*>(y + static_cast<size_t>(t) * 2048u)[lane];
+    const __nv_bfloat162* sp = reinterpret_cast<const __nv_bfloat162*>(&sv);
+    const __nv_bfloat162* yp = reinterpret_cast<const __nv_bfloat162*>(&yv);
+    uint4 ov;
+    __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(&ov);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float2 sf = __bfloat1622float2(sp[j]);
+        const float2 yf = __bfloat1622float2(yp[j]);
+        op[j] = __floats2bfloat162_rn(sf.x + beta * yf.x, sf.y + beta * yf.y);
+    }
+    reinterpret_cast<uint4*>(stream + stream_off)[lane] = ov;
+}
+
+// Fused HyperConn residual inject + next sub-layer grouped RMSNorm (`branches == 4, hidden == 2048`):
+// updates `stream` in-place and produces BF16-parity RMSNormed `output` in a single pass.
+// Grid: [tokens, 4, 1], Block: [256, 1, 1].
+extern "C" __global__ void ion_hc_inject_norm2048(
+    __nv_bfloat16* __restrict__ stream,
+    const __nv_bfloat16* __restrict__ y,
+    const __nv_bfloat16* __restrict__ inject_logits,
+    const __nv_bfloat16* __restrict__ weights,
+    __nv_bfloat16* __restrict__ output,
+    float eps
+) {
+    const unsigned lane = threadIdx.x;
+    const unsigned t = blockIdx.x;
+    const unsigned branch = blockIdx.y;
+    __shared__ float warp_sums[8];
+    __shared__ float s_beta;
+    if (lane == 0u) {
+        s_beta = 2.0f * sigmoid_f32(
+            __bfloat162float(inject_logits[static_cast<size_t>(t) * 4u + branch]) * 0.25f
+        );
+    }
+    __syncthreads();
+    const float beta = s_beta;
+    const size_t stream_off = (static_cast<size_t>(t) * 4u + branch) * 2048u;
+    const uint4 sv = reinterpret_cast<const uint4*>(stream + stream_off)[lane];
+    const uint4 yv = reinterpret_cast<const uint4*>(y + static_cast<size_t>(t) * 2048u)[lane];
+    const __nv_bfloat162* sp = reinterpret_cast<const __nv_bfloat162*>(&sv);
+    const __nv_bfloat162* yp = reinterpret_cast<const __nv_bfloat162*>(&yv);
+    uint4 updated;
+    __nv_bfloat162* up = reinterpret_cast<__nv_bfloat162*>(&updated);
+    float2 v[4];
+    float sum = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float2 sf = __bfloat1622float2(sp[j]);
+        const float2 yf = __bfloat1622float2(yp[j]);
+        up[j] = __floats2bfloat162_rn(sf.x + beta * yf.x, sf.y + beta * yf.y);
+        v[j] = __bfloat1622float2(up[j]);
+        sum = fmaf(v[j].x, v[j].x, fmaf(v[j].y, v[j].y, sum));
+    }
+    reinterpret_cast<uint4*>(stream + stream_off)[lane] = updated;
+
+    #pragma unroll
+    for (int stride = 16; stride > 0; stride >>= 1) {
+        sum += __shfl_xor_sync(0xffffffffu, sum, stride);
+    }
+    if ((lane & 31u) == 0u) warp_sums[lane >> 5] = sum;
+    __syncthreads();
+    if (lane < 32u) {
+        float total = (lane < 8u) ? warp_sums[lane] : 0.0f;
+        #pragma unroll
+        for (int stride = 4; stride > 0; stride >>= 1) {
+            total += __shfl_down_sync(0xffffffffu, total, stride);
+        }
+        if (lane == 0u) warp_sums[0] = rsqrtf(total * (1.0f / 2048.0f) + eps);
+    }
+    __syncthreads();
+
+    const float inv_rms = warp_sums[0];
+    const uint4 wv = reinterpret_cast<const uint4*>(weights + static_cast<size_t>(branch) * 2048u)[lane];
+    const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&wv);
+    uint4 ov;
+    __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(&ov);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float2 wf = __bfloat1622float2(wp[j]);
+        op[j] = __floats2bfloat162_rn(v[j].x * inv_rms * wf.x, v[j].y * inv_rms * wf.y);
+    }
+    reinterpret_cast<uint4*>(output + stream_off)[lane] = ov;
+}
+
 // Compute all four branch gates for 16 hidden features and eight tokens per `blockIdx.y` tile.
 // Grid: [128, rows / 8, 1] (`rows` = 8 or 16). Four warps independently multiply a (16,256)
 // weight tile by eight rank-256 inputs. The branch mix consumes their BF16-rounded outputs in shared memory.
@@ -674,7 +780,7 @@ extern "C" __global__ void ion_hc_upmix8(
             : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
             : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
     }
-    __shared__ __nv_bfloat16 gates[4][16][8];
+    __shared__ __nv_bfloat16 gates[4][16][10];
     gates[branch][group][2u * pair] = __float2bfloat16(d0);
     gates[branch][group][2u * pair + 1u] = __float2bfloat16(d1);
     gates[branch][group + 8u][2u * pair] = __float2bfloat16(d2);
@@ -733,7 +839,7 @@ extern "C" __global__ void ion_hc_upmix16(
             : "+f"(e0), "+f"(e1), "+f"(e2), "+f"(e3)
             : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0_hi), "r"(b1_hi));
     }
-    __shared__ __nv_bfloat16 gates[4][16][16];
+    __shared__ __nv_bfloat16 gates[4][16][18];
     gates[branch][group][2u * pair] = __float2bfloat16(d0);
     gates[branch][group][2u * pair + 1u] = __float2bfloat16(d1);
     gates[branch][group + 8u][2u * pair] = __float2bfloat16(d2);
@@ -766,11 +872,19 @@ extern "C" __global__ void ion_hc_upmix16(
 }
 
 static __device__ __forceinline__ unsigned hc_fp8_pair(unsigned fp8) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(
+        static_cast<__nv_fp8x2_storage_t>(fp8 & 0xFFFFu), __NV_E4M3);
+    const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&h));
+    const __nv_bfloat162 pair = __floats2bfloat162_rn(f.x, f.y);
+    return *reinterpret_cast<const unsigned*>(&pair);
+#else
     __nv_fp8_e4m3 v0, v1;
     v0.__x = static_cast<uint8_t>(fp8);
     v1.__x = static_cast<uint8_t>(fp8 >> 8);
     const __nv_bfloat162 pair = __floats2bfloat162_rn(static_cast<float>(v0), static_cast<float>(v1));
     return *reinterpret_cast<const unsigned*>(&pair);
+#endif
 }
 
 // Single-wave FP8 Block-128 HyperConnections branch-gate projection + residual mix (`M = 16`):
@@ -839,7 +953,7 @@ extern "C" __global__ void ion_hc_upmix16_fp8(
         e2 = fmaf(te2, sc, e2);
         e3 = fmaf(te3, sc, e3);
     }
-    __shared__ __nv_bfloat16 gates[4][16][16];
+    __shared__ __nv_bfloat16 gates[4][16][18];
     gates[branch][group][2u * pair] = __float2bfloat16(d0);
     gates[branch][group][2u * pair + 1u] = __float2bfloat16(d1);
     gates[branch][group + 8u][2u * pair] = __float2bfloat16(d2);
@@ -929,7 +1043,7 @@ extern "C" __global__ void ion_hc_upmix8_fp8(
         d2 = fmaf(td2, sc, d2);
         d3 = fmaf(td3, sc, d3);
     }
-    __shared__ __nv_bfloat16 gates[4][16][8];
+    __shared__ __nv_bfloat16 gates[4][16][10];
     gates[branch][group][2u * pair] = __float2bfloat16(d0);
     gates[branch][group][2u * pair + 1u] = __float2bfloat16(d1);
     gates[branch][group + 8u][2u * pair] = __float2bfloat16(d2);

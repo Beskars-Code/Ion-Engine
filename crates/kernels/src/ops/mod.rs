@@ -11,10 +11,10 @@ mod sample;
 mod speculative;
 mod vision;
 mod w3;
-pub use w3::w3_workspace_bytes;
+pub use w3::{W3CompactTiles, w3_workspace_bytes};
 
 pub use deltanet::{GdnCommitLayer, GdnConvArgs, GdnDecodeArgs, GdnRecurrenceArgs};
-pub use dflash::DflashScalar;
+pub use dflash::{DflashScalar, DflashTreeParams};
 pub use diffusion::{
     AdalnGateAddArgs, AdalnModulateArgs, AttentionMaskMode, DenseSdpaArgs, LayerNormArgs,
     RopeTableArgs,
@@ -42,9 +42,9 @@ pub use vision::{Conv1dArgs, Conv3dArgs, GroupNorm3dArgs};
 
 use std::sync::Mutex;
 
-use ion_hal::{DevicePtr, DiscreteVramArena, MemoryBackend, Module, Region, Stream};
 use crate::error::Result;
 use crate::images;
+use ion_hal::{DevicePtr, DiscreteVramArena, MemoryBackend, Module, Region, Stream};
 
 /// Reusable scratch buffers for Blackwell/Ada FP8 SageAttention (`head_dim = 128`).
 pub(crate) struct SageScratch {
@@ -66,12 +66,7 @@ impl SageScratch {
         let k_scales_bytes = kv_tiles_total.saturating_mul(4).next_multiple_of(256);
         let k_mean_bytes = kv_heads.saturating_mul(128 * 4).next_multiple_of(256);
         let v_amax_bytes = kv_heads.saturating_mul(128 * 4).next_multiple_of(256);
-        let total = k_fp8_bytes
-            + v_fp8_bytes
-            + k_scales_bytes
-            + k_mean_bytes
-            + v_amax_bytes
-            + 4096;
+        let total = k_fp8_bytes + v_fp8_bytes + k_scales_bytes + k_mean_bytes + v_amax_bytes + 4096;
         let mut arena = DiscreteVramArena::new(total)?;
         let k_fp8 = arena.reserve(k_fp8_bytes, 256)?;
         let v_fp8_t = arena.reserve(v_fp8_bytes, 256)?;
@@ -91,8 +86,7 @@ impl SageScratch {
     }
 
     pub(crate) fn fits(&self, kv_heads: usize, num_tiles: usize) -> bool {
-        self.cap_heads >= kv_heads
-            && self.cap_kv_tiles_total >= kv_heads.saturating_mul(num_tiles)
+        self.cap_heads >= kv_heads && self.cap_kv_tiles_total >= kv_heads.saturating_mul(num_tiles)
     }
 
     pub(crate) fn ptrs(&self) -> (DevicePtr, DevicePtr, DevicePtr, DevicePtr, DevicePtr) {

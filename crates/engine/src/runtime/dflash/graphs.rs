@@ -53,10 +53,20 @@ struct TargetBinding {
     scale_bits: [u32; 2],
 }
 
+#[derive(PartialEq, Eq)]
+struct FusedTreeBinding {
+    token_ids: DevicePtr,
+    decode_pos: DevicePtr,
+    tree_meta: DevicePtr,
+    sample_seed: DevicePtr,
+    tree_temp_bits: u32,
+}
+
 #[derive(Default)]
 pub(super) struct Graphs {
     target: Option<TargetBinding>,
-    pub proposal: [GraphState; 3],
+    fused_tree: Option<FusedTreeBinding>,
+    pub proposal: [GraphState; 4],
     pub commit: [GraphState; BLOCK],
 }
 
@@ -73,6 +83,27 @@ impl Graphs {
         if self.target.as_ref() != Some(&binding) {
             self.proposal = Default::default();
             self.target = Some(binding);
+        }
+    }
+
+    pub fn bind_fused_tree(
+        &mut self,
+        token_ids: DevicePtr,
+        decode_pos: DevicePtr,
+        tree_meta: DevicePtr,
+        sample_seed: DevicePtr,
+        tree_temp: f32,
+    ) {
+        let binding = FusedTreeBinding {
+            token_ids,
+            decode_pos,
+            tree_meta,
+            sample_seed,
+            tree_temp_bits: tree_temp.to_bits(),
+        };
+        if self.fused_tree.as_ref() != Some(&binding) {
+            self.proposal[3] = GraphState::Cold;
+            self.fused_tree = Some(binding);
         }
     }
 }

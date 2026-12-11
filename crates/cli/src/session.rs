@@ -8,7 +8,7 @@ use ion_engine::{
 };
 use ion_hal::{Context, DeviceProfile, Stream, host_memory_bytes};
 use ion_kernels::autotune::{AutotuneCache, AutotuneEntry, ProblemKey, tune_bf16_gemv};
-use ion_model::{FfnSpec, Model, ModelDir};
+use ion_model::{FfnSpec, Model, ModelConfig, ModelDir};
 
 use crate::RuntimeArgs;
 
@@ -22,6 +22,7 @@ pub struct Session {
     draft: Option<DraftCheckpoint>,
     routing_policy: RoutingPolicy,
     acceptance_policy: AcceptancePolicy,
+    ple_preloaded: bool,
 }
 
 enum DraftCheckpoint {
@@ -54,6 +55,51 @@ impl DraftCheckpoint {
             Self::Auxiliary(spec.to_owned())
         })
     }
+}
+
+fn discover_sibling_dflash(spec: &str, config: &ModelConfig) -> Option<String> {
+    if config.hidden_size != 2048
+        || config.vocab_size != 248320
+        || config.layers.len() != 40
+        || config.hyper_branches != 4
+    {
+        return None;
+    }
+    let dir = ModelDir::resolve(spec).ok()?;
+    let parent = dir.root().parent()?;
+    let mut candidates: Vec<(bool, String, std::path::PathBuf)> = Vec::new();
+    for entry in std::fs::read_dir(parent).ok()?.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if !lower.starts_with("draft-") || !lower.contains("dflash") {
+            continue;
+        }
+        let Ok(d_dir) = ModelDir::resolve(&path.to_string_lossy()) else {
+            continue;
+        };
+        let Ok(cfg) = d_dir.read_config() else {
+            continue;
+        };
+        let is_dflash = cfg["architectures"].as_array().is_some_and(|names| {
+            names
+                .iter()
+                .any(|n| n.as_str() == Some("DFlash2DraftModel"))
+        });
+        if is_dflash {
+            candidates.push((lower.contains("nvfp4"), lower, path));
+        }
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    candidates
+        .into_iter()
+        .next()
+        .map(|(_, _, p)| p.to_string_lossy().into_owned())
 }
 
 impl Session {
@@ -111,6 +157,7 @@ impl Session {
         runtime.configure_autotune(&self.device, autotune);
         runtime.set_routing_policy(self.routing_policy);
         runtime.set_acceptance_policy(self.acceptance_policy);
+        runtime.set_ple_preloaded(self.ple_preloaded);
         let strategy = if let Some(draft) = auxiliary {
             strategy_for_with_draft(&self.plan, runtime, Some(draft))
         } else {
@@ -204,11 +251,13 @@ impl Session {
                     bytes += data.len() as u64;
                 }
             }
-            eprintln!(
-                "PLE preloaded      {:.2} GiB in {:.2} s",
-                bytes as f64 / 1073741824.0,
-                start.elapsed().as_secs_f64()
-            );
+            if bytes > 0 {
+                eprintln!(
+                    "PLE preloaded      {:.2} GiB in {:.2} s",
+                    bytes as f64 / 1073741824.0,
+                    start.elapsed().as_secs_f64()
+                );
+            }
         }
         let context = Context::new(ordinal)?;
         let device = if measure_bandwidth {
@@ -217,13 +266,25 @@ impl Session {
             DeviceProfile::probe(&context, ordinal)?
         };
         let inventory = model.inventory();
-        let draft = runtime
+        let explicit_draft = runtime
             .draft_model
             .as_deref()
-            .filter(|_| runtime.speculate != Some(0))
-            .map(|spec| DraftCheckpoint::resolve(spec, runtime.dflash_stochastic_proposals))
-            .transpose()
-            .context("resolving draft model")?;
+            .filter(|_| runtime.speculate != Some(0));
+        let auto_draft = if explicit_draft.is_none() && runtime.speculate != Some(0) {
+            discover_sibling_dflash(spec, model.architecture.config())
+        } else {
+            None
+        };
+        let effective_draft = explicit_draft.or(auto_draft.as_deref());
+        let draft = match explicit_draft {
+            Some(dspec) => Some(
+                DraftCheckpoint::resolve(dspec, runtime.dflash_stochastic_proposals)
+                    .context("resolving draft model")?,
+            ),
+            None => auto_draft.as_deref().and_then(|dspec| {
+                DraftCheckpoint::resolve(dspec, runtime.dflash_stochastic_proposals).ok()
+            }),
+        };
         let plan = HardwarePlanner::default().plan(&PlannerInput {
             device: &device,
             model: model.architecture.config(),
@@ -234,9 +295,7 @@ impl Session {
             vram_budget_bytes: runtime.vram_budget_mib.map(|m| m.saturating_mul(1 << 20)),
             max_resident_experts: runtime.max_vram_experts,
             speculation_depth: runtime.speculate,
-            dflash_checkpoint: runtime
-                .draft_model
-                .as_deref()
+            dflash_checkpoint: effective_draft
                 .filter(|_| matches!(draft, Some(DraftCheckpoint::DFlash2 { .. }))),
         })?;
         let routing_policy = if runtime.router_threshold > 0.0 {
@@ -270,6 +329,7 @@ impl Session {
             draft,
             routing_policy,
             acceptance_policy,
+            ple_preloaded: runtime.preload_ple,
         })
     }
 }

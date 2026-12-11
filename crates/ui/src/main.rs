@@ -32,7 +32,11 @@ const MIN_WIDTH: f32 = 900.0;
 const MIN_HEIGHT: f32 = 620.0;
 
 #[derive(Parser)]
-#[command(name = "ion-ui", version, about = "Zed GPUI desktop studio for Ion-Engine")]
+#[command(
+    name = "ion-ui",
+    version,
+    about = "Zed GPUI desktop studio for Ion-Engine"
+)]
 struct UiCli {
     /// Base URL of a running or auto-started `ion serve` instance.
     #[arg(long, default_value = "http://127.0.0.1:8080")]

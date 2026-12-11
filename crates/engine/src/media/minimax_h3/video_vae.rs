@@ -62,7 +62,23 @@ impl MiniMaxH3VideoVae {
         let mut cur_w = w;
 
         // encoder.conv_in: 3 -> 128 (causal 3x3x3 on T=1)
-        x = self.conv3d(ops, linear, stream, &x, "encoder.conv_in", ch, 128, 1, cur_h, cur_w, 1, cur_h, cur_w, 1, 1)?;
+        x = self.conv3d(
+            ops,
+            linear,
+            stream,
+            &x,
+            "encoder.conv_in",
+            ch,
+            128,
+            1,
+            cur_h,
+            cur_w,
+            1,
+            cur_h,
+            cur_w,
+            1,
+            1,
+        )?;
         ch = 128;
 
         // ch_mult = [1, 2, 2, 4, 4, 8] -> [128, 256, 256, 512, 512, 1024]
@@ -80,7 +96,9 @@ impl MiniMaxH3VideoVae {
                 let ds = format!("encoder.down.{stage}.downsample.conv");
                 let nh = cur_h / 2;
                 let nw = cur_w / 2;
-                x = self.conv3d(ops, linear, stream, &x, &ds, ch, ch, 1, cur_h, cur_w, 1, nh, nw, 2, 2)?;
+                x = self.conv3d(
+                    ops, linear, stream, &x, &ds, ch, ch, 1, cur_h, cur_w, 1, nh, nw, 2, 2,
+                )?;
                 cur_h = nh;
                 cur_w = nw;
             }
@@ -89,8 +107,35 @@ impl MiniMaxH3VideoVae {
         // encoder.norm_out -> SiLU -> encoder.conv_out (1024 -> 48) -> quant_conv (48 -> 48)
         x = self.groupnorm_silu(ops, stream, &x, "encoder.norm_out", ch, cur_h, cur_w)?;
         let z2 = self.cfg.latent_channels * 2;
-        x = self.conv3d(ops, linear, stream, &x, "encoder.conv_out", ch, z2, 1, cur_h, cur_w, 1, cur_h, cur_w, 1, 1)?;
-        x = self.conv3d_1x1(ops, linear, stream, &x, "quant_conv", z2, z2, 1, cur_h, cur_w)?;
+        x = self.conv3d(
+            ops,
+            linear,
+            stream,
+            &x,
+            "encoder.conv_out",
+            ch,
+            z2,
+            1,
+            cur_h,
+            cur_w,
+            1,
+            cur_h,
+            cur_w,
+            1,
+            1,
+        )?;
+        x = self.conv3d_1x1(
+            ops,
+            linear,
+            stream,
+            &x,
+            "quant_conv",
+            z2,
+            z2,
+            1,
+            cur_h,
+            cur_w,
+        )?;
 
         stream.synchronize()?;
         let moments = x.read_f32(z2 * cur_h * cur_w)?;
@@ -163,7 +208,8 @@ impl MiniMaxH3VideoVae {
                     for dt in 0..ct {
                         for dy in 0..th {
                             let row_start = (((t0 + dt) * lh + (ty0 + dy)) * lw + tx0) * c;
-                            tile_lat.extend_from_slice(&latents_thwc[row_start..row_start + tw * c]);
+                            tile_lat
+                                .extend_from_slice(&latents_thwc[row_start..row_start + tw * c]);
                         }
                     }
                     let tile_packed = self.decode_tile_packed(
@@ -181,8 +227,10 @@ impl MiniMaxH3VideoVae {
                     let px0 = tx0 * VIT_PATCH_S;
                     let ph = th * VIT_PATCH_S;
                     let pw = tw * VIT_PATCH_S;
-                    let feather_y = build_feather_1d(ph, ty0 > 0, ty0 + th < lh, OVERLAP_LATENT * VIT_PATCH_S);
-                    let feather_x = build_feather_1d(pw, tx0 > 0, tx0 + tw < lw, OVERLAP_LATENT * VIT_PATCH_S);
+                    let feather_y =
+                        build_feather_1d(ph, ty0 > 0, ty0 + th < lh, OVERLAP_LATENT * VIT_PATCH_S);
+                    let feather_x =
+                        build_feather_1d(pw, tx0 > 0, tx0 + tw < lw, OVERLAP_LATENT * VIT_PATCH_S);
 
                     for py in 0..ph {
                         let wy = feather_y[py];
@@ -212,9 +260,10 @@ impl MiniMaxH3VideoVae {
                                             let w = wy * feather_x[tx];
                                             let dst_base = ((f_out * out_h + gy) * out_w + gx) * 3;
                                             for ch in 0..3 {
-                                                let v_idx = ((ch * VIT_PATCH_T + f_sub) * VIT_PATCH_S + dy)
-                                                    * VIT_PATCH_S
-                                                    + dx;
+                                                let v_idx =
+                                                    ((ch * VIT_PATCH_T + f_sub) * VIT_PATCH_S + dy)
+                                                        * VIT_PATCH_S
+                                                        + dx;
                                                 accum_rgb[dst_base + ch] += patch[v_idx] * w;
                                             }
                                         }
@@ -261,7 +310,8 @@ impl MiniMaxH3VideoVae {
             "decoder.norm_out.bias",
             VIT_DIM,
         )?)?;
-        let proj_out = LoadedLinear::load_checked(&self.weights, "decoder.proj_out", 3072, VIT_DIM)?;
+        let proj_out =
+            LoadedLinear::load_checked(&self.weights, "decoder.proj_out", 3072, VIT_DIM)?;
         Ok(VitDecoderHeads {
             post_w,
             x_embed,
@@ -285,10 +335,18 @@ impl MiniMaxH3VideoVae {
             &format!("{p}.scale1"),
             VIT_DIM,
         )?)?;
-        let qkv_w =
-            LoadedLinear::load_checked(&self.weights, &format!("{p}.attn.to_qkv"), 3 * VIT_DIM, VIT_DIM)?;
-        let out_w =
-            LoadedLinear::load_checked(&self.weights, &format!("{p}.attn.to_out"), VIT_DIM, VIT_DIM)?;
+        let qkv_w = LoadedLinear::load_checked(
+            &self.weights,
+            &format!("{p}.attn.to_qkv"),
+            3 * VIT_DIM,
+            VIT_DIM,
+        )?;
+        let out_w = LoadedLinear::load_checked(
+            &self.weights,
+            &format!("{p}.attn.to_out"),
+            VIT_DIM,
+            VIT_DIM,
+        )?;
         let n2 = GpuBuffer::from_bytes(&load_fp16_as_bf16_bytes_checked(
             &self.weights,
             &format!("{p}.norm2.weight"),
@@ -299,8 +357,14 @@ impl MiniMaxH3VideoVae {
             &format!("{p}.scale2"),
             VIT_DIM,
         )?)?;
-        let w1 = LoadedLinear::load_checked(&self.weights, &format!("{p}.ff.w1"), 2 * VIT_FFN_DIM, VIT_DIM)?;
-        let w2 = LoadedLinear::load_checked(&self.weights, &format!("{p}.ff.w2"), VIT_DIM, VIT_FFN_DIM)?;
+        let w1 = LoadedLinear::load_checked(
+            &self.weights,
+            &format!("{p}.ff.w1"),
+            2 * VIT_FFN_DIM,
+            VIT_DIM,
+        )?;
+        let w2 =
+            LoadedLinear::load_checked(&self.weights, &format!("{p}.ff.w2"), VIT_DIM, VIT_FFN_DIM)?;
         Ok(ResidentVitBlock {
             n1,
             s1,
@@ -342,10 +406,18 @@ impl MiniMaxH3VideoVae {
             &format!("{p}.scale1"),
             VIT_DIM,
         )?)?;
-        let qkv_w =
-            slot.stage_linear_checked(&self.weights, &format!("{p}.attn.to_qkv"), 3 * VIT_DIM, VIT_DIM)?;
-        let out_w =
-            slot.stage_linear_checked(&self.weights, &format!("{p}.attn.to_out"), VIT_DIM, VIT_DIM)?;
+        let qkv_w = slot.stage_linear_checked(
+            &self.weights,
+            &format!("{p}.attn.to_qkv"),
+            3 * VIT_DIM,
+            VIT_DIM,
+        )?;
+        let out_w = slot.stage_linear_checked(
+            &self.weights,
+            &format!("{p}.attn.to_out"),
+            VIT_DIM,
+            VIT_DIM,
+        )?;
         let n2 = slot.stage_bytes(&load_fp16_as_bf16_bytes_checked(
             &self.weights,
             &format!("{p}.norm2.weight"),
@@ -356,8 +428,14 @@ impl MiniMaxH3VideoVae {
             &format!("{p}.scale2"),
             VIT_DIM,
         )?)?;
-        let w1 = slot.stage_linear_checked(&self.weights, &format!("{p}.ff.w1"), 2 * VIT_FFN_DIM, VIT_DIM)?;
-        let w2 = slot.stage_linear_checked(&self.weights, &format!("{p}.ff.w2"), VIT_DIM, VIT_FFN_DIM)?;
+        let w1 = slot.stage_linear_checked(
+            &self.weights,
+            &format!("{p}.ff.w1"),
+            2 * VIT_FFN_DIM,
+            VIT_DIM,
+        )?;
+        let w2 =
+            slot.stage_linear_checked(&self.weights, &format!("{p}.ff.w2"), VIT_DIM, VIT_FFN_DIM)?;
         Ok(StagedVitBlock {
             n1,
             s1,
@@ -405,7 +483,15 @@ impl MiniMaxH3VideoVae {
         let reg_bytes = num_reg * VIT_DIM * 2;
         let cls_bytes = VIT_DIM * 2;
         unsafe {
-            linear.forward(ops, stream, &heads.post_w.weight, z_in.ptr(), z_post.ptr(), num_patches, &[])?;
+            linear.forward(
+                ops,
+                stream,
+                &heads.post_w.weight,
+                z_in.ptr(),
+                z_post.ptr(),
+                num_patches,
+                &[],
+            )?;
             linear.forward(
                 ops,
                 stream,
@@ -416,10 +502,11 @@ impl MiniMaxH3VideoVae {
                 &[],
             )?;
             // 2. Append 4 register tokens + 1 zero CLS token on GPU (zero host roundtrip).
-            hidden
-                .ptr()
-                .offset(patch_bytes)
-                .copy_from_device_async(heads.reg_gpu.ptr(), reg_bytes, stream)?;
+            hidden.ptr().offset(patch_bytes).copy_from_device_async(
+                heads.reg_gpu.ptr(),
+                reg_bytes,
+                stream,
+            )?;
             hidden
                 .ptr()
                 .offset(patch_bytes + reg_bytes)
@@ -561,13 +648,58 @@ impl MiniMaxH3VideoVae {
         w: usize,
     ) -> Result<GpuBuffer> {
         let h1 = self.groupnorm_silu(ops, stream, x, &format!("{prefix}.norm1"), cin, h, w)?;
-        let h2 = self.conv3d(ops, linear, stream, &h1, &format!("{prefix}.conv1"), cin, cout, 1, h, w, 1, h, w, 1, 1)?;
+        let h2 = self.conv3d(
+            ops,
+            linear,
+            stream,
+            &h1,
+            &format!("{prefix}.conv1"),
+            cin,
+            cout,
+            1,
+            h,
+            w,
+            1,
+            h,
+            w,
+            1,
+            1,
+        )?;
         let h3 = self.groupnorm_silu(ops, stream, &h2, &format!("{prefix}.norm2"), cout, h, w)?;
-        let out = self.conv3d(ops, linear, stream, &h3, &format!("{prefix}.conv2"), cout, cout, 1, h, w, 1, h, w, 1, 1)?;
+        let out = self.conv3d(
+            ops,
+            linear,
+            stream,
+            &h3,
+            &format!("{prefix}.conv2"),
+            cout,
+            cout,
+            1,
+            h,
+            w,
+            1,
+            h,
+            w,
+            1,
+            1,
+        )?;
         let elems = (cout * h * w) as u64;
-        if self.weights.contains(&format!("{prefix}.nin_shortcut.weight")) {
-            let skip =
-                self.conv3d_1x1(ops, linear, stream, x, &format!("{prefix}.nin_shortcut"), cin, cout, 1, h, w)?;
+        if self
+            .weights
+            .contains(&format!("{prefix}.nin_shortcut.weight"))
+        {
+            let skip = self.conv3d_1x1(
+                ops,
+                linear,
+                stream,
+                x,
+                &format!("{prefix}.nin_shortcut"),
+                cin,
+                cout,
+                1,
+                h,
+                w,
+            )?;
             unsafe {
                 ops.scale_add_f32(stream, skip.ptr(), out.ptr(), 1.0, elems)?;
             }
@@ -651,7 +783,11 @@ impl MiniMaxH3VideoVae {
         // slice `dt == 2` touches `it == 0`. Use Tensor-Core 2D im2col + cuBLASLt BF16 GEMM.
         let k_dim = cin * 9;
         if tin == 1 && tout == 1 && sh == sw && cout >= 8 && cout % 8 == 0 && k_dim % 8 == 0 {
-            let full_w = read_float_tensor_elems(&self.weights, &format!("{prefix}.weight"), Some(expected_w))?;
+            let full_w = read_float_tensor_elems(
+                &self.weights,
+                &format!("{prefix}.weight"),
+                Some(expected_w),
+            )?;
             let mut slice_dt2 = Vec::with_capacity(cout * k_dim);
             for oc in 0..cout {
                 for ic in 0..cin {
@@ -709,7 +845,8 @@ impl MiniMaxH3VideoVae {
             return Ok(out);
         }
 
-        let wt = load_f16_as_f32_gpu_checked(&self.weights, &format!("{prefix}.weight"), expected_w)?;
+        let wt =
+            load_f16_as_f32_gpu_checked(&self.weights, &format!("{prefix}.weight"), expected_w)?;
         unsafe {
             ops.conv3d_f32(
                 stream,
@@ -757,10 +894,12 @@ impl MiniMaxH3VideoVae {
         h: usize,
         w: usize,
     ) -> Result<GpuBuffer> {
-        let expected_w = cout.checked_mul(cin).ok_or_else(|| EngineError::InvalidWeight {
-            name: format!("{prefix}.weight"),
-            detail: "conv3d 1x1 weight size overflow".into(),
-        })?;
+        let expected_w = cout
+            .checked_mul(cin)
+            .ok_or_else(|| EngineError::InvalidWeight {
+                name: format!("{prefix}.weight"),
+                detail: "conv3d 1x1 weight size overflow".into(),
+            })?;
         let bs = load_f16_as_f32_gpu_checked(&self.weights, &format!("{prefix}.bias"), cout)?;
         let out = GpuBuffer::alloc(cout * t * h * w * 4)?;
 
@@ -818,7 +957,8 @@ impl MiniMaxH3VideoVae {
             return Ok(out);
         }
 
-        let wt = load_f16_as_f32_gpu_checked(&self.weights, &format!("{prefix}.weight"), expected_w)?;
+        let wt =
+            load_f16_as_f32_gpu_checked(&self.weights, &format!("{prefix}.weight"), expected_w)?;
         unsafe {
             ops.conv3d_f32(
                 stream,
@@ -937,7 +1077,15 @@ fn dispatch_vit_decoder_block(
                 eps: 1e-5,
             },
         )?;
-        linear.forward(ops, stream, &blk.qkv_w, norm_buf.ptr(), qkv_buf.ptr(), tokens, &[])?;
+        linear.forward(
+            ops,
+            stream,
+            &blk.qkv_w,
+            norm_buf.ptr(),
+            qkv_buf.ptr(),
+            tokens,
+            &[],
+        )?;
         ops.split_qkv_per_head_bf16(
             stream,
             qkv_buf.ptr(),
@@ -948,8 +1096,24 @@ fn dispatch_vit_decoder_block(
             VIT_HEADS as u32,
             VIT_HEAD_DIM as u32,
         )?;
-        ops.head_rmsnorm_bf16(stream, q_buf.ptr(), None, tokens as u32, VIT_HEADS as u32, VIT_HEAD_DIM as u32, 1e-5)?;
-        ops.head_rmsnorm_bf16(stream, k_buf.ptr(), None, tokens as u32, VIT_HEADS as u32, VIT_HEAD_DIM as u32, 1e-5)?;
+        ops.head_rmsnorm_bf16(
+            stream,
+            q_buf.ptr(),
+            None,
+            tokens as u32,
+            VIT_HEADS as u32,
+            VIT_HEAD_DIM as u32,
+            1e-5,
+        )?;
+        ops.head_rmsnorm_bf16(
+            stream,
+            k_buf.ptr(),
+            None,
+            tokens as u32,
+            VIT_HEADS as u32,
+            VIT_HEAD_DIM as u32,
+            1e-5,
+        )?;
         let rq = RopeTableArgs {
             x: q_buf.ptr(),
             cos_table: cos_ptr,
@@ -961,7 +1125,13 @@ fn dispatch_vit_decoder_block(
             interleaved: false,
         };
         ops.rope_table_bf16(stream, &rq)?;
-        ops.rope_table_bf16(stream, &RopeTableArgs { x: k_buf.ptr(), ..rq })?;
+        ops.rope_table_bf16(
+            stream,
+            &RopeTableArgs {
+                x: k_buf.ptr(),
+                ..rq
+            },
+        )?;
         ops.dense_sdpa_bf16(
             stream,
             &DenseSdpaArgs {
@@ -978,9 +1148,30 @@ fn dispatch_vit_decoder_block(
                 mask: AttentionMaskMode::Bidirectional,
             },
         )?;
-        linear.forward(ops, stream, &blk.out_w, attn_buf.ptr(), proj_buf.ptr(), tokens, &[])?;
-        ops.channel_scale_bf16(stream, proj_buf.ptr(), blk.s1, proj_buf.ptr(), tokens as u32, VIT_DIM as u32, false)?;
-        ops.add_inplace(stream, hidden.ptr(), proj_buf.ptr(), (tokens * VIT_DIM) as u32)?;
+        linear.forward(
+            ops,
+            stream,
+            &blk.out_w,
+            attn_buf.ptr(),
+            proj_buf.ptr(),
+            tokens,
+            &[],
+        )?;
+        ops.channel_scale_bf16(
+            stream,
+            proj_buf.ptr(),
+            blk.s1,
+            proj_buf.ptr(),
+            tokens as u32,
+            VIT_DIM as u32,
+            false,
+        )?;
+        ops.add_inplace(
+            stream,
+            hidden.ptr(),
+            proj_buf.ptr(),
+            (tokens * VIT_DIM) as u32,
+        )?;
 
         ops.rmsnorm(
             stream,
@@ -993,11 +1184,47 @@ fn dispatch_vit_decoder_block(
                 eps: 1e-5,
             },
         )?;
-        linear.forward(ops, stream, &blk.w1, norm_buf.ptr(), ffn_gu.ptr(), tokens, &[])?;
-        ops.swiglu_fused_bf16(stream, ffn_gu.ptr(), ffn_act.ptr(), tokens as u32, VIT_FFN_DIM as u32, true)?;
-        linear.forward(ops, stream, &blk.w2, ffn_act.ptr(), proj_buf.ptr(), tokens, &[])?;
-        ops.channel_scale_bf16(stream, proj_buf.ptr(), blk.s2, proj_buf.ptr(), tokens as u32, VIT_DIM as u32, false)?;
-        ops.add_inplace(stream, hidden.ptr(), proj_buf.ptr(), (tokens * VIT_DIM) as u32)?;
+        linear.forward(
+            ops,
+            stream,
+            &blk.w1,
+            norm_buf.ptr(),
+            ffn_gu.ptr(),
+            tokens,
+            &[],
+        )?;
+        ops.swiglu_fused_bf16(
+            stream,
+            ffn_gu.ptr(),
+            ffn_act.ptr(),
+            tokens as u32,
+            VIT_FFN_DIM as u32,
+            true,
+        )?;
+        linear.forward(
+            ops,
+            stream,
+            &blk.w2,
+            ffn_act.ptr(),
+            proj_buf.ptr(),
+            tokens,
+            &[],
+        )?;
+        ops.channel_scale_bf16(
+            stream,
+            proj_buf.ptr(),
+            blk.s2,
+            proj_buf.ptr(),
+            tokens as u32,
+            VIT_DIM as u32,
+            false,
+        )?;
+        ops.add_inplace(
+            stream,
+            hidden.ptr(),
+            proj_buf.ptr(),
+            (tokens * VIT_DIM) as u32,
+        )?;
     }
     Ok(())
 }
@@ -1019,9 +1246,8 @@ fn build_vit3d_rope(lt: usize, lh: usize, lw: usize, num_suffix: usize) -> (Vec<
     let mut cos = vec![1.0f32; total * total_pairs];
     let mut sin = vec![0.0f32; total * total_pairs];
 
-    let norm_coord = |idx: usize, len: usize| -> f64 {
-        2.0 * ((idx as f64 + 0.5) / (len as f64)) - 1.0
-    };
+    let norm_coord =
+        |idx: usize, len: usize| -> f64 { 2.0 * ((idx as f64 + 0.5) / (len as f64)) - 1.0 };
 
     let mut tok = 0usize;
     for t in 0..lt {
@@ -1093,10 +1319,12 @@ fn load_1x1_as_linear(
     out_c: usize,
     in_c: usize,
 ) -> Result<LoadedLinear> {
-    let expected_w = out_c.checked_mul(in_c).ok_or_else(|| EngineError::InvalidWeight {
-        name: format!("{prefix}.weight"),
-        detail: "1x1 linear weight size overflow".into(),
-    })?;
+    let expected_w = out_c
+        .checked_mul(in_c)
+        .ok_or_else(|| EngineError::InvalidWeight {
+            name: format!("{prefix}.weight"),
+            detail: "1x1 linear weight size overflow".into(),
+        })?;
     let w_bf16 = load_fp16_as_bf16_bytes_checked(weights, &format!("{prefix}.weight"), expected_w)?;
     let b_bf16 = load_fp16_as_bf16_bytes_checked(weights, &format!("{prefix}.bias"), out_c)?;
     let wb = GpuBuffer::from_bytes(&w_bf16)?;
@@ -1142,12 +1370,13 @@ fn read_float_tensor_elems(
             name: key.to_owned(),
             detail: format!("shape overflow for {:?}", info.shape),
         })?;
-    let expected_bytes = shape_elems
-        .checked_mul(elem_bytes)
-        .ok_or_else(|| EngineError::InvalidWeight {
-            name: key.to_owned(),
-            detail: "tensor byte size overflow".into(),
-        })?;
+    let expected_bytes =
+        shape_elems
+            .checked_mul(elem_bytes)
+            .ok_or_else(|| EngineError::InvalidWeight {
+                name: key.to_owned(),
+                detail: "tensor byte size overflow".into(),
+            })?;
     if bytes.len() != expected_bytes {
         return Err(EngineError::InvalidWeight {
             name: key.to_owned(),

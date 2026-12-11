@@ -596,6 +596,192 @@ extern "C" __global__ void tc_down_w2_tiled(TILED_ARGS) {
                            tile_count, out_bf16, num_tokens, num_routes);
 }
 
+// Compacted M=16 verify kernel for uniform W3/W3v2/W2 experts: early-exits inactive CTAs via
+// `*tile_count` and packs routes contiguously so experts hit by <=8 tokens run ONE MMA pass.
+template <bool GateUp, int Mode>
+static __device__ __forceinline__ void routed_m16_compact(
+    const unsigned long long *__restrict__ data,
+    const unsigned *__restrict__ x,
+    const unsigned *__restrict__ xs,
+    const float *__restrict__ xt,
+    const unsigned *__restrict__ sorted_routes,
+    const unsigned *__restrict__ tile_experts,
+    const unsigned *__restrict__ tile_starts,
+    const unsigned *__restrict__ tile_lens,
+    const unsigned *__restrict__ tile_count,
+    __nv_bfloat16 *__restrict__ result
+) {
+    const unsigned tile_idx = blockIdx.y;
+    if (tile_idx >= *tile_count)
+        return;
+
+    constexpr unsigned K = GateUp ? 2048u : 512u;
+    constexpr unsigned N = GateUp ? 1024u : 2048u;
+    constexpr unsigned M = GateUp ? 16u : 128u;
+    constexpr unsigned chunks = K / 64u;
+    constexpr unsigned kw = K / 8u;
+    constexpr unsigned bank_words = Mode == 2 ? 69632u : 102400u;
+    constexpr unsigned scale_words = Mode == 2 ? 65536u : 98304u;
+
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned slice = threadIdx.x >> 5;
+    const unsigned warps = blockDim.x >> 5;
+    const unsigned grp = lane >> 2;
+    const unsigned part = lane & 3u;
+    const unsigned row0 = blockIdx.x * 16u + grp;
+    const unsigned row1 = row0 + 8u;
+
+    const unsigned expert = tile_experts[tile_idx];
+    const unsigned start = tile_starts[tile_idx];
+    const unsigned len = tile_lens[tile_idx];
+    const bool has_hi = len > 8u;
+
+    const int route_lo = (grp < len) ? static_cast<int>(sorted_routes[start + grp]) : -1;
+    const int src_lo = (route_lo >= 0) ? (GateUp ? (route_lo >> 3) : route_lo) : -1;
+    const int route_hi =
+        (has_hi && (8u + grp) < len) ? static_cast<int>(sorted_routes[start + 8u + grp]) : -1;
+    const int src_hi = (route_hi >= 0) ? (GateUp ? (route_hi >> 3) : route_hi) : -1;
+
+    const unsigned *__restrict__ w = reinterpret_cast<const unsigned *>(data[expert]);
+    if constexpr (GateUp)
+        w += (blockIdx.x >> 5) * bank_words;
+    const unsigned char *__restrict__ sc = reinterpret_cast<const unsigned char *>(w + scale_words);
+    const unsigned rt = GateUp ? (blockIdx.x & 31u) : blockIdx.x;
+
+    float sums_lo[4] = {};
+    float sums_hi[4] = {};
+    for (unsigned j = slice; j < chunks; j += warps) {
+        const unsigned ti = rt * chunks + j;
+        const unsigned tile_k = j * 8u + part;
+        const unsigned m0 = sc[static_cast<size_t>(ti) * 16u + grp];
+        const unsigned m1 = sc[static_cast<size_t>(ti) * 16u + grp + 8u];
+        const unsigned pal0 = (m0 >> 7) * 0x11111111u;
+        const unsigned pal1 = (m1 >> 7) * 0x11111111u;
+        unsigned a, b, c, d;
+        if constexpr (Mode == 2) {
+            auto *lane_words = w + static_cast<size_t>(ti) * 64u + lane;
+            const unsigned p0 = lane_words[0], p1 = lane_words[32];
+            a = w2_expand(p0 & 0x33333333u, pal0);
+            b = w2_expand(p1 & 0x33333333u, pal1);
+            c = w2_expand((p0 >> 2) & 0x33333333u, pal0);
+            d = w2_expand((p1 >> 2) & 0x33333333u, pal1);
+        } else {
+            auto *lane_words = w + static_cast<size_t>(ti) * 96u + lane;
+            const unsigned p0 = lane_words[0], p1 = lane_words[32], p2 = lane_words[64];
+            a = w3_expand<Mode == 1>(p0 & 0xeeeeeeeeu, pal0);
+            b = w3_expand<Mode == 1>(p1 & 0xeeeeeeeeu, pal1);
+            c = w3_expand<Mode == 1>(p2 & 0xeeeeeeeeu, pal0);
+            d = w3_expand<Mode == 1>(((p0 & 0x11111111u) << 1) | ((p1 & 0x11111111u) << 2) |
+                                         ((p2 & 0x11111111u) << 3),
+                                     pal1);
+        }
+        const unsigned sa = ((part == 0u ? m0 : m1) & 127u) * 0x01010101u;
+#pragma unroll
+        for (unsigned pass = 0u; pass < 2u; ++pass) {
+            const unsigned base = (pass * M + unsigned(max(src_lo, 0))) * kw + tile_k;
+            const unsigned b0 = src_lo >= 0 ? x[base] : 0u;
+            const unsigned b1 = src_lo >= 0 ? x[base + 4u] : 0u;
+            const unsigned sb = (src_lo >= 0 && part == 0u)
+                                    ? xs[(pass * M + unsigned(src_lo)) * chunks + j]
+                                    : 0u;
+            dot(sums_lo, a, b, c, d, b0, b1, sa, sb);
+        }
+        if (has_hi) {
+#pragma unroll
+            for (unsigned pass = 0u; pass < 2u; ++pass) {
+                const unsigned base = (pass * M + unsigned(max(src_hi, 0))) * kw + tile_k;
+                const unsigned b0 = src_hi >= 0 ? x[base] : 0u;
+                const unsigned b1 = src_hi >= 0 ? x[base + 4u] : 0u;
+                const unsigned sb = (src_hi >= 0 && part == 0u)
+                                        ? xs[(pass * M + unsigned(src_hi)) * chunks + j]
+                                        : 0u;
+                dot(sums_hi, a, b, c, d, b0, b1, sa, sb);
+            }
+        }
+    }
+
+    extern __shared__ float partial[];
+    if (warps > 1u) {
+        if (slice) {
+#pragma unroll
+            for (unsigned i = 0u; i < 4u; ++i)
+                partial[(slice * 8u + i) * 32u + lane] = sums_lo[i];
+            if (has_hi) {
+#pragma unroll
+                for (unsigned i = 0u; i < 4u; ++i)
+                    partial[(slice * 8u + 4u + i) * 32u + lane] = sums_hi[i];
+            }
+        }
+        __syncthreads();
+        if (slice)
+            return;
+        for (unsigned j = 1u; j < warps; ++j) {
+#pragma unroll
+            for (unsigned i = 0u; i < 4u; ++i)
+                sums_lo[i] += partial[(j * 8u + i) * 32u + lane];
+            if (has_hi) {
+#pragma unroll
+                for (unsigned i = 0u; i < 4u; ++i)
+                    sums_hi[i] += partial[(j * 8u + 4u + i) * 32u + lane];
+            }
+        }
+    }
+
+#pragma unroll
+    for (unsigned i = 0u; i < 2u; ++i) {
+        const unsigned slot = part * 2u + i;
+        if (slot < len) {
+            const unsigned route = sorted_routes[start + slot];
+            const unsigned tok = route >> 3;
+            const float f = xt[GateUp ? tok : route] * (1.f / 512.f);
+            result[route * N + row0] = __float2bfloat16_rn(sums_lo[i] * f);
+            result[route * N + row1] = __float2bfloat16_rn(sums_lo[2u + i] * f);
+        }
+    }
+    if (has_hi) {
+#pragma unroll
+        for (unsigned i = 0u; i < 2u; ++i) {
+            const unsigned slot = 8u + part * 2u + i;
+            if (slot < len) {
+                const unsigned route = sorted_routes[start + slot];
+                const unsigned tok = route >> 3;
+                const float f = xt[GateUp ? tok : route] * (1.f / 512.f);
+                result[route * N + row0] = __float2bfloat16_rn(sums_hi[i] * f);
+                result[route * N + row1] = __float2bfloat16_rn(sums_hi[2u + i] * f);
+            }
+        }
+    }
+}
+
+#define COMPACT_M16_ARGS                                                                           \
+    const unsigned long long *data, const unsigned *x, const unsigned *xs, const float *xt,        \
+        const unsigned *sorted_routes, const unsigned *tile_experts, const unsigned *tile_starts,  \
+        const unsigned *tile_lens, const unsigned *tile_count, __nv_bfloat16 *result
+extern "C" __global__ void tc_gate_r_m16_compact(COMPACT_M16_ARGS) {
+    routed_m16_compact<true, 0>(data, x, xs, xt, sorted_routes, tile_experts, tile_starts,
+                                tile_lens, tile_count, result);
+}
+extern "C" __global__ void tc_gate_r_v2_m16_compact(COMPACT_M16_ARGS) {
+    routed_m16_compact<true, 1>(data, x, xs, xt, sorted_routes, tile_experts, tile_starts,
+                                tile_lens, tile_count, result);
+}
+extern "C" __global__ void tc_gate_w2_m16_compact(COMPACT_M16_ARGS) {
+    routed_m16_compact<true, 2>(data, x, xs, xt, sorted_routes, tile_experts, tile_starts,
+                                tile_lens, tile_count, result);
+}
+extern "C" __global__ void tc_down_r_m16_compact(COMPACT_M16_ARGS) {
+    routed_m16_compact<false, 0>(data, x, xs, xt, sorted_routes, tile_experts, tile_starts,
+                                 tile_lens, tile_count, result);
+}
+extern "C" __global__ void tc_down_r_v2_m16_compact(COMPACT_M16_ARGS) {
+    routed_m16_compact<false, 1>(data, x, xs, xt, sorted_routes, tile_experts, tile_starts,
+                                 tile_lens, tile_count, result);
+}
+extern "C" __global__ void tc_down_w2_m16_compact(COMPACT_M16_ARGS) {
+    routed_m16_compact<false, 2>(data, x, xs, xt, sorted_routes, tile_experts, tile_starts,
+                                 tile_lens, tile_count, result);
+}
+
 // Per-expert neuron-sorted W2/W3 mixed-precision routed kernels (`ION_W2_W3_NEURON_SPLIT`).
 // `splits[expert]` in `0..=8` gives the number of 64-neuron W3 v2 chunks; remaining `8 - s`
 // chunks are W2. In `gate_up`, each CTA owns 16 rows (`rt = blockIdx.x & 31`), so the entire CTA
@@ -607,9 +793,9 @@ static __device__ __forceinline__ void load_w3v2_tile(const unsigned *__restrict
                                                       unsigned part, unsigned &a, unsigned &b,
                                                       unsigned &c, unsigned &d, unsigned &sa) {
     const unsigned *lw = w3 + static_cast<size_t>(ti) * 96u + lane;
-    const unsigned p0 = lw[0], p1 = lw[32], p2 = lw[64];
-    const unsigned m0 = sc3[static_cast<size_t>(ti) * 16u + grp];
-    const unsigned m1 = sc3[static_cast<size_t>(ti) * 16u + grp + 8u];
+    const unsigned p0 = __ldg(lw), p1 = __ldg(lw + 32), p2 = __ldg(lw + 64);
+    const unsigned m0 = __ldg(sc3 + static_cast<size_t>(ti) * 16u + grp);
+    const unsigned m1 = __ldg(sc3 + static_cast<size_t>(ti) * 16u + grp + 8u);
     const unsigned pal0 = (m0 >> 7) * 0x11111111u;
     const unsigned pal1 = (m1 >> 7) * 0x11111111u;
     a = w3_expand<true>(p0 & 0xeeeeeeeeu, pal0);
@@ -627,9 +813,9 @@ static __device__ __forceinline__ void load_w2_tile(const unsigned *__restrict__
                                                     unsigned part, unsigned &a, unsigned &b,
                                                     unsigned &c, unsigned &d, unsigned &sa) {
     const unsigned *lw = w2 + static_cast<size_t>(ti) * 64u + lane;
-    const unsigned p0 = lw[0], p1 = lw[32];
-    const unsigned m0 = sc2[static_cast<size_t>(ti) * 16u + grp];
-    const unsigned m1 = sc2[static_cast<size_t>(ti) * 16u + grp + 8u];
+    const unsigned p0 = __ldg(lw), p1 = __ldg(lw + 32);
+    const unsigned m0 = __ldg(sc2 + static_cast<size_t>(ti) * 16u + grp);
+    const unsigned m1 = __ldg(sc2 + static_cast<size_t>(ti) * 16u + grp + 8u);
     const unsigned pal0 = (m0 >> 7) * 0x11111111u;
     const unsigned pal1 = (m1 >> 7) * 0x11111111u;
     a = w2_expand(p0 & 0x33333333u, pal0);
@@ -639,9 +825,10 @@ static __device__ __forceinline__ void load_w2_tile(const unsigned *__restrict__
     sa = ((part == 0u ? m0 : m1) & 127u) * 0x01010101u;
 }
 
-template <bool GateUp>
+template <bool GateUp, bool V3 = false>
 static __device__ __forceinline__ void routed_ns(const unsigned long long *__restrict__ data,
                                                  const unsigned char *__restrict__ splits,
+                                                 const float *__restrict__ bank_scales,
                                                  const unsigned *__restrict__ x,
                                                  const unsigned *__restrict__ xs,
                                                  const float *__restrict__ xt,
@@ -659,11 +846,25 @@ static __device__ __forceinline__ void routed_ns(const unsigned long long *__res
         return;
     const unsigned grp = lane >> 2, part = lane & 3u, row0 = blockIdx.x * 16u + grp,
                    row1 = row0 + 8u;
-    const unsigned s = splits[expert];
     const unsigned *__restrict__ w = reinterpret_cast<const unsigned *>(data[expert]);
+    unsigned s;
+    float b_scale = 1.f / 512.f;
     if constexpr (GateUp) {
         const unsigned side = blockIdx.x >> 5;
-        w += static_cast<size_t>(side) * (69632u + s * 4096u);
+        if constexpr (V3) {
+            const unsigned s_gate = splits[2u * expert];
+            s = side ? splits[2u * expert + 1u] : s_gate;
+            if (side)
+                w += static_cast<size_t>(69632u + s_gate * 4096u);
+            b_scale = bank_scales[2u * expert + side];
+        } else {
+            s = splits[expert];
+            w += static_cast<size_t>(side) * (69632u + s * 4096u);
+        }
+    } else {
+        s = splits[expert];
+        if constexpr (V3)
+            b_scale = bank_scales[expert];
     }
     const unsigned *__restrict__ w3_b = w;
     const unsigned char *__restrict__ sc3 = reinterpret_cast<const unsigned char *>(w + s * 12288u);
@@ -724,16 +925,17 @@ static __device__ __forceinline__ void routed_ns(const unsigned long long *__res
         const unsigned token = part * 2u + i;
         const int route = route_for(token, low, high);
         if (route >= 0) {
-            const float f = xt[GateUp ? int(token) : route] * (1.f / 512.f);
+            const float f = xt[GateUp ? int(token) : route] * b_scale;
             result[route * N + row0] = __float2bfloat16_rn(sums[i] * f);
             result[route * N + row1] = __float2bfloat16_rn(sums[2u + i] * f);
         }
     }
 }
 
-template <bool GateUp>
+template <bool GateUp, bool V3 = false>
 static __device__ __forceinline__ void routed_ns_m16(const unsigned long long *__restrict__ data,
                                                      const unsigned char *__restrict__ splits,
+                                                     const float *__restrict__ bank_scales,
                                                      const unsigned *__restrict__ x,
                                                      const unsigned *__restrict__ xs,
                                                      const float *__restrict__ xt,
@@ -760,11 +962,25 @@ static __device__ __forceinline__ void routed_ns_m16(const unsigned long long *_
     const bool has_hi = (m2 | m3) != 0u;
     const unsigned grp = lane >> 2, part = lane & 3u;
     const unsigned row0 = blockIdx.x * 16u + grp, row1 = row0 + 8u;
-    const unsigned s = splits[expert];
     const unsigned *__restrict__ w = reinterpret_cast<const unsigned *>(data[expert]);
+    unsigned s;
+    float b_scale = 1.f / 512.f;
     if constexpr (GateUp) {
         const unsigned side = blockIdx.x >> 5;
-        w += static_cast<size_t>(side) * (69632u + s * 4096u);
+        if constexpr (V3) {
+            const unsigned s_gate = splits[2u * expert];
+            s = side ? splits[2u * expert + 1u] : s_gate;
+            if (side)
+                w += static_cast<size_t>(69632u + s_gate * 4096u);
+            b_scale = bank_scales[2u * expert + side];
+        } else {
+            s = splits[expert];
+            w += static_cast<size_t>(side) * (69632u + s * 4096u);
+        }
+    } else {
+        s = splits[expert];
+        if constexpr (V3)
+            b_scale = bank_scales[expert];
     }
     const unsigned *__restrict__ w3_b = w;
     const unsigned char *__restrict__ sc3 = reinterpret_cast<const unsigned char *>(w + s * 12288u);
@@ -862,7 +1078,7 @@ static __device__ __forceinline__ void routed_ns_m16(const unsigned long long *_
             const unsigned token = part * 2u + i;
             const int route = route_for(token, m0, m1);
             if (route >= 0) {
-                const float f = xt[GateUp ? int(token) : route] * (1.f / 512.f);
+                const float f = xt[GateUp ? int(token) : route] * b_scale;
                 result[route * N + row0] = __float2bfloat16_rn(sums_lo[i] * f);
                 result[route * N + row1] = __float2bfloat16_rn(sums_lo[2u + i] * f);
             }
@@ -875,7 +1091,7 @@ static __device__ __forceinline__ void routed_ns_m16(const unsigned long long *_
             const int local_route = route_for(token, m2, m3);
             if (local_route >= 0) {
                 const int route = 64 + local_route;
-                const float f = xt[GateUp ? int(8u + token) : route] * (1.f / 512.f);
+                const float f = xt[GateUp ? int(8u + token) : route] * b_scale;
                 result[route * N + row0] = __float2bfloat16_rn(sums_hi[i] * f);
                 result[route * N + row1] = __float2bfloat16_rn(sums_hi[2u + i] * f);
             }
@@ -883,10 +1099,11 @@ static __device__ __forceinline__ void routed_ns_m16(const unsigned long long *_
     }
 }
 
-template <bool GateUp>
+template <bool GateUp, bool V3 = false>
 static __device__ __forceinline__ void routed_ns_tiled(
     const unsigned long long *__restrict__ data,
     const unsigned char *__restrict__ splits,
+    const float *__restrict__ bank_scales,
     const unsigned *__restrict__ x,
     const unsigned *__restrict__ xs,
     const float *__restrict__ xt,
@@ -924,11 +1141,25 @@ static __device__ __forceinline__ void routed_ns_tiled(
     const int route_grp = (grp < len) ? static_cast<int>(sorted_routes[start + grp]) : -1;
     const int source = (route_grp >= 0) ? (GateUp ? (route_grp >> 3) : route_grp) : -1;
 
-    const unsigned s = splits[expert];
     const unsigned *__restrict__ w = reinterpret_cast<const unsigned *>(data[expert]);
+    unsigned s;
+    float b_scale = 1.f / 512.f;
     if constexpr (GateUp) {
         const unsigned side = blockIdx.x >> 5;
-        w += static_cast<size_t>(side) * (69632u + s * 4096u);
+        if constexpr (V3) {
+            const unsigned s_gate = splits[2u * expert];
+            s = side ? splits[2u * expert + 1u] : s_gate;
+            if (side)
+                w += static_cast<size_t>(69632u + s_gate * 4096u);
+            b_scale = bank_scales[2u * expert + side];
+        } else {
+            s = splits[expert];
+            w += static_cast<size_t>(side) * (69632u + s * 4096u);
+        }
+    } else {
+        s = splits[expert];
+        if constexpr (V3)
+            b_scale = bank_scales[expert];
     }
     const unsigned *__restrict__ w3_b = w;
     const unsigned char *__restrict__ sc3 = reinterpret_cast<const unsigned char *>(w + s * 12288u);
@@ -989,7 +1220,7 @@ static __device__ __forceinline__ void routed_ns_tiled(
         if (slot < len) {
             const unsigned route = sorted_routes[start + slot];
             const unsigned tok = route >> 3;
-            const float f = xt[GateUp ? tok : route] * (1.f / 512.f);
+            const float f = xt[GateUp ? tok : route] * b_scale;
             out_bf16[static_cast<size_t>(route) * N + row0] = __float2bfloat16_rn(sums[i] * f);
             out_bf16[static_cast<size_t>(route) * N + row1] = __float2bfloat16_rn(sums[2u + i] * f);
         }
@@ -999,32 +1230,277 @@ static __device__ __forceinline__ void routed_ns_tiled(
 #define NS_ARGS                                                                                    \
     const unsigned long long *data, const unsigned char *splits, const unsigned *x,                \
         const unsigned *xs, const float *xt, const unsigned *ids, __nv_bfloat16 *result
+#define NS_V3_ARGS                                                                                 \
+    const unsigned long long *data, const unsigned char *splits, const float *bank_scales,         \
+        const unsigned *x, const unsigned *xs, const float *xt, const unsigned *ids,               \
+        __nv_bfloat16 *result
 #define NS_TILED_ARGS                                                                              \
     const unsigned long long *data, const unsigned char *splits, const unsigned *x,                \
         const unsigned *xs, const float *xt, const unsigned *sorted_routes,                        \
         const unsigned *tile_experts, const unsigned *tile_starts, const unsigned *tile_lens,      \
         const unsigned *tile_count, __nv_bfloat16 *out_bf16, unsigned num_tokens,                  \
         unsigned num_routes
+#define NS_V3_TILED_ARGS                                                                           \
+    const unsigned long long *data, const unsigned char *splits, const float *bank_scales,         \
+        const unsigned *x, const unsigned *xs, const float *xt, const unsigned *sorted_routes,     \
+        const unsigned *tile_experts, const unsigned *tile_starts, const unsigned *tile_lens,      \
+        const unsigned *tile_count, __nv_bfloat16 *out_bf16, unsigned num_tokens,                  \
+        unsigned num_routes
 
 extern "C" __global__ void tc_gate_ns(NS_ARGS) {
-    routed_ns<true>(data, splits, x, xs, xt, ids, result);
+    routed_ns<true, false>(data, splits, nullptr, x, xs, xt, ids, result);
 }
 extern "C" __global__ void tc_down_ns(NS_ARGS) {
-    routed_ns<false>(data, splits, x, xs, xt, ids, result);
+    routed_ns<false, false>(data, splits, nullptr, x, xs, xt, ids, result);
+}
+extern "C" __global__ void tc_gate_ns_v3(NS_V3_ARGS) {
+    routed_ns<true, true>(data, splits, bank_scales, x, xs, xt, ids, result);
+}
+extern "C" __global__ void tc_down_ns_v3(NS_V3_ARGS) {
+    routed_ns<false, true>(data, splits, bank_scales, x, xs, xt, ids, result);
 }
 extern "C" __global__ void tc_gate_ns_m16(NS_ARGS) {
-    routed_ns_m16<true>(data, splits, x, xs, xt, ids, result);
+    routed_ns_m16<true, false>(data, splits, nullptr, x, xs, xt, ids, result);
 }
 extern "C" __global__ void tc_down_ns_m16(NS_ARGS) {
-    routed_ns_m16<false>(data, splits, x, xs, xt, ids, result);
+    routed_ns_m16<false, false>(data, splits, nullptr, x, xs, xt, ids, result);
+}
+extern "C" __global__ void tc_gate_ns_v3_m16(NS_V3_ARGS) {
+    routed_ns_m16<true, true>(data, splits, bank_scales, x, xs, xt, ids, result);
+}
+extern "C" __global__ void tc_down_ns_v3_m16(NS_V3_ARGS) {
+    routed_ns_m16<false, true>(data, splits, bank_scales, x, xs, xt, ids, result);
 }
 extern "C" __global__ void tc_gate_ns_tiled(NS_TILED_ARGS) {
-    routed_ns_tiled<true>(data, splits, x, xs, xt, sorted_routes, tile_experts, tile_starts,
-                          tile_lens, tile_count, out_bf16, num_tokens, num_routes);
+    routed_ns_tiled<true, false>(data, splits, nullptr, x, xs, xt, sorted_routes, tile_experts,
+                                 tile_starts, tile_lens, tile_count, out_bf16, num_tokens,
+                                 num_routes);
 }
 extern "C" __global__ void tc_down_ns_tiled(NS_TILED_ARGS) {
-    routed_ns_tiled<false>(data, splits, x, xs, xt, sorted_routes, tile_experts, tile_starts,
-                           tile_lens, tile_count, out_bf16, num_tokens, num_routes);
+    routed_ns_tiled<false, false>(data, splits, nullptr, x, xs, xt, sorted_routes, tile_experts,
+                                  tile_starts, tile_lens, tile_count, out_bf16, num_tokens,
+                                  num_routes);
+}
+extern "C" __global__ void tc_gate_ns_v3_tiled(NS_V3_TILED_ARGS) {
+    routed_ns_tiled<true, true>(data, splits, bank_scales, x, xs, xt, sorted_routes, tile_experts,
+                                tile_starts, tile_lens, tile_count, out_bf16, num_tokens,
+                                num_routes);
+}
+extern "C" __global__ void tc_down_ns_v3_tiled(NS_V3_TILED_ARGS) {
+    routed_ns_tiled<false, true>(data, splits, bank_scales, x, xs, xt, sorted_routes, tile_experts,
+                                 tile_starts, tile_lens, tile_count, out_bf16, num_tokens,
+                                 num_routes);
+}
+
+// Compacted M=16 verify kernel for neuron-split W2/W3 experts: 4-warp K-split keeps
+// register pressure <= 48 regs/thread for full Blackwell occupancy while halving empty
+// CTAs via a bounded Y-grid stride loop (`grid.y = 64`) and `__ldg` read-only loads.
+template <bool GateUp, bool V3 = false>
+static __device__ __forceinline__ void routed_ns_m16_compact(
+    const unsigned long long *__restrict__ data,
+    const unsigned char *__restrict__ splits,
+    const float *__restrict__ bank_scales,
+    const unsigned *__restrict__ x,
+    const unsigned *__restrict__ xs,
+    const float *__restrict__ xt,
+    const unsigned *__restrict__ sorted_routes,
+    const unsigned *__restrict__ tile_experts,
+    const unsigned *__restrict__ tile_starts,
+    const unsigned *__restrict__ tile_lens,
+    const unsigned *__restrict__ tile_count,
+    __nv_bfloat16 *__restrict__ result
+) {
+    const unsigned num_tiles = __ldg(tile_count);
+    if (blockIdx.y >= num_tiles)
+        return;
+
+    constexpr unsigned K = GateUp ? 2048u : 512u;
+    constexpr unsigned N = GateUp ? 1024u : 2048u;
+    constexpr unsigned M = GateUp ? 16u : 128u;
+    constexpr unsigned chunks = K / 64u;
+    constexpr unsigned kw = K / 8u;
+
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned slice = threadIdx.x >> 5;
+    const unsigned warps = blockDim.x >> 5;
+    const unsigned grp = lane >> 2;
+    const unsigned part = lane & 3u;
+    const unsigned row0 = blockIdx.x * 16u + grp;
+    const unsigned row1 = row0 + 8u;
+    const unsigned rt = GateUp ? (blockIdx.x & 31u) : blockIdx.x;
+    extern __shared__ float partial[];
+
+    for (unsigned tile_idx = blockIdx.y; tile_idx < num_tiles; tile_idx += gridDim.y) {
+        const unsigned expert = __ldg(tile_experts + tile_idx);
+        const unsigned start = __ldg(tile_starts + tile_idx);
+        const unsigned len = __ldg(tile_lens + tile_idx);
+        const bool has_hi = len > 8u;
+
+        const int route_lo =
+            (grp < len) ? static_cast<int>(__ldg(sorted_routes + start + grp)) : -1;
+        const int src_lo = (route_lo >= 0) ? (GateUp ? (route_lo >> 3) : route_lo) : -1;
+        const int route_hi = (has_hi && (8u + grp) < len)
+            ? static_cast<int>(__ldg(sorted_routes + start + 8u + grp))
+            : -1;
+        const int src_hi = (route_hi >= 0) ? (GateUp ? (route_hi >> 3) : route_hi) : -1;
+
+        const unsigned *__restrict__ w =
+            reinterpret_cast<const unsigned *>(__ldg(data + expert));
+        unsigned s;
+        float b_scale = 1.f / 512.f;
+        if constexpr (GateUp) {
+            const unsigned side = blockIdx.x >> 5;
+            if constexpr (V3) {
+                const unsigned s_gate = __ldg(splits + 2u * expert);
+                s = side ? __ldg(splits + 2u * expert + 1u) : s_gate;
+                if (side)
+                    w += static_cast<size_t>(69632u + s_gate * 4096u);
+                b_scale = __ldg(bank_scales + 2u * expert + side);
+            } else {
+                s = __ldg(splits + expert);
+                w += static_cast<size_t>(side) * (69632u + s * 4096u);
+            }
+        } else {
+            s = __ldg(splits + expert);
+            if constexpr (V3)
+                b_scale = __ldg(bank_scales + expert);
+        }
+        const unsigned *__restrict__ w3_b = w;
+        const unsigned char *__restrict__ sc3 =
+            reinterpret_cast<const unsigned char *>(w + s * 12288u);
+        const unsigned *__restrict__ w2_b = w + s * 12800u;
+        const unsigned char *__restrict__ sc2 =
+            reinterpret_cast<const unsigned char *>(w2_b + (8u - s) * 8192u);
+        const bool gu_is_w3 = GateUp && (rt < s * 4u);
+
+        float sums_lo[4] = {};
+        float sums_hi[4] = {};
+        for (unsigned j = slice; j < chunks; j += warps) {
+            const unsigned tile_k = j * 8u + part;
+            unsigned a, b, c, d, sa;
+            if constexpr (GateUp) {
+                if (gu_is_w3) {
+                    load_w3v2_tile(w3_b, sc3, rt * 32u + j, lane, grp, part, a, b, c, d, sa);
+                } else {
+                    load_w2_tile(w2_b, sc2, (rt - s * 4u) * 32u + j, lane, grp, part, a, b, c, d,
+                                 sa);
+                }
+            } else {
+                if (j < s) {
+                    load_w3v2_tile(w3_b, sc3, rt * s + j, lane, grp, part, a, b, c, d, sa);
+                } else {
+                    load_w2_tile(w2_b, sc2, rt * (8u - s) + (j - s), lane, grp, part, a, b, c, d,
+                                 sa);
+                }
+            }
+#pragma unroll
+            for (unsigned pass = 0u; pass < 2u; ++pass) {
+                const unsigned base = (pass * M + unsigned(max(src_lo, 0))) * kw + tile_k;
+                const unsigned b0 = src_lo >= 0 ? __ldg(x + base) : 0u;
+                const unsigned b1 = src_lo >= 0 ? __ldg(x + base + 4u) : 0u;
+                const unsigned sb = (src_lo >= 0 && part == 0u)
+                                        ? __ldg(xs + (pass * M + unsigned(src_lo)) * chunks + j)
+                                        : 0u;
+                dot(sums_lo, a, b, c, d, b0, b1, sa, sb);
+            }
+            if (has_hi) {
+#pragma unroll
+                for (unsigned pass = 0u; pass < 2u; ++pass) {
+                    const unsigned base = (pass * M + unsigned(max(src_hi, 0))) * kw + tile_k;
+                    const unsigned b0 = src_hi >= 0 ? __ldg(x + base) : 0u;
+                    const unsigned b1 = src_hi >= 0 ? __ldg(x + base + 4u) : 0u;
+                    const unsigned sb =
+                        (src_hi >= 0 && part == 0u)
+                            ? __ldg(xs + (pass * M + unsigned(src_hi)) * chunks + j)
+                            : 0u;
+                    dot(sums_hi, a, b, c, d, b0, b1, sa, sb);
+                }
+            }
+        }
+
+        if (warps > 1u) {
+            if (slice) {
+#pragma unroll
+                for (unsigned i = 0u; i < 4u; ++i)
+                    partial[(slice * 8u + i) * 32u + lane] = sums_lo[i];
+                if (has_hi) {
+#pragma unroll
+                    for (unsigned i = 0u; i < 4u; ++i)
+                        partial[(slice * 8u + 4u + i) * 32u + lane] = sums_hi[i];
+                }
+            }
+            __syncthreads();
+            if (slice == 0u) {
+                for (unsigned j = 1u; j < warps; ++j) {
+#pragma unroll
+                    for (unsigned i = 0u; i < 4u; ++i)
+                        sums_lo[i] += partial[(j * 8u + i) * 32u + lane];
+                    if (has_hi) {
+#pragma unroll
+                        for (unsigned i = 0u; i < 4u; ++i)
+                            sums_hi[i] += partial[(j * 8u + 4u + i) * 32u + lane];
+                    }
+                }
+            }
+        }
+
+        if (slice == 0u) {
+#pragma unroll
+            for (unsigned i = 0u; i < 2u; ++i) {
+                const unsigned slot = part * 2u + i;
+                if (slot < len) {
+                    const unsigned route = __ldg(sorted_routes + start + slot);
+                    const unsigned tok = route >> 3;
+                    const float f = __ldg(xt + (GateUp ? tok : route)) * b_scale;
+                    result[route * N + row0] = __float2bfloat16_rn(sums_lo[i] * f);
+                    result[route * N + row1] = __float2bfloat16_rn(sums_lo[2u + i] * f);
+                }
+            }
+            if (has_hi) {
+#pragma unroll
+                for (unsigned i = 0u; i < 2u; ++i) {
+                    const unsigned slot = 8u + part * 2u + i;
+                    if (slot < len) {
+                        const unsigned route = __ldg(sorted_routes + start + slot);
+                        const unsigned tok = route >> 3;
+                        const float f = __ldg(xt + (GateUp ? tok : route)) * b_scale;
+                        result[route * N + row0] = __float2bfloat16_rn(sums_hi[i] * f);
+                        result[route * N + row1] = __float2bfloat16_rn(sums_hi[2u + i] * f);
+                    }
+                }
+            }
+        }
+        if (tile_idx + gridDim.y < num_tiles) {
+            __syncthreads();
+        }
+    }
+}
+
+#define NS_COMPACT_M16_ARGS                                                                        \
+    const unsigned long long *data, const unsigned char *splits, const unsigned *x,                \
+        const unsigned *xs, const float *xt, const unsigned *sorted_routes,                        \
+        const unsigned *tile_experts, const unsigned *tile_starts, const unsigned *tile_lens,      \
+        const unsigned *tile_count, __nv_bfloat16 *result
+#define NS_V3_COMPACT_M16_ARGS                                                                     \
+    const unsigned long long *data, const unsigned char *splits, const float *bank_scales,         \
+        const unsigned *x, const unsigned *xs, const float *xt, const unsigned *sorted_routes,     \
+        const unsigned *tile_experts, const unsigned *tile_starts, const unsigned *tile_lens,      \
+        const unsigned *tile_count, __nv_bfloat16 *result
+extern "C" __global__ void tc_gate_ns_m16_compact(NS_COMPACT_M16_ARGS) {
+    routed_ns_m16_compact<true, false>(data, splits, nullptr, x, xs, xt, sorted_routes,
+                                       tile_experts, tile_starts, tile_lens, tile_count, result);
+}
+extern "C" __global__ void tc_down_ns_m16_compact(NS_COMPACT_M16_ARGS) {
+    routed_ns_m16_compact<false, false>(data, splits, nullptr, x, xs, xt, sorted_routes,
+                                        tile_experts, tile_starts, tile_lens, tile_count, result);
+}
+extern "C" __global__ void tc_gate_ns_v3_m16_compact(NS_V3_COMPACT_M16_ARGS) {
+    routed_ns_m16_compact<true, true>(data, splits, bank_scales, x, xs, xt, sorted_routes,
+                                      tile_experts, tile_starts, tile_lens, tile_count, result);
+}
+extern "C" __global__ void tc_down_ns_v3_m16_compact(NS_V3_COMPACT_M16_ARGS) {
+    routed_ns_m16_compact<false, true>(data, splits, bank_scales, x, xs, xt, sorted_routes,
+                                       tile_experts, tile_starts, tile_lens, tile_count, result);
 }
 extern "C" __global__ void tc_swiglu(const __nv_bfloat16 *z, __nv_bfloat16 *y) {
     unsigned i = blockIdx.x * blockDim.x + threadIdx.x, r = i / 512, c = i % 512;
@@ -1032,11 +1508,12 @@ extern "C" __global__ void tc_swiglu(const __nv_bfloat16 *z, __nv_bfloat16 *y) {
     y[i] = __float2bfloat16_rn((gate / (1 + expf(-gate))) * up);
 }
 
-// Fused SwiGLU + 2-pass FP4 residual activation pack for `[m, 512]` (m = 64 routes).
-// Eliminates writing/reading `exp_act` through DRAM and 40 `ion_pack_a4r` launches/step.
-// Grid: (m, 1, 1), Block: (256, 1, 1) -> each thread owns one pair (2*t, 2*t + 1) of width 512.
-extern "C" __global__ void tc_swiglu_pack_a4r(const __nv_bfloat16 *z, unsigned *values,
-                                              unsigned char *scales, float *row_scale, unsigned m) {
+// Fused SwiGLU + optional chunk-local Q_64 + 2-pass FP4 residual activation pack for `[m, 512]`.
+// Grid: (m, 1, 1), Block: (256, 1, 1) -> each warp owns one complete 64-neuron chunk (zero SMEM).
+template <bool Hadamard64>
+static __device__ __forceinline__ void swiglu_pack_a4r_impl(const __nv_bfloat16 *z,
+                                                            unsigned *values, unsigned char *scales,
+                                                            float *row_scale, unsigned m) {
     __shared__ float warp_max[8];
     unsigned row = blockIdx.x, t = threadIdx.x, lane = t & 31u, group = t >> 5;
     unsigned col = t * 2u;
@@ -1047,6 +1524,9 @@ extern "C" __global__ void tc_swiglu_pack_a4r(const __nv_bfloat16 *z, unsigned *
     float2 v = make_float2(
         __bfloat162float(__float2bfloat16_rn((g0 / (1.0f + expf(-g0))) * u0)),
         __bfloat162float(__float2bfloat16_rn((g1 / (1.0f + expf(-g1))) * u1)));
+    if constexpr (Hadamard64) {
+        ion_hadamard_64_warp(v, lane);
+    }
 
     float max_abs = fmaxf(fabsf(v.x), fabsf(v.y));
 #pragma unroll
@@ -1100,4 +1580,14 @@ extern "C" __global__ void tc_swiglu_pack_a4r(const __nv_bfloat16 *z, unsigned *
         if ((lane & 7u) == 0u)
             scales[pass * (size_t)m * (k / 16u) + (t >> 3)] = sb;
     }
+}
+
+extern "C" __global__ void tc_swiglu_pack_a4r(const __nv_bfloat16 *z, unsigned *values,
+                                              unsigned char *scales, float *row_scale, unsigned m) {
+    swiglu_pack_a4r_impl<false>(z, values, scales, row_scale, m);
+}
+extern "C" __global__ void tc_swiglu_pack_a4r_h64(const __nv_bfloat16 *z, unsigned *values,
+                                                  unsigned char *scales, float *row_scale,
+                                                  unsigned m) {
+    swiglu_pack_a4r_impl<true>(z, values, scales, row_scale, m);
 }
