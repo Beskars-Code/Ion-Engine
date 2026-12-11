@@ -1,18 +1,16 @@
-//! Axum HTTP and SSE handlers for the OpenAI-compatible API and `/metrics`.
-
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Json;
 use axum::http::StatusCode;
-use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::sse::Event;
 use axum::response::{IntoResponse, Response};
 use ion_engine::SamplingParams;
 use ion_model::ChatMessage;
 use tokio::sync::{OwnedRwLockReadGuard, mpsc};
-use tokio_stream::wrappers::ReceiverStream;
 
+use super::sse::sse_response;
 use super::types::{
     ChatChoice, ChatChunkChoice, ChatCompletionChunk, ChatCompletionRequest,
     ChatCompletionResponse, ChatDelta, ChatMessageOutput, CompletionChoice, CompletionChunk,
@@ -347,8 +345,6 @@ fn stream_chat_sse(
                     completion_tokens,
                     finish_reason,
                 } => {
-                    // Release GPU residency as soon as generation finishes; final SSE
-                    // delivery is bounded separately by `SSE_SEND_TIMEOUT`.
                     residency_guard.take();
                     if !sent_role {
                         let role_chunk = ChatCompletionChunk {
@@ -391,7 +387,6 @@ fn stream_chat_sse(
                         }),
                     };
                     let _ = send_json_event(&sse_tx, &done_chunk).await;
-                    let _ = send_raw_event(&sse_tx, Event::default().data("[DONE]")).await;
                     return;
                 }
                 StreamEvent::Failed(message) => {
@@ -408,9 +403,7 @@ fn stream_chat_sse(
         )
         .await;
     });
-    Sse::new(ReceiverStream::new(sse_rx))
-        .keep_alive(KeepAlive::default())
-        .into_response()
+    sse_response(sse_rx)
 }
 
 async fn collect_completion_json(
@@ -543,7 +536,6 @@ fn stream_completion_sse(
                         }),
                     };
                     let _ = send_json_event(&sse_tx, &chunk).await;
-                    let _ = send_raw_event(&sse_tx, Event::default().data("[DONE]")).await;
                     return;
                 }
                 StreamEvent::Failed(message) => {
@@ -560,9 +552,7 @@ fn stream_completion_sse(
         )
         .await;
     });
-    Sse::new(ReceiverStream::new(sse_rx))
-        .keep_alive(KeepAlive::default())
-        .into_response()
+    sse_response(sse_rx)
 }
 
 async fn send_raw_event(

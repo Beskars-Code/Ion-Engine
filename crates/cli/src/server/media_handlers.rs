@@ -1,6 +1,3 @@
-//! HTTP/SSE handlers for multi-model selection, image generation/editing,
-//! video generation, job progress/cancellation, and generated media artifacts.
-
 use std::convert::Infallible;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,21 +7,17 @@ use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use axum::http::{HeaderValue, StatusCode, header};
-use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::sse::Event;
 use axum::response::{IntoResponse, Response};
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64;
-use ion_engine::media::codec::{decode_image_bytes, inspect_image_dimensions};
-use ion_engine::media::{
-    MAX_AGGREGATE_INPUT_PIXELS, MAX_IMAGE_INPUTS, MAX_INPUT_IMAGE_DIM, MAX_VIDEO_REFERENCES,
-};
-use ion_engine::{ImageBuffer, ImageRequest, VideoRequest};
+use ion_engine::media::{MAX_IMAGE_INPUTS, MAX_VIDEO_REFERENCES};
+use ion_engine::{ImageRequest, VideoRequest};
 use ion_model::ModelKind;
 use tokio::sync::{broadcast, mpsc};
-use tokio_stream::wrappers::ReceiverStream;
 
+use super::attachments::{decode_attachments, decode_image_inputs, decode_video_inputs};
 use super::handlers;
 use super::hub::{HubError, ServerHub, is_terminal_status};
+use super::sse::sse_response;
 use super::telemetry::TelemetrySnapshot;
 use super::types::{
     ChatCompletionRequest, CompletionRequest, ErrorDetail, ErrorEnvelope,
@@ -33,8 +26,6 @@ use super::types::{
 };
 use super::worker::ServerStatusSnapshot;
 
-/// Maximum encoded bytes accepted for a single base64 image attachment (24 MiB).
-const MAX_ENCODED_IMAGE_BYTES: usize = 24 * 1024 * 1024;
 static NEXT_MEDIA_SEED: LazyLock<AtomicU64> = LazyLock::new(|| {
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -198,7 +189,6 @@ async fn handle_image_request(
             format!("model `{}` does not support image_edit", manifest.id),
         );
     }
-    // Validate cheap scalar bounds & attachment count before decoding any images.
     if req.input_images.len() > MAX_IMAGE_INPUTS {
         return api_error(
             StatusCode::BAD_REQUEST,
@@ -226,33 +216,16 @@ async fn handle_image_request(
             e.to_string(),
         );
     }
-    let mut running_pixels = 0u64;
-    let raw_payloads_and_dims =
-        match parse_b64_headers_checked(&req.input_images, &mut running_pixels) {
-            Ok(items) => items,
-            Err(msg) => return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg),
-        };
-    let dims: Vec<(u32, u32)> = raw_payloads_and_dims.iter().map(|(_, d)| *d).collect();
-    if let Err(e) = ion_engine::media::factory::validate_family_image_headers(
-        &manifest,
-        &dims,
-        image_req.guidance_scale,
-    ) {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            e.to_string(),
-        );
-    }
-    let input_images: Vec<ImageBuffer> = match raw_payloads_and_dims
-        .iter()
-        .map(|(raw, _)| decode_image_bytes(raw).map_err(|e| e.to_string()))
-        .collect()
+    let attachment_manifest = manifest.clone();
+    let guidance_scale = image_req.guidance_scale;
+    image_req.input_images = match decode_attachments(move || {
+        decode_image_inputs(&attachment_manifest, guidance_scale, &req.input_images)
+    })
+    .await
     {
-        Ok(imgs) => imgs,
-        Err(msg) => return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg),
+        Ok(images) => images,
+        Err(err) => return hub_error_response(err),
     };
-    image_req.input_images = input_images;
     if let Err(e) = image_req.validate(&manifest) {
         return api_error(
             StatusCode::BAD_REQUEST,
@@ -280,7 +253,9 @@ async fn handle_image_request(
     }
 
     match done_rx.await {
-        Ok(Ok(resp)) => Json(resp).into_response(),
+        Ok(Ok(resp)) => tokio::task::spawn_blocking(move || Json(resp).into_response())
+            .await
+            .unwrap_or_else(|err| hub_error_response(HubError::Internal(err.to_string()))),
         Ok(Err(err)) => hub_error_response(err),
         Err(_) => api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -338,7 +313,6 @@ pub async fn video_generations(
         lora: req.lora.or_else(|| d.lora.clone()),
         lora_strength: req.lora_strength.unwrap_or(1.0),
     };
-    // Validate cheap scalar bounds & LoRA allowlist before inspecting or decoding frames.
     if let Err(e) = video_req.validate(&manifest) {
         return api_error(
             StatusCode::BAD_REQUEST,
@@ -366,58 +340,20 @@ pub async fn video_generations(
         );
     }
 
-    // Inspect EVERY attachment header and enforce cumulative pixel limits BEFORE decoding RGBA.
-    let mut running_pixels = 0u64;
-    let first_raw = match req
-        .first_frame_b64
-        .as_deref()
-        .map(|s| decode_b64_and_check_header(s, &mut running_pixels))
-        .transpose()
+    let video_req = match decode_attachments(move || {
+        decode_video_inputs(
+            &mut video_req,
+            req.first_frame_b64.as_deref(),
+            req.last_frame_b64.as_deref(),
+            &req.reference_images_b64,
+        )?;
+        Ok::<_, String>(video_req)
+    })
+    .await
     {
-        Ok(v) => v,
-        Err(msg) => return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg),
+        Ok(request) => request,
+        Err(err) => return hub_error_response(err),
     };
-    let last_raw = match req
-        .last_frame_b64
-        .as_deref()
-        .map(|s| decode_b64_and_check_header(s, &mut running_pixels))
-        .transpose()
-    {
-        Ok(v) => v,
-        Err(msg) => return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg),
-    };
-    let ref_raws = match parse_b64_headers_checked(&req.reference_images_b64, &mut running_pixels) {
-        Ok(v) => v,
-        Err(msg) => return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg),
-    };
-
-    let first_frame = match first_raw
-        .as_ref()
-        .map(|(raw, _)| decode_image_bytes(raw).map_err(|e| e.to_string()))
-        .transpose()
-    {
-        Ok(v) => v,
-        Err(msg) => return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg),
-    };
-    let last_frame = match last_raw
-        .as_ref()
-        .map(|(raw, _)| decode_image_bytes(raw).map_err(|e| e.to_string()))
-        .transpose()
-    {
-        Ok(v) => v,
-        Err(msg) => return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg),
-    };
-    let reference_images: Vec<ImageBuffer> = match ref_raws
-        .iter()
-        .map(|(raw, _)| decode_image_bytes(raw).map_err(|e| e.to_string()))
-        .collect()
-    {
-        Ok(v) => v,
-        Err(msg) => return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg),
-    };
-    video_req.first_frame = first_frame;
-    video_req.last_frame = last_frame;
-    video_req.reference_images = reference_images;
     if let Err(e) = video_req.validate(&manifest) {
         return api_error(
             StatusCode::BAD_REQUEST,
@@ -509,9 +445,6 @@ pub async fn job_events(State(hub): State<ServerHub>, Path(job_id): Path<String>
                             }
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {
-                            // Slow subscriber lagged: emit authoritative latest snapshot
-                            // if still retained; if evicted from retention, keep draining
-                            // rx so any buffered terminal event still reaches the client.
                             if let Some(latest) = hub_bg.get_job(&jid) {
                                 let terminal = is_terminal_status(&latest.status);
                                 if let Ok(json) = serde_json::to_string(&latest)
@@ -537,9 +470,7 @@ pub async fn job_events(State(hub): State<ServerHub>, Path(job_id): Path<String>
             }
         }
     });
-    Sse::new(ReceiverStream::new(stream_rx))
-        .keep_alive(KeepAlive::default())
-        .into_response()
+    sse_response(stream_rx)
 }
 
 pub async fn get_artifact(
@@ -559,59 +490,9 @@ pub async fn get_artifact(
             header::CONTENT_TYPE,
             HeaderValue::from_static(art.content_type),
         )],
-        (*art.bytes).clone(),
+        art.bytes,
     )
         .into_response()
-}
-
-type EncodedImageHeader = (Vec<u8>, (u32, u32));
-
-/// Validates encoded size, image header dimensions, and cumulative pixel bounds
-/// BEFORE decoding any image into uncompressed RGBA pixels.
-fn parse_b64_headers_checked(
-    items: &[String],
-    running_pixels: &mut u64,
-) -> Result<Vec<EncodedImageHeader>, String> {
-    let mut out = Vec::with_capacity(items.len());
-    for s in items {
-        out.push(decode_b64_and_check_header(s, running_pixels)?);
-    }
-    Ok(out)
-}
-
-fn decode_b64_and_check_header(
-    s: &str,
-    running_pixels: &mut u64,
-) -> Result<(Vec<u8>, (u32, u32)), String> {
-    let payload = s.split_once(',').map_or(s, |(_, rhs)| rhs).trim();
-    if payload.len() > (MAX_ENCODED_IMAGE_BYTES * 4) / 3 + 4 {
-        return Err(format!(
-            "encoded image exceeds {} MiB limit",
-            MAX_ENCODED_IMAGE_BYTES / (1024 * 1024)
-        ));
-    }
-    let raw = BASE64
-        .decode(payload)
-        .map_err(|e| format!("invalid base64 image: {e}"))?;
-    if raw.len() > MAX_ENCODED_IMAGE_BYTES {
-        return Err(format!(
-            "decoded image file exceeds {} MiB limit",
-            MAX_ENCODED_IMAGE_BYTES / (1024 * 1024)
-        ));
-    }
-    let (w, h) = inspect_image_dimensions(&raw).map_err(|e| e.to_string())?;
-    if w == 0 || h == 0 || w > MAX_INPUT_IMAGE_DIM || h > MAX_INPUT_IMAGE_DIM {
-        return Err(format!(
-            "input image {w}x{h} exceeds maximum 1..={MAX_INPUT_IMAGE_DIM}"
-        ));
-    }
-    *running_pixels = running_pixels.saturating_add((w as u64).saturating_mul(h as u64));
-    if *running_pixels > MAX_AGGREGATE_INPUT_PIXELS {
-        return Err(format!(
-            "aggregate input image area exceeds {MAX_AGGREGATE_INPUT_PIXELS} pixels"
-        ));
-    }
-    Ok((raw, (w, h)))
 }
 
 fn json_rejection_error(err: JsonRejection) -> Response {

@@ -1,11 +1,11 @@
-//! OpenAI-compatible multi-model HTTP/SSE server for `ion serve`.
-
+mod attachments;
 mod handlers;
 mod hub;
 mod media_handlers;
 mod reasoning;
 pub use reasoning::ReasoningEffort;
 mod metrics;
+mod sse;
 mod telemetry;
 mod types;
 mod worker;
