@@ -1,3 +1,4 @@
+#include "gdn_tree_conv.cuh"
 
 #include <cuda_bf16.h>
 #include <stdint.h>
@@ -357,7 +358,9 @@ static __device__ __forceinline__ void bf16_mma16_tile(
     uint32_t k,
     uint32_t split_k,
     float* __restrict__ splitk_buf,
-    uint32_t* __restrict__ splitk_cnt
+    uint32_t* __restrict__ splitk_cnt,
+    uint32_t tile,
+    uint32_t split
 ) {
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t slice = threadIdx.x >> 5;
@@ -367,7 +370,7 @@ static __device__ __forceinline__ void bf16_mma16_tile(
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const uint32_t k32 = k >> 5;
     const uint32_t tiles_per_split = (k32 + split_k - 1u) / split_k;
-    const uint32_t kt_start = blockIdx.y * tiles_per_split;
+    const uint32_t kt_start = split * tiles_per_split;
     const uint32_t kt_end = (kt_start + tiles_per_split < k32) ? (kt_start + tiles_per_split) : k32;
 
     const uint32_t w_row = row0 + grp;
@@ -422,9 +425,9 @@ static __device__ __forceinline__ void bf16_mma16_tile(
 
     if (split_k > 1u) {
         float4* tile_base = reinterpret_cast<float4*>(splitk_buf)
-            + static_cast<size_t>(blockIdx.x) * 512u;
+            + static_cast<size_t>(tile) * 512u;
         asm volatile("st.global.cg.v4.f32 [%0], {%1, %2, %3, %4};"
-                     :: "l"(&tile_base[static_cast<size_t>(blockIdx.y) * 32u + lane]),
+                     :: "l"(&tile_base[static_cast<size_t>(split) * 32u + lane]),
                         "f"(d0), "f"(d1), "f"(d2), "f"(d3)
                      : "memory");
         __threadfence();
@@ -434,7 +437,7 @@ static __device__ __forceinline__ void bf16_mma16_tile(
             uint32_t prev;
             asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
                          : "=r"(prev)
-                         : "l"(&splitk_cnt[blockIdx.x])
+                         : "l"(&splitk_cnt[tile])
                          : "memory");
             is_last = (prev + 1u == split_k) ? 1u : 0u;
         }
@@ -455,7 +458,7 @@ static __device__ __forceinline__ void bf16_mma16_tile(
         __syncwarp();
         if (lane == 0u) {
             asm volatile("st.release.gpu.global.u32 [%0], 0;"
-                         :: "l"(&splitk_cnt[blockIdx.x])
+                         :: "l"(&splitk_cnt[tile])
                          : "memory");
         }
     }
@@ -471,7 +474,7 @@ static __device__ __forceinline__ void bf16_mma16_tile(
         if (col1 < n) y[static_cast<size_t>(grp + 8u) * n + col1] = __float2bfloat16(d3);
     }
 #else
-    if (blockIdx.y != 0u) return;
+    if (split != 0u) return;
     for (uint32_t r = 0u; r < 8u; ++r) {
         uint32_t row = row0 + r;
         if (row < n) {
@@ -494,7 +497,24 @@ extern "C" __global__ void ion_bf16_mma16(
 ) {
     const uint32_t row0 = blockIdx.x * 8u;
     if (row0 >= n) return;
-    bf16_mma16_tile(w, x, y, row0, m, n, k, split_k, splitk_buf, splitk_cnt);
+    bf16_mma16_tile(w, x, y, row0, m, n, k, split_k, splitk_buf, splitk_cnt, blockIdx.x, blockIdx.y);
+}
+
+extern "C" __global__ void ion_bf16_mma16_gdn_conv(
+    const __nv_bfloat16* w, const __nv_bfloat16* x, __nv_bfloat16* ab,
+    float* splitk_buf, uint32_t* splitk_cnt,
+    const __nv_bfloat16* raw, const __nv_bfloat16* weight, const __nv_bfloat16* tail,
+    __nv_bfloat16* conv, const int32_t* ancestors, uint32_t channels
+) {
+    const uint32_t conv_tiles = (channels + 127u) / 128u;
+    if (blockIdx.x < conv_tiles) {
+        gdn_tree_conv4_tile<128>(raw, weight, tail, conv, ancestors, 16u, channels, blockIdx.x);
+        return;
+    }
+    const uint32_t ab_block = blockIdx.x - conv_tiles;
+    const uint32_t tile = ab_block % 8u;
+    bf16_mma16_tile(w, x, ab, tile * 8u, 16u, 64u, 2048u, 8u, splitk_buf, splitk_cnt,
+                   tile, ab_block / 8u);
 }
 
 extern "C" __global__ void ion_bf16_gemm_small_m_pair(
@@ -537,9 +557,9 @@ extern "C" __global__ void ion_bf16_mma16_pair(
     const uint32_t tile = blockIdx.x;
     if (tile >= n1_tiles + n2_tiles) return;
     if (tile < n1_tiles) {
-        bf16_mma16_tile(w1, x, y1, tile * 8u, m, n1, k, split_k, splitk_buf, splitk_cnt);
+        bf16_mma16_tile(w1, x, y1, tile * 8u, m, n1, k, split_k, splitk_buf, splitk_cnt, blockIdx.x, blockIdx.y);
     } else {
-        bf16_mma16_tile(w2, x, y2, (tile - n1_tiles) * 8u, m, n2, k, split_k, splitk_buf, splitk_cnt);
+        bf16_mma16_tile(w2, x, y2, (tile - n1_tiles) * 8u, m, n2, k, split_k, splitk_buf, splitk_cnt, blockIdx.x, blockIdx.y);
     }
 }
 

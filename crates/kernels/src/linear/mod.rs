@@ -209,6 +209,18 @@ pub trait LinearBackend {
         Ok(false)
     }
 
+    unsafe fn try_forward_with_gdn_conv(
+        &self,
+        _stream: &Stream,
+        _weights: &LinearWeights,
+        _x: DevicePtr,
+        _y: DevicePtr,
+        _conv: &crate::ops::GdnConvArgs,
+        _ancestors: DevicePtr,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     unsafe fn try_forward_with_moe_route(
         &self,
         _stream: &Stream,

@@ -267,6 +267,56 @@ impl LinearBackend for Bf16CublasLt {
         Ok(())
     }
 
+    unsafe fn try_forward_with_gdn_conv(
+        &self,
+        stream: &Stream,
+        weights: &LinearWeights,
+        x: DevicePtr,
+        y: DevicePtr,
+        conv: &crate::ops::GdnConvArgs,
+        ancestors: DevicePtr,
+    ) -> Result<bool> {
+        if conv.tokens != 16
+            || conv.conv_k != 4
+            || weights.in_features != 2048
+            || weights.out_features != 64
+            || weights.data.0 % 16 != 0
+            || x.0 % 16 != 0
+        {
+            return Ok(false);
+        }
+        let (Ok(module), Ok(scratch)) = (self.gemv_module(), self.splitk_scratch()) else {
+            return Ok(false);
+        };
+        let partial = scratch.accum.device_ptr();
+        let counts = scratch.counts.device_ptr();
+        let mut params = [
+            (&raw const weights.data.0).cast_mut().cast::<c_void>(),
+            (&raw const x.0).cast_mut().cast(),
+            (&raw const y.0).cast_mut().cast(),
+            (&raw const partial.0).cast_mut().cast(),
+            (&raw const counts.0).cast_mut().cast(),
+            (&raw const conv.qkv_in.0).cast_mut().cast(),
+            (&raw const conv.conv_w.0).cast_mut().cast(),
+            (&raw const conv.conv_tail.0).cast_mut().cast(),
+            (&raw const conv.qkv_out.0).cast_mut().cast(),
+            (&raw const ancestors.0).cast_mut().cast(),
+            (&raw const conv.qkv_dim).cast_mut().cast(),
+        ];
+        unsafe {
+            module.function(c"ion_bf16_mma16_gdn_conv")?.launch(
+                stream,
+                LaunchConfig {
+                    grid: [conv.qkv_dim.div_ceil(128) + 64, 1, 1],
+                    block: [128, 1, 1],
+                    shared_mem_bytes: 0,
+                },
+                &mut params,
+            )?;
+        }
+        Ok(true)
+    }
+
     unsafe fn forward_pair(
         &self,
         stream: &Stream,

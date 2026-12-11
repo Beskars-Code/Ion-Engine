@@ -908,26 +908,29 @@ impl Qwen4Runtime {
                             self.scratch.x_norm.device_ptr(),
                             n,
                         )?;
-                        self.linear.forward(
+                        let conv = GdnConvArgs {
+                            qkv_in: raw_qkv,
+                            conv_w: w.conv_w,
+                            conv_tail: state.conv_tail.device_ptr(),
+                            qkv_out: self.scratch.qkv_conv.device_ptr(),
+                            tokens: n_u32,
+                            qkv_dim,
+                            conv_k: *conv_kernel,
+                        };
+                        let x = self.scratch.x_norm.device_ptr();
+                        let ab = self.scratch.ab_raw.device_ptr();
+                        if !self.linear.try_forward_with_gdn_conv(
                             &self.stream,
                             &w.in_proj_ab,
-                            self.scratch.x_norm.device_ptr(),
-                            self.scratch.ab_raw.device_ptr(),
-                            n,
-                        )?;
-                        self.ops.gdn_conv_readonly_tree(
-                            &self.stream,
-                            GdnConvArgs {
-                                qkv_in: raw_qkv,
-                                conv_w: w.conv_w,
-                                conv_tail: state.conv_tail.device_ptr(),
-                                qkv_out: self.scratch.qkv_conv.device_ptr(),
-                                tokens: n_u32,
-                                qkv_dim,
-                                conv_k: *conv_kernel,
-                            },
+                            x,
+                            ab,
+                            &conv,
                             conv_anc_ptr,
-                        )?;
+                        )? {
+                            self.linear.forward(&self.stream, &w.in_proj_ab, x, ab, n)?;
+                            self.ops
+                                .gdn_conv_readonly_tree(&self.stream, conv, conv_anc_ptr)?;
+                        }
                         self.ops.gdn_verify_readonly128_tree(
                             &self.stream,
                             GdnRecurrenceArgs {

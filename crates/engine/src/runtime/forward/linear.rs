@@ -4,7 +4,7 @@ use ion_hal::{DevicePtr, Stream};
 use ion_kernels::linear::{
     LinearBackend, LinearWeights, SharedDequantGemm, WeightFormat, backend_for_shared,
 };
-use ion_kernels::ops::MoeRouteArgs;
+use ion_kernels::ops::{GdnConvArgs, MoeRouteArgs};
 
 use crate::error::Result;
 
@@ -72,6 +72,20 @@ impl LinearDispatcher {
         let backend = self.backend(&mut map, weights.format)?;
         unsafe { backend.forward(stream, weights, x, y, tokens)? };
         Ok(())
+    }
+
+    pub(super) unsafe fn try_forward_with_gdn_conv(
+        &self,
+        stream: &Stream,
+        weights: &LinearWeights,
+        x: DevicePtr,
+        y: DevicePtr,
+        conv: &GdnConvArgs,
+        ancestors: DevicePtr,
+    ) -> Result<bool> {
+        let mut map = self.backends.borrow_mut();
+        let backend = self.backend(&mut map, weights.format)?;
+        unsafe { Ok(backend.try_forward_with_gdn_conv(stream, weights, x, y, conv, ancestors)?) }
     }
 
     pub(super) unsafe fn try_forward_with_moe_route(
