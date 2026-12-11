@@ -49,17 +49,17 @@ pub struct SharedDequantGemm(Rc<DequantGemmState>);
 #[derive(Default)]
 struct DequantGemmState {
     gemm: OnceCell<DequantGemm>,
-    fp4_prefill_rows: Cell<usize>,
+    fp4_prefill: Cell<bool>,
 }
 
 struct Fp4PrefillScope {
     state: Rc<DequantGemmState>,
-    previous: usize,
+    previous: bool,
 }
 
 impl Drop for Fp4PrefillScope {
     fn drop(&mut self) {
-        self.state.fp4_prefill_rows.set(self.previous);
+        self.state.fp4_prefill.set(self.previous);
     }
 }
 
@@ -69,15 +69,15 @@ impl SharedDequantGemm {
     }
 
     #[must_use]
-    pub fn scope_fp4_prefill(&self, rows: usize) -> impl Drop + use<> {
+    pub fn scope_fp4_prefill(&self, enabled: bool) -> impl Drop + use<> {
         Fp4PrefillScope {
             state: self.0.clone(),
-            previous: self.0.fp4_prefill_rows.replace(rows),
+            previous: self.0.fp4_prefill.replace(enabled),
         }
     }
 
-    pub(crate) fn fp4_prefill_rows(&self) -> usize {
-        self.0.fp4_prefill_rows.get()
+    pub(crate) fn fp4_prefill_enabled(&self) -> bool {
+        self.0.fp4_prefill.get()
     }
 
     pub(crate) fn get_or_init(&self) -> Option<&DequantGemm> {
