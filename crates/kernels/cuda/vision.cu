@@ -32,54 +32,54 @@ extern "C" __global__ void ion_groupnorm_3d_f32(
     uint32_t c_per_g = c / groups;
     uint32_t c_start = g * c_per_g;
     uint32_t t_start = t_isolated ? t_idx : 0u;
-    uint32_t t_end   = t_isolated ? (t_idx + 1u) : t_dim;
     uint64_t hw = static_cast<uint64_t>(h) * w;
     uint64_t thw = static_cast<uint64_t>(t_dim) * hw;
-    uint64_t count = static_cast<uint64_t>(c_per_g) * (t_end - t_start) * hw;
+    uint64_t channel_span = t_isolated ? hw : thw;
+    uint64_t count = static_cast<uint64_t>(c_per_g) * channel_span;
+    uint64_t start = static_cast<uint64_t>(c_start) * thw + static_cast<uint64_t>(t_start) * hw;
 
     extern __shared__ float smem[];
     float* s_sum = smem;
     float* s_sq  = smem + blockDim.x;
 
     float sum = 0.0f;
-    float sq  = 0.0f;
     for (uint64_t i = threadIdx.x; i < count; i += blockDim.x) {
-        uint64_t rem = i;
-        uint32_t loc_c = static_cast<uint32_t>(rem / ((t_end - t_start) * hw));
-        rem -= static_cast<uint64_t>(loc_c) * (t_end - t_start) * hw;
-        uint32_t loc_t = static_cast<uint32_t>(rem / hw);
-        uint64_t pix = rem - static_cast<uint64_t>(loc_t) * hw;
-        uint64_t pos = static_cast<uint64_t>(c_start + loc_c) * thw
-                     + static_cast<uint64_t>(t_start + loc_t) * hw + pix;
-        float v = x[pos];
-        sum += v;
-        sq  += v * v;
+        uint64_t pos = start + (i / channel_span) * thw + i % channel_span;
+        sum += x[pos];
     }
     s_sum[threadIdx.x] = sum;
-    s_sq[threadIdx.x]  = sq;
     __syncthreads();
 
     for (uint32_t stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
         if (threadIdx.x < stride) {
             s_sum[threadIdx.x] += s_sum[threadIdx.x + stride];
-            s_sq[threadIdx.x]  += s_sq[threadIdx.x + stride];
         }
         __syncthreads();
     }
 
     float mean = s_sum[0] / static_cast<float>(count);
-    float var  = fmaxf(s_sq[0] / static_cast<float>(count) - mean * mean, 0.0f);
+    float sq = 0.0f;
+    for (uint64_t i = threadIdx.x; i < count; i += blockDim.x) {
+        uint64_t pos = start + (i / channel_span) * thw + i % channel_span;
+        float centered = x[pos] - mean;
+        sq += centered * centered;
+    }
+    s_sq[threadIdx.x] = sq;
+    __syncthreads();
+
+    for (uint32_t stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) {
+            s_sq[threadIdx.x] += s_sq[threadIdx.x + stride];
+        }
+        __syncthreads();
+    }
+
+    float var = s_sq[0] / static_cast<float>(count);
     float inv_std = rsqrtf(var + eps);
 
     for (uint64_t i = threadIdx.x; i < count; i += blockDim.x) {
-        uint64_t rem = i;
-        uint32_t loc_c = static_cast<uint32_t>(rem / ((t_end - t_start) * hw));
-        rem -= static_cast<uint64_t>(loc_c) * (t_end - t_start) * hw;
-        uint32_t loc_t = static_cast<uint32_t>(rem / hw);
-        uint64_t pix = rem - static_cast<uint64_t>(loc_t) * hw;
-        uint32_t ch = c_start + loc_c;
-        uint64_t pos = static_cast<uint64_t>(ch) * thw
-                     + static_cast<uint64_t>(t_start + loc_t) * hw + pix;
+        uint32_t ch = c_start + static_cast<uint32_t>(i / channel_span);
+        uint64_t pos = start + (i / channel_span) * thw + i % channel_span;
         float y = (x[pos] - mean) * inv_std;
         if (weight) y *= weight[ch];
         if (bias)   y += bias[ch];

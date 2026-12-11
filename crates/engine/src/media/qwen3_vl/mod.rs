@@ -23,7 +23,7 @@ use crate::media::streaming::{
 };
 
 use self::mrope::{build_mrope_tables, build_qwen3vl_positions};
-use self::vision::{EncodedImage, encode_image_vit};
+use self::vision::{EncodedImage, ImageNormalization, encode_image_vit_with_normalization};
 
 /// Prompt formatting mode for Qwen3-VL conditioning.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,6 +149,7 @@ impl PromptCache {
 pub struct Qwen3VlEncoder {
     cfg: Qwen3VlConfig,
     tokenizer: Tokenizer,
+    image_normalization: ImageNormalization,
     weights: WeightIndex,
     effective_layers: usize,
     visual_prefix: &'static str,
@@ -163,6 +164,7 @@ impl Qwen3VlEncoder {
         num_layers_override: Option<usize>,
     ) -> Result<Self> {
         let tokenizer = Tokenizer::from_file(tokenizer_path)?;
+        let image_normalization = ImageNormalization::load(tokenizer_path)?;
         let weights = WeightIndex::open_files(weight_paths)?;
         let effective_layers = cfg.effective_text_layers(num_layers_override);
         let visual_prefix = if weights.contains("model.visual.patch_embed.proj.weight") {
@@ -179,6 +181,7 @@ impl Qwen3VlEncoder {
         Ok(Self {
             cfg,
             tokenizer,
+            image_normalization,
             weights,
             effective_layers,
             visual_prefix,
@@ -203,7 +206,7 @@ impl Qwen3VlEncoder {
     ) -> Result<Qwen3VlOutput> {
         let mut encoded_imgs = Vec::with_capacity(images.len());
         for img in images {
-            encoded_imgs.push(encode_image_vit(
+            encoded_imgs.push(encode_image_vit_with_normalization(
                 &self.cfg.vision_config,
                 &self.weights,
                 self.visual_prefix,
@@ -211,6 +214,7 @@ impl Qwen3VlEncoder {
                 linear,
                 stream,
                 img,
+                self.image_normalization,
             )?);
         }
 
@@ -265,7 +269,7 @@ impl Qwen3VlEncoder {
         let up_buf = GpuBuffer::alloc(seq_len * tc.intermediate_size * 2)?;
 
         if self.effective_layers > 0 {
-            let slot_bytes = self.estimate_text_layer_bytes(0);
+            let slot_bytes = self.text_staging_slot_bytes(self.effective_layers);
             let mut staging = DoubleBufferedStaging::new(slot_bytes)?;
             let mut cur_layer = {
                 let slot = staging.begin_pack(0)?;
@@ -438,7 +442,7 @@ impl Qwen3VlEncoder {
         let up_buf = GpuBuffer::alloc(seq_len * tc.intermediate_size * 2)?;
 
         let layers_to_run = max_tap + 1;
-        let slot_bytes = self.estimate_text_layer_bytes(0);
+        let slot_bytes = self.text_staging_slot_bytes(layers_to_run);
         let mut staging = DoubleBufferedStaging::new(slot_bytes)?;
         let mut cur_layer = {
             let slot = staging.begin_pack(0)?;
@@ -778,6 +782,13 @@ impl Qwen3VlEncoder {
         }
         hidden.write_from_host_on_stream(stream, &host)?;
         Ok(())
+    }
+
+    fn text_staging_slot_bytes(&self, layers: usize) -> usize {
+        (0..layers)
+            .map(|idx| self.estimate_text_layer_bytes(idx))
+            .max()
+            .unwrap_or(0)
     }
 
     fn estimate_text_layer_bytes(&self, layer_idx: usize) -> usize {

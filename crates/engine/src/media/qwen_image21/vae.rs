@@ -393,7 +393,8 @@ impl QwenImage21Vae {
         let tile_latent = pick_decode_tile_latent(free_vram_bytes);
         if lh <= tile_latent && lw <= tile_latent {
             check_cancelled(cancel)?;
-            return self.decode_tile(ops, linear, stream, latents, lh, lw);
+            let (pixels, w, h) = self.decode_tile(ops, linear, stream, latents, lh, lw)?;
+            return chw_f32_to_rgba(&pixels, self.cfg.out_channels, w as u32, h as u32);
         }
         self.decode_tiled(ops, linear, stream, latents, lh, lw, tile_latent, cancel)
     }
@@ -418,8 +419,10 @@ impl QwenImage21Vae {
         let ys = tile_spans(lh, tile_latent, stride);
         let xs = tile_spans(lw, tile_latent, stride);
 
-        let mut accum_rgba = vec![0.0f32; out_h * out_w * 4];
-        let mut accum_w = vec![0.0f32; out_h * out_w];
+        let channels = self.cfg.out_channels.min(4);
+        let out_area = out_h * out_w;
+        let mut accum_chw = vec![0.0f32; channels * out_area];
+        let mut accum_w = vec![0.0f32; out_area];
 
         for &(y0, y1) in &ys {
             let th = y1 - y0;
@@ -432,7 +435,8 @@ impl QwenImage21Vae {
                 let wx = feather_weights_1d(tile_w_px, overlap_px, x0 > 0, x1 < lw);
 
                 let tile_lat = slice_latent_tile(latents, self.cfg.z_dim, lh, lw, y0, y1, x0, x1);
-                let tile_img = self.decode_tile(ops, linear, stream, &tile_lat, th, tw)?;
+                let (tile_chw, _, _) = self.decode_tile(ops, linear, stream, &tile_lat, th, tw)?;
+                let tile_area = tile_h_px * tile_w_px;
                 let py0 = y0 * scale;
                 let px0 = x0 * scale;
 
@@ -441,27 +445,27 @@ impl QwenImage21Vae {
                     for (dx, &fx) in wx.iter().enumerate() {
                         let gx = px0 + dx;
                         let w = fy * fx;
-                        let src = (dy * tile_w_px + dx) * 4;
+                        let src = dy * tile_w_px + dx;
                         let dst_px = gy * out_w + gx;
-                        let dst = dst_px * 4;
                         accum_w[dst_px] += w;
-                        for c in 0..4 {
-                            accum_rgba[dst + c] += (tile_img.rgba[src + c] as f32) * w;
+                        for c in 0..channels {
+                            accum_chw[c * out_area + dst_px] += tile_chw[c * tile_area + src] * w;
                         }
                     }
                 }
             }
         }
 
-        let mut rgba = vec![255u8; out_h * out_w * 4];
-        for (p, &w_sum) in accum_w.iter().enumerate() {
-            let inv = if w_sum > 1e-6 { 1.0 / w_sum } else { 0.0 };
-            let base = p * 4;
-            for c in 0..4 {
-                rgba[base + c] = (accum_rgba[base + c] * inv).round().clamp(0.0, 255.0) as u8;
+        for channel in accum_chw.chunks_mut(out_area) {
+            for (sample, &weight) in channel.iter_mut().zip(&accum_w) {
+                *sample = if weight > 1e-6 {
+                    *sample / weight
+                } else {
+                    -1.0
+                };
             }
         }
-        ImageBuffer::new(out_w as u32, out_h as u32, rgba)
+        chw_f32_to_rgba(&accum_chw, channels, out_w as u32, out_h as u32)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -473,7 +477,7 @@ impl QwenImage21Vae {
         latents: &[f32],
         lh: usize,
         lw: usize,
-    ) -> Result<ImageBuffer> {
+    ) -> Result<(Vec<f32>, usize, usize)> {
         let spatial = lh * lw;
         let mut unnorm = vec![0f32; self.cfg.z_dim * spatial];
         for c in 0..self.cfg.z_dim {
@@ -702,7 +706,7 @@ impl QwenImage21Vae {
             .scratch
             .borrow()
             .read_slot_f32(out_slot, self.cfg.out_channels * cur_h * cur_w)?;
-        chw_f32_to_rgba(&pixels, self.cfg.out_channels, cur_w as u32, cur_h as u32)
+        Ok((pixels, cur_w, cur_h))
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -184,12 +184,11 @@ impl Ideogram46DiT {
             + final_linear.vram_bytes()
             + (ind_txt.bytes() + ind_ref.bytes() + ind_img.bytes()) as u64;
 
-        let block_est = if cfg.num_layers > 0 {
-            estimate_block_bytes(&weights, 0) as u64
-        } else {
-            0
-        };
-        let all_blocks_bytes = block_est * (cfg.num_layers as u64);
+        let block_sizes: Vec<_> = (0..cfg.num_layers)
+            .map(|idx| estimate_block_bytes(&weights, idx) as u64)
+            .collect();
+        let slot_bytes = block_sizes.iter().copied().max().unwrap_or(0);
+        let all_blocks_bytes: u64 = block_sizes.iter().sum();
 
         const ACT_RESERVE_FULL: u64 = 2_400_000_000;
         const ACT_RESERVE_STREAM: u64 = 2_600_000_000;
@@ -201,13 +200,13 @@ impl Ideogram46DiT {
                 resident_blocks.push(load_resident_block(&weights, &cfg, i)?);
             }
         } else {
-            let stage_pair = 2 * block_est;
+            let stage_pair = 2 * slot_bytes;
             let mut budget =
                 free_vram_bytes.saturating_sub(global_bytes + stage_pair + ACT_RESERVE_STREAM);
-            for i in 0..cfg.num_layers {
-                if budget >= block_est {
+            for (i, &block_bytes) in block_sizes.iter().enumerate() {
+                if budget >= block_bytes {
                     let blk = load_resident_block(&weights, &cfg, i)?;
-                    budget = budget.saturating_sub(block_est);
+                    budget -= block_bytes;
                     resident_blocks.push(blk);
                 } else {
                     break;
@@ -216,7 +215,7 @@ impl Ideogram46DiT {
         }
 
         let staging = if resident_blocks.len() < cfg.num_layers {
-            Some(DoubleBufferedStaging::new(block_est as usize)?)
+            Some(DoubleBufferedStaging::new(slot_bytes as usize)?)
         } else {
             None
         };

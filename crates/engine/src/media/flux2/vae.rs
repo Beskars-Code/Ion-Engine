@@ -640,7 +640,9 @@ impl Flux2Vae {
         let ov_lat = VAE_TILE_OVERLAP * 2; // 16 -> 128px
         if lat_h <= tile_lat && lat_w <= tile_lat {
             check_cancelled(cancel)?;
-            return self.decode_tile_raw_32ch(ops, linear, stream, z_32ch, lat_h, lat_w);
+            let (pixels, w, h) =
+                self.decode_tile_raw_32ch(ops, linear, stream, z_32ch, lat_h, lat_w)?;
+            return rgb_chw_f32_to_rgba(&pixels, w, h);
         }
         let scale = self.cfg.vae_scale_factor();
         let out_h = lat_h * scale;
@@ -650,8 +652,9 @@ impl Flux2Vae {
         let ys = tile_spans(lat_h, tile_lat, stride);
         let xs = tile_spans(lat_w, tile_lat, stride);
 
-        let mut accum_rgba = vec![0.0f32; out_h * out_w * 4];
-        let mut accum_w = vec![0.0f32; out_h * out_w];
+        let out_area = out_h * out_w;
+        let mut accum_rgb = vec![0.0f32; 3 * out_area];
+        let mut accum_w = vec![0.0f32; out_area];
 
         for &(y0, y1) in &ys {
             let th = y1 - y0;
@@ -673,7 +676,9 @@ impl Flux2Vae {
                     x0,
                     x1,
                 );
-                let tile_img = self.decode_tile_raw_32ch(ops, linear, stream, &tile_z, th, tw)?;
+                let (tile_rgb, _, _) =
+                    self.decode_tile_raw_32ch(ops, linear, stream, &tile_z, th, tw)?;
+                let tile_area = tile_h_px * tile_w_px;
                 let py0 = y0 * scale;
                 let px0 = x0 * scale;
                 for (dy, &fy) in wy.iter().enumerate() {
@@ -681,26 +686,17 @@ impl Flux2Vae {
                     for (dx, &fx) in wx.iter().enumerate() {
                         let gx = px0 + dx;
                         let w = fy * fx;
-                        let src = (dy * tile_w_px + dx) * 4;
+                        let src = dy * tile_w_px + dx;
                         let dst_px = gy * out_w + gx;
-                        let dst = dst_px * 4;
                         accum_w[dst_px] += w;
                         for c in 0..3 {
-                            accum_rgba[dst + c] += (tile_img.rgba[src + c] as f32) * w;
+                            accum_rgb[c * out_area + dst_px] += tile_rgb[c * tile_area + src] * w;
                         }
                     }
                 }
             }
         }
-        let mut rgba = vec![255u8; out_h * out_w * 4];
-        for (p, &w_sum) in accum_w.iter().enumerate() {
-            let inv = if w_sum > 1e-6 { 1.0 / w_sum } else { 0.0 };
-            let base = p * 4;
-            for c in 0..3 {
-                rgba[base + c] = (accum_rgba[base + c] * inv).round().clamp(0.0, 255.0) as u8;
-            }
-        }
-        ImageBuffer::new(out_w as u32, out_h as u32, rgba)
+        finish_rgb_tiles(accum_rgb, &accum_w, out_w, out_h)
     }
 
     fn decode_tile_raw_32ch(
@@ -711,7 +707,7 @@ impl Flux2Vae {
         z_32ch: &[f32],
         lat_h: usize,
         lat_w: usize,
-    ) -> Result<ImageBuffer> {
+    ) -> Result<(Vec<f32>, usize, usize)> {
         let mut cur_h = lat_h;
         let mut cur_w = lat_w;
         let mut ch = self.cfg.latent_channels;
@@ -857,7 +853,7 @@ impl Flux2Vae {
 
         stream.synchronize()?;
         let rgb_chw = x.read_f32(self.cfg.out_channels * cur_h * cur_w)?;
-        rgb_chw_f32_to_rgba(&rgb_chw, cur_w, cur_h)
+        Ok((rgb_chw, cur_w, cur_h))
     }
 
     /// Decodes BN-normalized packed `[128, lh, lw]` F32 latents into an RGBA8 image
@@ -875,7 +871,8 @@ impl Flux2Vae {
     ) -> Result<ImageBuffer> {
         if lh <= VAE_TILE_PACKED && lw <= VAE_TILE_PACKED {
             check_cancelled(cancel)?;
-            return self.decode_tile(ops, linear, stream, packed_latents, lh, lw);
+            let (pixels, w, h) = self.decode_tile(ops, linear, stream, packed_latents, lh, lw)?;
+            return rgb_chw_f32_to_rgba(&pixels, w, h);
         }
         self.decode_tiled(ops, linear, stream, packed_latents, lh, lw, cancel)
     }
@@ -899,8 +896,9 @@ impl Flux2Vae {
         let ys = tile_spans(lh, VAE_TILE_PACKED, stride);
         let xs = tile_spans(lw, VAE_TILE_PACKED, stride);
 
-        let mut accum_rgba = vec![0.0f32; out_h * out_w * 4];
-        let mut accum_w = vec![0.0f32; out_h * out_w];
+        let out_area = out_h * out_w;
+        let mut accum_rgb = vec![0.0f32; 3 * out_area];
+        let mut accum_w = vec![0.0f32; out_area];
 
         for &(y0, y1) in &ys {
             let th = y1 - y0;
@@ -922,7 +920,8 @@ impl Flux2Vae {
                     x0,
                     x1,
                 );
-                let tile_img = self.decode_tile(ops, linear, stream, &tile_lat, th, tw)?;
+                let (tile_rgb, _, _) = self.decode_tile(ops, linear, stream, &tile_lat, th, tw)?;
+                let tile_area = tile_h_px * tile_w_px;
                 let py0 = y0 * scale;
                 let px0 = x0 * scale;
 
@@ -931,27 +930,18 @@ impl Flux2Vae {
                     for (dx, &fx) in wx.iter().enumerate() {
                         let gx = px0 + dx;
                         let w = fy * fx;
-                        let src = (dy * tile_w_px + dx) * 4;
+                        let src = dy * tile_w_px + dx;
                         let dst_px = gy * out_w + gx;
-                        let dst = dst_px * 4;
                         accum_w[dst_px] += w;
-                        for c in 0..4 {
-                            accum_rgba[dst + c] += (tile_img.rgba[src + c] as f32) * w;
+                        for c in 0..3 {
+                            accum_rgb[c * out_area + dst_px] += tile_rgb[c * tile_area + src] * w;
                         }
                     }
                 }
             }
         }
 
-        let mut rgba = vec![255u8; out_h * out_w * 4];
-        for (p, &w_sum) in accum_w.iter().enumerate() {
-            let inv = if w_sum > 1e-6 { 1.0 / w_sum } else { 0.0 };
-            let base = p * 4;
-            for c in 0..3 {
-                rgba[base + c] = (accum_rgba[base + c] * inv).round().clamp(0.0, 255.0) as u8;
-            }
-        }
-        ImageBuffer::new(out_w as u32, out_h as u32, rgba)
+        finish_rgb_tiles(accum_rgb, &accum_w, out_w, out_h)
     }
 
     fn decode_tile(
@@ -962,7 +952,7 @@ impl Flux2Vae {
         packed_latents: &[f32],
         lh: usize,
         lw: usize,
-    ) -> Result<ImageBuffer> {
+    ) -> Result<(Vec<f32>, usize, usize)> {
         let patch_ch = self.cfg.patch_channels();
         let spatial = lh * lw;
         let mut denorm = vec![0.0f32; patch_ch * spatial];
@@ -1120,7 +1110,7 @@ impl Flux2Vae {
 
         stream.synchronize()?;
         let rgb_chw = x.read_f32(self.cfg.out_channels * cur_h * cur_w)?;
-        rgb_chw_f32_to_rgba(&rgb_chw, cur_w, cur_h)
+        Ok((rgb_chw, cur_w, cur_h))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1592,6 +1582,19 @@ fn rgba_to_rgb_chw_f32(img: &ImageBuffer) -> Vec<f32> {
         }
     }
     out
+}
+
+fn finish_rgb_tiles(mut rgb: Vec<f32>, weights: &[f32], w: usize, h: usize) -> Result<ImageBuffer> {
+    for channel in rgb.chunks_mut(weights.len()) {
+        for (sample, &weight) in channel.iter_mut().zip(weights) {
+            *sample = if weight > 1e-6 {
+                *sample / weight
+            } else {
+                -1.0
+            };
+        }
+    }
+    rgb_chw_f32_to_rgba(&rgb, w, h)
 }
 
 fn rgb_chw_f32_to_rgba(chw: &[f32], w: usize, h: usize) -> Result<ImageBuffer> {

@@ -36,26 +36,36 @@ extern "C" __global__ void ion_layernorm_bf16(
     __nv_bfloat16* r_out = out + static_cast<uint64_t>(row) * dim;
 
     float sum = 0.0f;
-    float sq  = 0.0f;
     for (uint32_t i = threadIdx.x; i < dim; i += blockDim.x) {
-        float v = __bfloat162float(r_in[i]);
-        sum += v;
-        sq  += v * v;
+        sum += __bfloat162float(r_in[i]);
     }
     s_sum[threadIdx.x] = sum;
-    s_sq[threadIdx.x]  = sq;
     __syncthreads();
 
     for (uint32_t stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
         if (threadIdx.x < stride) {
             s_sum[threadIdx.x] += s_sum[threadIdx.x + stride];
-            s_sq[threadIdx.x]  += s_sq[threadIdx.x + stride];
         }
         __syncthreads();
     }
 
     float mean = s_sum[0] / static_cast<float>(dim);
-    float var = fmaxf(s_sq[0] / static_cast<float>(dim) - mean * mean, 0.0f);
+    float sq = 0.0f;
+    for (uint32_t i = threadIdx.x; i < dim; i += blockDim.x) {
+        float centered = __bfloat162float(r_in[i]) - mean;
+        sq += centered * centered;
+    }
+    s_sq[threadIdx.x] = sq;
+    __syncthreads();
+
+    for (uint32_t stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) {
+            s_sq[threadIdx.x] += s_sq[threadIdx.x + stride];
+        }
+        __syncthreads();
+    }
+
+    float var = s_sq[0] / static_cast<float>(dim);
     float inv_std = rsqrtf(var + eps);
 
     for (uint32_t i = threadIdx.x; i < dim; i += blockDim.x) {
@@ -1206,6 +1216,7 @@ extern "C" __global__ __launch_bounds__(128) void ion_flash_attn_mma_d256_bf16(
 //      Q@K^T and P@V with per-query-row Q FP8 scaling and base-2 online softmax.
 // ---------------------------------------------------------------------------
 
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 890
 __device__ __forceinline__ uint16_t pack_f32x2_to_fp8x2_u16(float a, float b) {
     __nv_fp8x2_storage_t v = __nv_cvt_float2_to_fp8x2(
         make_float2(a, b),
@@ -1226,14 +1237,12 @@ __device__ __forceinline__ void mma_m16n8k32_e4m3(
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1
 ) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
     asm volatile(
         "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
         : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
     );
-#endif
 }
 
 // Pass 1a: Per-head channel mean of K[kv_len, kv_heads, 128] into pre-zeroed `k_mean[kv_heads, 128]`.
@@ -1850,6 +1859,8 @@ extern "C" __global__ __launch_bounds__(256) void ion_flash_attn_fp8_d128(
         }
     }
 }
+
+#endif
 
 // Deterministic Philox 4x32-10 + Box-Muller standard normal RNG on GPU.
 __device__ __forceinline__ void philox4x32_round(

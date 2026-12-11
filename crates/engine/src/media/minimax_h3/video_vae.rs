@@ -183,7 +183,10 @@ impl MiniMaxH3VideoVae {
             }
             VitDecoderBackend::Resident(blocks)
         } else {
-            let slot_bytes = self.estimate_vit_block_bytes(0);
+            let slot_bytes = (0..VIT_LAYERS)
+                .map(|idx| self.estimate_vit_block_bytes(idx))
+                .max()
+                .unwrap_or(0);
             VitDecoderBackend::Streaming(Box::new(DoubleBufferedStaging::new(slot_bytes)?))
         };
 

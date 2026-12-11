@@ -26,7 +26,8 @@ const MAX_QWEN_IMAGE_EDIT_PREFIX_KV_BYTES: u64 = 6_000_000_000;
 
 /// Maximum output pixel area for Qwen-Image-2.1 (`4096 x 4096`, 16.8 MP;
 /// spatial VAE tiling and 4096-token chunked DiT MLP keep VRAM bounded on 16 GB).
-const MAX_QWEN_IMAGE_OUTPUT_PIXELS: u64 = 4096 * 4096;
+const MAX_QWEN_IMAGE_OUTPUT_DIM: u64 = 4096;
+const MAX_QWEN_IMAGE_OUTPUT_PIXELS: u64 = MAX_QWEN_IMAGE_OUTPUT_DIM * MAX_QWEN_IMAGE_OUTPUT_DIM;
 
 /// Extension seam owning one media model family's manifest normalization,
 /// component requirements, request constraints, and GPU pipeline construction.
@@ -115,7 +116,7 @@ impl MediaFamily for QwenImage21Family {
         let area = (req.width as u64).saturating_mul(req.height as u64);
         if area > MAX_QWEN_IMAGE_OUTPUT_PIXELS {
             return Err(EngineError::InvalidMediaRequest(format!(
-                "Qwen-Image-2.1 output {}x{} ({area} px) exceeds the 16 GB single-GPU VAE decode limit ({MAX_QWEN_IMAGE_OUTPUT_PIXELS} px, e.g. 1536x1536)",
+                "Qwen-Image-2.1 output {}x{} ({area} px) exceeds the 16 GB single-GPU VAE decode limit ({MAX_QWEN_IMAGE_OUTPUT_PIXELS} px, e.g. {MAX_QWEN_IMAGE_OUTPUT_DIM}x{MAX_QWEN_IMAGE_OUTPUT_DIM})",
                 req.width, req.height
             )));
         }

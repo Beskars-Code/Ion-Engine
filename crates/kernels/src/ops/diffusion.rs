@@ -4,12 +4,13 @@
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
-use ion_hal::{DevicePtr, LaunchConfig, Stream};
+use ion_hal::{DevicePtr, Function, HalError, LaunchConfig, Stream};
 
 use super::{KernelOps, SageScratch, reduction_block};
-use crate::error::Result;
+use crate::error::{KernelError, Result};
 
 const BLOCK_1D: u32 = 256;
+const CUDA_ERROR_NOT_FOUND: i32 = 500;
 
 fn use_fp8_attn() -> bool {
     static FLAG: OnceLock<bool> = OnceLock::new();
@@ -373,9 +374,14 @@ impl KernelOps {
         Ok(())
     }
 
-    /// # Safety
-    /// Q/K/V/O buffers must match `DenseSdpaArgs` shapes and `head_dim <= 128`.
+    #[doc = "# Safety\nQ/K/V/O buffers must match `DenseSdpaArgs` shapes."]
     pub unsafe fn dense_sdpa_bf16(&self, stream: &Stream, args: &DenseSdpaArgs) -> Result<()> {
+        if args.head_dim > 128 && args.head_dim != 256 {
+            return Err(KernelError::InvalidArgs(format!(
+                "dense SDPA requires head_dim <= 128 or head_dim = 256, got {}",
+                args.head_dim
+            )));
+        }
         if args.q_len == 0 || args.q_heads == 0 {
             return Ok(());
         }
@@ -482,30 +488,50 @@ impl KernelOps {
         &self,
         stream: &Stream,
         args: &DenseSdpaArgs,
+        mode: u32,
+        aux: u32,
+    ) -> Result<bool> {
+        let f_fa = match self.diffusion.function(c"ion_flash_attn_fp8_d128") {
+            Ok(func) => func,
+            Err(HalError::Driver {
+                code: CUDA_ERROR_NOT_FOUND,
+                ..
+            }) => return Ok(false),
+            Err(err) => return Err(err.into()),
+        };
+        let num_tiles = args.kv_len.div_ceil(32) as usize;
+        let kv_heads = args.kv_heads as usize;
+        let mut guard = self.sage_scratch.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_none_or(|s| !s.fits(kv_heads, num_tiles)) {
+            *guard = None;
+            match SageScratch::allocate(kv_heads, num_tiles) {
+                Ok(s) => *guard = Some(s),
+                Err(_) => return Ok(false),
+            }
+        }
+        let scratch = guard.as_ref().expect("just initialized");
+        let launched =
+            unsafe { self.launch_dense_sdpa_fp8_d128(stream, args, mode, aux, f_fa, scratch) };
+        let completed = stream.synchronize();
+        drop(guard);
+        launched?;
+        completed?;
+        Ok(true)
+    }
+
+    unsafe fn launch_dense_sdpa_fp8_d128(
+        &self,
+        stream: &Stream,
+        args: &DenseSdpaArgs,
         mut mode: u32,
         mut aux: u32,
-    ) -> Result<bool> {
+        f_fa: Function<'_>,
+        scratch: &SageScratch,
+    ) -> Result<()> {
+        let (k_fp8, v_fp8_t, k_scales, k_mean, v_amax) = scratch.ptrs();
         let mut num_tiles = args.kv_len.div_ceil(32);
-        let kv_heads = args.kv_heads as usize;
-        let (k_fp8, v_fp8_t, k_scales, k_mean, v_amax) = {
-            let mut guard = self.sage_scratch.lock().unwrap_or_else(|e| e.into_inner());
-            let needs_alloc = guard
-                .as_ref()
-                .is_none_or(|s| !s.fits(kv_heads, num_tiles as usize));
-            if needs_alloc {
-                if guard.is_some() {
-                    stream.synchronize()?;
-                    *guard = None;
-                }
-                match SageScratch::allocate(kv_heads, num_tiles as usize) {
-                    Ok(s) => *guard = Some(s),
-                    Err(_) => return Ok(false),
-                }
-            }
-            guard.as_ref().expect("just initialized").ptrs()
-        };
 
-        let mean_bytes = kv_heads * 128 * 4;
+        let mean_bytes = args.kv_heads as usize * 128 * 4;
         unsafe {
             k_mean.zero_async(mean_bytes, stream)?;
             v_amax.zero_async(mean_bytes, stream)?;
@@ -611,7 +637,6 @@ impl KernelOps {
         }
 
         // Pass 3: FP8 Tensor-Core FlashAttention
-        let f_fa = self.diffusion.function(c"ion_flash_attn_fp8_d128")?;
         let mut p_fa = [
             (&raw mut q).cast::<c_void>(),
             (&raw mut k_fp8_p).cast::<c_void>(),
@@ -638,7 +663,7 @@ impl KernelOps {
                 &mut p_fa,
             )?;
         }
-        Ok(true)
+        Ok(())
     }
 
     /// # Safety

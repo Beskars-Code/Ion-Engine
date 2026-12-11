@@ -1,11 +1,14 @@
 //! 27-layer `Qwen3-VL` Vision Transformer (BF16) with 2D RoPE, 2x2 spatial
 //! patch merging, and DeepStack multi-level visual features (`[8, 16, 24]`).
 
+use std::io::ErrorKind;
+use std::path::Path;
+
 use ion_hal::{DevicePtr, Stream};
 use ion_kernels::KernelOps;
 use ion_kernels::linear::{MediaLinearRunner, MediaLinearWeight, MediaWeightEncoding};
 use ion_kernels::ops::{AttentionMaskMode, DenseSdpaArgs, LayerNormArgs, RopeTableArgs};
-use ion_model::{Dtype, Qwen3VlVisionConfig, WeightIndex};
+use ion_model::{Dtype, ModelError, Qwen3VlVisionConfig, WeightIndex};
 
 use super::mrope::build_vision_2d_rope;
 use crate::error::{EngineError, Result};
@@ -15,8 +18,46 @@ use crate::media::streaming::{
     GpuBuffer, LoadedLinear, bf16_bytes_to_f32, f32_to_bf16_bytes, load_bf16_vec_checked,
 };
 
-const IMAGENET_MEAN: [f32; 3] = [0.481_454_66, 0.457_827_5, 0.408_210_73];
-const IMAGENET_STD: [f32; 3] = [0.268_629_55, 0.261_302_6, 0.275_777_1];
+#[derive(Clone, Copy, serde::Deserialize)]
+#[serde(default)]
+pub(super) struct ImageNormalization {
+    image_mean: [f32; 3],
+    image_std: [f32; 3],
+}
+
+impl Default for ImageNormalization {
+    fn default() -> Self {
+        Self {
+            image_mean: [0.5; 3],
+            image_std: [0.5; 3],
+        }
+    }
+}
+
+impl ImageNormalization {
+    pub(super) fn load(tokenizer_path: &Path) -> Result<Self> {
+        let path = tokenizer_path.with_file_name("preprocessor_config.json");
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(source) if source.kind() == ErrorKind::NotFound => return Ok(Self::default()),
+            Err(source) => return Err(ModelError::Io { path, source }.into()),
+        };
+        let config: Self = serde_json::from_slice(&bytes).map_err(|source| ModelError::Json {
+            path: path.clone(),
+            source,
+        })?;
+        if config.image_mean.iter().any(|v| !v.is_finite())
+            || config.image_std.iter().any(|v| !v.is_finite() || *v <= 0.0)
+        {
+            return Err(ModelError::InvalidConfig(format!(
+                "{} requires finite image_mean and finite, positive image_std values",
+                path.display()
+            ))
+            .into());
+        }
+        Ok(config)
+    }
+}
 
 /// Visual embeddings produced for one input image.
 pub struct EncodedImage {
@@ -45,6 +86,29 @@ pub fn encode_image_vit(
     stream: &Stream,
     image: &ImageBuffer,
 ) -> Result<EncodedImage> {
+    encode_image_vit_with_normalization(
+        cfg,
+        weights,
+        prefix,
+        ops,
+        linear,
+        stream,
+        image,
+        ImageNormalization::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn encode_image_vit_with_normalization(
+    cfg: &Qwen3VlVisionConfig,
+    weights: &WeightIndex,
+    prefix: &str,
+    ops: &KernelOps,
+    linear: &MediaLinearRunner,
+    stream: &Stream,
+    image: &ImageBuffer,
+    normalization: ImageNormalization,
+) -> Result<EncodedImage> {
     let unit = (cfg.patch_size * cfg.spatial_merge_size) as u32;
     let (tw, th) = smart_resize_dims(image.width, image.height, unit, 384 * 384, 768 * 768);
     let resized = resize_image(image, tw, th)?;
@@ -53,8 +117,13 @@ pub fn encode_image_vit(
     let num_patches = grid_h * grid_w;
     let merge = cfg.spatial_merge_size;
 
-    let patches_bf16 =
-        extract_patches_bf16(&resized, cfg.patch_size, cfg.temporal_patch_size, merge);
+    let patches_bf16 = extract_patches_bf16(
+        &resized,
+        cfg.patch_size,
+        cfg.temporal_patch_size,
+        merge,
+        normalization,
+    );
     let patch_dim = cfg.in_channels * cfg.temporal_patch_size * cfg.patch_size * cfg.patch_size;
     let d = cfg.hidden_size;
 
@@ -523,6 +592,7 @@ fn extract_patches_bf16(
     patch: usize,
     temp_patch: usize,
     merge: usize,
+    normalization: ImageNormalization,
 ) -> Vec<u8> {
     let gh = (img.height as usize) / patch;
     let gw = (img.width as usize) / patch;
@@ -541,8 +611,9 @@ fn extract_patches_bf16(
                                 for dx in 0..patch {
                                     let idx =
                                         ((py0 + dy) * (img.width as usize) + (px0 + dx)) * 4 + c;
-                                    let v = (img.rgba[idx] as f32 / 255.0 - IMAGENET_MEAN[c])
-                                        / IMAGENET_STD[c];
+                                    let v = (img.rgba[idx] as f32 / 255.0
+                                        - normalization.image_mean[c])
+                                        / normalization.image_std[c];
                                     floats.push(v);
                                 }
                             }

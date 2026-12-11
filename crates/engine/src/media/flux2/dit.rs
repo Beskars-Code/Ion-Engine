@@ -289,18 +289,16 @@ impl Flux2DiT {
             + proj_out.vram_bytes();
 
         // Estimate exact block byte sizes to decide full-resident vs hybrid VRAM+PCIe streaming.
-        let double_est = if cfg.num_layers > 0 {
-            estimate_double_block_bytes(&weights, 0) as u64
-        } else {
-            0
-        };
-        let single_est = if cfg.num_single_layers > 0 {
-            estimate_single_block_bytes(&weights, 0) as u64
-        } else {
-            0
-        };
-        let all_blocks_bytes =
-            double_est * (cfg.num_layers as u64) + single_est * (cfg.num_single_layers as u64);
+        let double_block_bytes: Vec<_> = (0..cfg.num_layers)
+            .map(|idx| estimate_double_block_bytes(&weights, idx) as u64)
+            .collect();
+        let single_block_bytes: Vec<_> = (0..cfg.num_single_layers)
+            .map(|idx| estimate_single_block_bytes(&weights, idx) as u64)
+            .collect();
+        let double_slot_bytes = double_block_bytes.iter().copied().max().unwrap_or(0);
+        let single_slot_bytes = single_block_bytes.iter().copied().max().unwrap_or(0);
+        let all_double_bytes: u64 = double_block_bytes.iter().sum();
+        let all_blocks_bytes = all_double_bytes + single_block_bytes.iter().sum::<u64>();
 
         // Leave >= 2.6 GiB for activations, SageAttention scratch, and CUDA context when fully
         // resident; if streaming is needed, also reserve space for the 2 async staging slots.
@@ -320,9 +318,8 @@ impl Flux2DiT {
         } else {
             // Check whether all double blocks fit so staging only needs single-block slots (~920 MB
             // instead of ~1.85 GB), maximizing the number of resident blocks on 16 GB GPUs.
-            let all_double_bytes = double_est * (cfg.num_layers as u64);
-            let single_stage_pair = 2 * single_est;
-            let double_stage_pair = 2 * double_est.max(single_est);
+            let single_stage_pair = 2 * single_slot_bytes;
+            let double_stage_pair = 2 * double_slot_bytes.max(single_slot_bytes);
             const ACT_RESERVE_STREAM: u64 = 2_700_000_000;
 
             let can_pin_all_double = free_vram_bytes
@@ -335,20 +332,20 @@ impl Flux2DiT {
             let mut budget =
                 free_vram_bytes.saturating_sub(global_bytes + stage_reserve + ACT_RESERVE_STREAM);
 
-            for i in 0..cfg.num_layers {
-                if budget >= double_est {
+            for (i, &block_bytes) in double_block_bytes.iter().enumerate() {
+                if budget >= block_bytes {
                     let blk = load_resident_double_block(&weights, &cfg, i)?;
-                    budget = budget.saturating_sub(double_est);
+                    budget -= block_bytes;
                     resident_double.push(blk);
                 } else {
                     break;
                 }
             }
             if resident_double.len() == cfg.num_layers {
-                for i in 0..cfg.num_single_layers {
-                    if budget >= single_est {
+                for (i, &block_bytes) in single_block_bytes.iter().enumerate() {
+                    if budget >= block_bytes {
                         let blk = load_resident_single_block(&weights, &cfg, i)?;
-                        budget = budget.saturating_sub(single_est);
+                        budget -= block_bytes;
                         resident_single.push(blk);
                     } else {
                         break;
@@ -361,9 +358,9 @@ impl Flux2DiT {
         let need_stream_single = resident_single.len() < cfg.num_single_layers;
         let staging = if need_stream_double || need_stream_single {
             let slot_cap = if need_stream_double {
-                (double_est.max(single_est)) as usize
+                double_slot_bytes.max(single_slot_bytes) as usize
             } else {
-                single_est as usize
+                single_slot_bytes as usize
             };
             Some(DoubleBufferedStaging::new(slot_cap)?)
         } else {
