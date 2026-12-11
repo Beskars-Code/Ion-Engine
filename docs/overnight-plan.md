@@ -105,12 +105,12 @@ flowchart LR
 ## Work Backlog (9 Waves, 39 Tasks + Iterative Roofline Push)
 
 ### Wave 1: High-ROI Correctness Bugs & Zero-Risk Instant Speedups
-- [ ] **T01** - Prefill fast-path: skip intermediate `final_norm`, `lm_head`, and `stream.synchronize()` (`forward.rs`)
-- [ ] **T02** - Fix Qwen3-VL vision normalization (`mean/std = 0.5` from `preprocessor_config.json`) (`qwen3_vl/vision.rs`)
-- [ ] **T03** - Fix LLM CUDA hazards (`ion_fp8_hc_down16_reduce` OOB delete, `AdaptiveThreshold` MoE `0xFFFFFFFFu` sentinel, `ion_qsa_dedup_blocks` bounds check, async pinned `kv_block_table`) (`quant_linear.cu`, `moe.cu`, `qsa.cu`, `ops/qsa.rs`, `state.rs`)
-- [ ] **T04** - Fix media numerical, safety, and tile-blending bugs (SM>=89 FP8 attn gate, `head_dim` validation, BF16/F16 LoRA `.alpha`, two-pass variance, `f32` VAE tile feathering, `sage_scratch` lifetime, max-layer staging estimate, stale `factory.rs` error)
-- [ ] **T05** - Fix server busy-spin deadlock, multi-turn `</think>` prefix-cache break (target 99%+ hit), accurate media `out.steps` telemetry, cached 1s hardware snapshot, switching state, 422 `ErrorEnvelope`, monotonic/entropy default seed
-- [ ] **T06** - Zero-allocation BPE tokenizer (`>10x` faster 128K-512K tokenization) & cross-platform parallel PLE prefill (`bpe.rs`, `ple.rs`)
+- [x] **T01** - Prefill fast-path: skip intermediate `final_norm`, `lm_head`, and `stream.synchronize()` (`forward.rs`)
+- [x] **T02** - Fix Qwen3-VL vision normalization (`mean/std = 0.5` from `preprocessor_config.json`) (`qwen3_vl/vision.rs`)
+- [x] **T03** - Fix LLM CUDA hazards (`ion_fp8_hc_down16_reduce` OOB delete, `AdaptiveThreshold` MoE `0xFFFFFFFFu` sentinel, `ion_qsa_dedup_blocks` bounds check, async pinned `kv_block_table`) (`quant_linear.cu`, `moe.cu`, `qsa.cu`, `ops/qsa.rs`, `state.rs`)
+- [x] **T04** - Fix media numerical, safety, and tile-blending bugs (SM>=89 FP8 attn gate, `head_dim` validation, BF16/F16 LoRA `.alpha`, two-pass variance, `f32` VAE tile feathering, `sage_scratch` lifetime, max-layer staging estimate, stale `factory.rs` error)
+- [x] **T05** - Fix server busy-spin deadlock, multi-turn `</think>` prefix-cache break (target 99%+ hit), accurate media `out.steps` telemetry, cached 1s hardware snapshot, switching state, 422 `ErrorEnvelope`, monotonic/entropy default seed
+- [x] **T06** - Zero-allocation BPE tokenizer (`>10x` faster 128K-512K tokenization) & cross-platform parallel PLE prefill (`bpe.rs`, `ple.rs`)
 
 ### Wave 2: Bottom-Up Blackwell `sm_120` LLM Decode Kernels & Speculative Quality
 - [ ] **T07** - Broaden native Blackwell FP4xFP4 `ResidualFp4` (`ion_dense_a4r_m16`) to `lm_head`, `out_proj`, `o_proj`, `shared_expert` + optimize `project_m16` coalescing/tiling + enable `tile_nvfp4` on DGX Spark
@@ -140,13 +140,13 @@ flowchart LR
 - [ ] **T25** - Fix MiniMax-H3 multi-clip 3-frame drop + dynamic `fps` A/V sync + consistent 2M solver; Qwen-Image TeaCache CFG sync + HiRes VRAM guard; wire LoRAs into FLUX.2 & Ideogram-4.6; direct raw RGB -> `ffmpeg` H.264 lossless pipe
 
 ### Wave 6: Server, CLI & Ion Studio UI Reliability, UX & `docs/design.md` Compliance
-- [ ] **T26** - Non-blocking `spawn_blocking` media codecs + zero-copy bounded `ArtifactStore` + multi-turn prefix cache tuning (verify 99%+ hit rate)
-- [ ] **T27** - Unified chunked-aware HTTP/1.1 + SSE client across CLI and Studio + `--lazy` fixes + timeout/EOF validation
-- [ ] **T28** - Fix Studio `<think>` reasoning fold, `ChatDone` scroll, `user_bubble` wrap, error retry preservation, `ProgressStage::Saving` backwards jump, and dynamic model metadata presets (Ideogram 12-step CFG 1.0, FLUX.2 4-step, multi-LoRA, 10/6 attachments)
-- [ ] **T29** - Eliminate Studio UI stalls (async file dialogs/IO), pause unfocused blink, cache shaped text & markdown, bound video RAM, full `docs/design.md` + TUI RGB dark canvas polish
+- [x] **T26** - Non-blocking `spawn_blocking` media codecs + zero-copy bounded `ArtifactStore` + multi-turn prefix cache tuning (verify 99%+ hit rate)
+- [x] **T27** - Unified chunked-aware HTTP/1.1 + SSE client across CLI and Studio + `--lazy` fixes + timeout/EOF validation
+- [x] **T28** - Fix Studio `<think>` reasoning fold, `ChatDone` scroll, `user_bubble` wrap, error retry preservation, `ProgressStage::Saving` backwards jump, and dynamic model metadata presets (Ideogram 12-step CFG 1.0, FLUX.2 4-step, multi-LoRA, 10/6 attachments)
+- [x] **T29** - Eliminate Studio UI stalls (async file dialogs/IO), pause unfocused blink, cache shaped text & markdown, bound video RAM, full `docs/design.md` + TUI RGB dark canvas polish
 
 ### Wave 7: Pure Rust/CUDA + Python Compliance, Deduplication & Structural Cleanup
-- [ ] **T30** - Port `scripts/w3tc/{fit,fit_v2,fit_w2}.cpp` to bit-identical multi-threaded Rust, delete all `.cpp` & `__pycache__` (0 non-Rust/CUDA/Python source files), add Ideogram-4.6 to `download_media_models.py`
+- [x] **T30** - Port `scripts/w3tc/{fit,fit_v2,fit_w2}.cpp` to bit-identical multi-threaded Rust, delete all `.cpp` & `__pycache__` (0 non-Rust/CUDA/Python source files), add Ideogram-4.6 to `download_media_models.py`
 - [ ] **T31** - Deduplicate ~1,500 LOC across media pipelines/VAEs/encoders, fix `Ideogram46` prompt formatting, honor VAE configs, delete dead `_keep_imports_used`
 - [ ] **T32** - Modularize oversized LLM runtime files (`forward.rs`, `weights.rs`, `qsa.cu`, `w3_fp4.cu`) & prune dead CUDA kernels
 - [ ] **T33** - Clean up oversized CLI/server/UI files (`hub.rs`, `worker.rs`, `app.rs`, `text_input.rs`, `tui/app.rs`), dead state, and clippy suppressions
@@ -154,7 +154,7 @@ flowchart LR
 ### Wave 8: Second-Pass Autonomous `nsys` + `ncu` Roofline Push & Independent Code Review (Until ~07:15 AM)
 - [ ] **T34** - Fresh full-stack `nsys` + `ncu` profile across LLM `32K`/`512K` decode, `65K` prefill, and all 4 media pipelines to surface the NEW top bottlenecks
 - [ ] **T35** - Execute targeted second-pass kernel/runtime optimizations driven by `T34` until hitting hardware bandwidth/compute rooflines or 07:15 AM
-- [ ] **T36** - Independent read-only review (`gpt-6.2-sol xhigh`) of accumulated overnight changes + fix any high/medium findings
+- [-] **T36** (dropped by user) - Independent read-only review (`gpt-6.2-sol xhigh`) of accumulated overnight changes + fix any high/medium findings
 
 ### Wave 9: 100% Comment Removal, Docs Refresh, Final Verification Gate & Morning Visualization (~07:15 - 07:55 AM)
 - [ ] **T37** - Convert 69 `clap` `///` CLI help lines to `#[arg(help = "...")]` / `#[command(about = "...")]`, strip **100% of comments** across all `.rs`, `.cu`, `.cuh`, and `.py` files (literally 0 comment tokens remaining), run `cargo fmt --all`, verify `ion --help` & `clippy -D warnings`
@@ -167,3 +167,6 @@ flowchart LR
 
 - **2026-12-10 23:25:** Base checkpoint committed on `main` at `bdc8c57` (tag `overnight-base`).
 - **2026-12-10 23:47:** User approved full overnight run with expanded bottom-up scope, 100% comment removal, no new committed tests, and morning visualization. Locking `docs/overnight-plan.md` and launching Wave 1 across 3 parallel `gpt-6.2-sol (high)` worktree workers.
+- **2026-12-11 00:00:** Orchestration moved to Claude Opus 5.5. User update: T36 review dropped, run continues until all 9 waves are done, ending with the visualization. GPU shared between workers through the `C:\Users\lafga\ion-gpu.lock` directory lock; evidence collected under `Z:\ion-overnight\`.
+- **2026-12-11 00:45:** Wave 1 merged (`e1c4c88` W1C, `8215c70` W1B, `156f8a5` W1A) and verified on GPU against `Z:\ion-overnight\bin\ion-base.exe`: 32K decode unchanged (855 tok/s, 100% accept), 512K TTFT 1053 -> 736 ms, multi-turn prefix reuse 0-34% -> 99.9-100%, needle prefill 3131/3034 -> 3293/3239 tok/s (both PASS), T=0 and seeded T=0.7 deterministic, `bf16_fidelity` smoke identical (top1 0.87604, KL 0.36123). Finding: T=0.7 chat runs 120-253 tok/s at 3.33 tok/step and 44% accept, about 25 ms/step vs 9.1 ms greedy; this is the top Wave 2 target. Fidelity `multi` category is weakest (KL 0.97, PPL ratio 2.63) for T16.
+- **2026-12-11 00:50:** Merged W6B (`573fbe5`, shared `ion-client` crate), W7A (`74fd3fb`, C++ encoders ported to Rust with byte-identical parity, 216/216 cases), W6C (`2af1d14`, Studio UX), W6A (`88b6411`, non-blocking codecs, bounded zero-copy artifacts, server split). Launched W5A/W5B/W5C (media) and W2A (T>0 speculative), W2B (QSA/GDN), W2C (MoE/FP4 GEMM).
