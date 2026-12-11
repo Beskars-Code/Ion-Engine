@@ -422,7 +422,6 @@ impl KernelOps {
         readonly: bool,
     ) -> Result<()> {
         if !readonly && snapshots.is_none() && args.head_dim == 128 && args.tokens > 1 {
-            let rec = self.deltanet.function(c"ion_gdn_recurrence_reg128")?;
             let gate = self.deltanet.function(c"ion_gdn_rms_gate128")?;
             let (mut qkv_conv, mut ab_raw, mut a_log, mut dt_bias, mut rec_state, mut out) = (
                 args.qkv_conv.0,
@@ -471,7 +470,11 @@ impl KernelOps {
                 shared_mem_bytes: 0,
             };
             unsafe {
-                rec.launch(stream, rec_cfg, &mut rec_params)?;
+                if !self.try_gdn_chunk(stream, &args)? {
+                    self.deltanet
+                        .function(c"ion_gdn_recurrence_reg128")?
+                        .launch(stream, rec_cfg, &mut rec_params)?;
+                }
                 gate.launch(stream, gate_cfg, &mut gate_params)?;
             }
             return Ok(());

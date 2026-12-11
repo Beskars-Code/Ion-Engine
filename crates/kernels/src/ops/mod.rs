@@ -4,6 +4,7 @@ mod deltanet;
 mod dflash;
 mod diffusion;
 mod elementwise;
+mod gdn_chunk;
 mod media_step;
 mod moe;
 mod qsa;
@@ -144,6 +145,8 @@ impl Drop for SageScratch {
 pub struct KernelOps {
     pub(crate) elementwise: Module,
     pub(crate) deltanet: Module,
+    gdn_chunk: Module,
+    gdn_chunk_scratch: Mutex<Option<gdn_chunk::GdnChunkScratch>>,
     dflash: Module,
     pub(crate) diffusion: Module,
     pub(crate) qsa: Module,
@@ -164,6 +167,8 @@ impl KernelOps {
         Ok(Self {
             elementwise: images::load_embedded("elementwise")?,
             deltanet: images::load_embedded("deltanet")?,
+            gdn_chunk: images::load_embedded("gdn_chunk")?,
+            gdn_chunk_scratch: Mutex::new(None),
             dflash: images::load_embedded("dflash")?,
             diffusion: images::load_embedded("diffusion")?,
             qsa: images::load_embedded("qsa")?,
