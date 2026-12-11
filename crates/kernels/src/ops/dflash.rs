@@ -46,9 +46,10 @@ pub struct DflashTreeParams {
     pub root_width: u16,
     pub branch_width: u16,
     pub sample_seed: u64,
+    pub proposal_seed_stride: u64,
     pub sam_tokens: [u32; 8],
 }
-const _: () = assert!(size_of::<DflashTreeParams>() == 72);
+const _: () = assert!(size_of::<DflashTreeParams>() == 80);
 
 impl KernelOps {
     pub unsafe fn dflash_set_tree_params(

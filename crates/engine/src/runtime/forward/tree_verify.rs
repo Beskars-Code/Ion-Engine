@@ -135,6 +135,11 @@ impl Qwen4Runtime {
         } else {
             sampling_seed(sampling, first_draw)
         };
+        let couple_draft = !greedy
+            && !self.use_typical_acceptance()
+            && (sampling.temperature * 17.0).is_finite()
+            && (sampling.top_k == 0 || sampling.top_k >= self.config.vocab_size)
+            && !(sampling.top_p > 0.0 && sampling.top_p < 1.0);
         let (conv_k, ple_k, ple_dilation) = self.tree_conv_and_ple_params();
         let mut sam_arr = [0u32; 8];
         let sam_len = sam_tokens.len().min(7);
@@ -152,6 +157,7 @@ impl Qwen4Runtime {
             root_width: if greedy { 6 } else { 4 },
             branch_width: if greedy { 4 } else { 3 },
             sample_seed,
+            proposal_seed_stride: if couple_draft { DRAW_SEED_STRIDE } else { 0 },
             sam_tokens: sam_arr,
         };
 

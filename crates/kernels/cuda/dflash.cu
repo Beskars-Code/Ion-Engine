@@ -3,6 +3,8 @@
 #include <math_constants.h>
 #include <stdint.h>
 
+#include "sample_rng.cuh"
+
 namespace {
 using bf16 = __nv_bfloat16;
 constexpr int width = 2048;
@@ -100,9 +102,10 @@ struct DflashTreeParams {
     uint16_t root_width;
     uint16_t branch_width;
     uint64_t sample_seed;
+    uint64_t proposal_seed_stride;
     uint32_t sam_tokens[8];
 };
-static_assert(sizeof(DflashTreeParams) == 72);
+static_assert(sizeof(DflashTreeParams) == 80);
 
 struct DflashTreeVerifyMeta {
     uint32_t node_depths[16];
@@ -753,7 +756,14 @@ extern "C" __global__ void ion_dflash_select_tree_verify(
                 sum = fmaf(conditioned[lane * 8 + k * 2 + 1], sv.y, sum);
             }
             sum = warp_sum(sum);
-            if (lane == 0) scores[c] = unary[i] + sum;
+            if (lane == 0) {
+                float score = unary[i] + sum;
+                if (tparams->proposal_seed_stride != 0) {
+                    const uint64_t seed = tparams->sample_seed + row * tparams->proposal_seed_stride;
+                    score = fmaf(tparams->tree_temp, gumbel_noise(seed, ids[i]), score);
+                }
+                scores[c] = score;
+            }
             __syncthreads();
 
             if (threadIdx.x == 0) {
