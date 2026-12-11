@@ -159,7 +159,7 @@ async fn handle_image_request(
     req: ImageGenerationApiRequest,
     require_input_image: bool,
 ) -> Response {
-    let manifest = match hub.resolve_model_id(req.model.as_deref()) {
+    let manifest = match hub.resolve_model_id(req.model.as_deref(), ModelKind::Image) {
         Ok(m) => m,
         Err(err) => return hub_error_response(err),
     };
@@ -273,7 +273,7 @@ pub async fn video_generations(
         Ok(j) => j,
         Err(err) => return json_rejection_error(err),
     };
-    let manifest = match hub.resolve_model_id(req.model.as_deref()) {
+    let manifest = match hub.resolve_model_id(req.model.as_deref(), ModelKind::Video) {
         Ok(m) => m,
         Err(err) => return hub_error_response(err),
     };

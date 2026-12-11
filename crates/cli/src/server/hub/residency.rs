@@ -16,15 +16,27 @@ pub(super) struct ActiveServerState {
 }
 
 impl ServerHub {
-    pub fn resolve_model_id(&self, requested: Option<&str>) -> Result<ModelManifest, HubError> {
+    pub fn resolve_model_id(
+        &self,
+        requested: Option<&str>,
+        kind: ModelKind,
+    ) -> Result<ModelManifest, HubError> {
+        let registry = &self.inner.registry;
         let id = match requested {
             Some(explicit) => explicit.to_owned(),
-            None => self
-                .active_model_id()
-                .unwrap_or_else(|| self.inner.registry.default_id().to_owned()),
+            None => {
+                let fallback = self
+                    .active_model_id()
+                    .unwrap_or_else(|| registry.default_id().to_owned());
+                registry
+                    .get(&fallback)
+                    .ok()
+                    .filter(|manifest| manifest.kind == kind)
+                    .or_else(|| registry.iter().find(|manifest| manifest.kind == kind))
+                    .map_or(fallback.clone(), |manifest| manifest.id.clone())
+            }
         };
-        self.inner
-            .registry
+        registry
             .get(&id)
             .cloned()
             .map_err(|e| HubError::ModelNotFound(e.to_string()))
@@ -220,7 +232,7 @@ impl ServerHub {
         &self,
         requested: Option<&str>,
     ) -> Result<(WorkerHandle, String, OwnedRwLockReadGuard<()>), HubError> {
-        let manifest = self.resolve_model_id(requested)?;
+        let manifest = self.resolve_model_id(requested, ModelKind::Text)?;
         if manifest.kind != ModelKind::Text {
             return Err(HubError::InvalidRequest(format!(
                 "model `{}` is {:?}, not a text model",
