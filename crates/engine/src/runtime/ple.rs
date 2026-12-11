@@ -252,6 +252,7 @@ impl OfficialPleLookup {
             .ok()?
             .checked_mul(self.head_dim)?;
         let reserve = (8u64 << 30).max(ion_hal::host_memory_bytes()? / 8);
+        ion_hal::release_resident_pages();
         if ion_hal::available_host_memory_bytes()? < (bytes as u64).checked_add(reserve)?
             || shards.iter().map(|shard| shard.len()).sum::<usize>() != bytes
         {

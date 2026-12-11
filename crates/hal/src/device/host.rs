@@ -15,6 +15,10 @@ pub(crate) fn host_memory() -> Option<HostMemory> {
     imp::host_memory()
 }
 
+pub fn release_resident_pages() {
+    imp::release_resident_pages();
+}
+
 #[cfg(windows)]
 pub fn prefetch_readonly_rows(rows: &[&[u8]]) {
     imp::prefetch_readonly_rows(rows);
@@ -66,6 +70,7 @@ mod imp {
         fn GetCurrentProcess() -> *mut c_void;
         fn GetSystemInfo(buffer: *mut SystemInfo);
         fn GlobalMemoryStatusEx(buffer: *mut MemoryStatusEx) -> i32;
+        fn SetProcessWorkingSetSize(process: *mut c_void, minimum: usize, maximum: usize) -> i32;
         fn PrefetchVirtualMemory(
             process: *mut c_void,
             count: usize,
@@ -82,6 +87,12 @@ mod imp {
                 total_bytes: status.total_phys,
                 available_bytes: Some(status.avail_phys),
             })
+        }
+    }
+
+    pub fn release_resident_pages() {
+        unsafe {
+            SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
         }
     }
 
@@ -137,6 +148,8 @@ mod imp {
             available_bytes: field_bytes(&meminfo, "MemAvailable:"),
         })
     }
+
+    pub fn release_resident_pages() {}
 
     fn field_bytes(meminfo: &str, key: &str) -> Option<u64> {
         let line = meminfo.lines().find(|line| line.starts_with(key))?;
