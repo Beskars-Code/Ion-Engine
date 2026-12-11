@@ -216,6 +216,12 @@ pub struct QsaStageKvArgs {
     pub max_unique_blocks: u32,
 }
 
+impl QsaStageKvArgs {
+    pub const fn block_map_bytes(max_unique_blocks: usize) -> usize {
+        48 + max_unique_blocks * size_of::<u32>()
+    }
+}
+
 pub struct QsaSparseAttnArgs {
     pub q: DevicePtr,
     pub k_cache: DevicePtr,
@@ -1015,11 +1021,15 @@ impl KernelOps {
             && args.k_scales.is_some()
             && args.v_scales.is_some()
             && (args.q_heads, args.kv_heads, args.head_dim, args.block_size) == (16, 2, 256, 4);
-        let split_fn = self.qsa.function(if gqa8_nvfp4 {
-            c"ion_qsa_flash_decode_split_256_tree_nvfp4_gqa8"
-        } else {
-            c"ion_qsa_flash_decode_split_256_tree"
-        })?;
+        let split_fn = self
+            .qsa
+            .function(if gqa8_nvfp4 && args.stage_orig_blocks.is_some() {
+                c"ion_qsa_flash_decode_split_256_tree_nvfp4_gqa8_staged"
+            } else if gqa8_nvfp4 {
+                c"ion_qsa_flash_decode_split_256_tree_nvfp4_gqa8"
+            } else {
+                c"ion_qsa_flash_decode_split_256_tree"
+            })?;
         let combine_fn = self.qsa.function(c"ion_qsa_flash_decode_combine")?;
         let block = 256u32;
 

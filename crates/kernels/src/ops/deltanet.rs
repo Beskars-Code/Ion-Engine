@@ -351,8 +351,8 @@ impl KernelOps {
             (&raw mut parent_p).cast::<c_void>(),
         ];
         let cfg = LaunchConfig {
-            grid: [v_heads, 8, 1],
-            block: [16, 8, 1],
+            grid: [v_heads, 4, 1],
+            block: [16, 16, 1],
             shared_mem_bytes: 0,
         };
         let (mut z_raw, mut norm_w, mut use_sigmoid) = (

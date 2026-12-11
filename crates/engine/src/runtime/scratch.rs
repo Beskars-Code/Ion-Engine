@@ -61,6 +61,7 @@ impl QsaKvStage {
         let sc_bytes = max_tokens * sc_row as usize;
         let hash_bytes = hash_cap * 4;
         let blk_bytes = max_unique_blocks * 4;
+        let block_map_bytes = ion_kernels::ops::QsaStageKvArgs::block_map_bytes(max_unique_blocks);
         let cap = 2 * kv_bytes.max(ALIGN).div_ceil(ALIGN) * ALIGN
             + if sc_bytes > 0 {
                 2 * sc_bytes.max(ALIGN).div_ceil(ALIGN) * ALIGN
@@ -68,7 +69,7 @@ impl QsaKvStage {
                 0
             }
             + 2 * hash_bytes.max(ALIGN).div_ceil(ALIGN) * ALIGN
-            + 2 * blk_bytes.max(ALIGN).div_ceil(ALIGN) * ALIGN
+            + (blk_bytes.max(ALIGN).div_ceil(ALIGN) + block_map_bytes.div_ceil(ALIGN)) * ALIGN
             + 8 * ALIGN;
         let mut arena = DiscreteVramArena::new(cap)?;
         let mut take =
@@ -87,7 +88,7 @@ impl QsaKvStage {
         };
         let hash_key = take(hash_bytes)?;
         let hash_val = take(hash_bytes)?;
-        let unique_blocks = take(blk_bytes)?;
+        let unique_blocks = take(block_map_bytes)?;
         let sel_blocks = take(blk_bytes)?;
         let stage_count = take(4)?;
         Ok(Some(Self {

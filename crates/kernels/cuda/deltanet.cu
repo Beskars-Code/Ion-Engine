@@ -1018,7 +1018,7 @@ extern "C" __global__ void ion_gdn_conv_readonly_tree(
 // Reads `rec_state` ONCE into an immutable matmul `S_init @ [K_0..M-1, Q_0..M-1]` (zero
 // global checkpoint writes/reloads regardless of tree branching!), then resolves the exact
 // ancestor-path recurrence purely in shared memory and emits `updates` for tree commit.
-extern "C" __global__ __launch_bounds__(128, 4) void ion_gdn_verify_readonly128_tree(
+extern "C" __global__ __launch_bounds__(256, 3) void ion_gdn_verify_readonly128_tree(
     const __nv_bfloat16* __restrict__ qkv_conv,
     const __nv_bfloat16* __restrict__ ab_raw,
     const float* __restrict__ a_log,
@@ -1036,14 +1036,15 @@ extern "C" __global__ __launch_bounds__(128, 4) void ion_gdn_verify_readonly128_
     constexpr uint32_t dim = 128u;
     const uint32_t v_head = blockIdx.x;
     const uint32_t v_tile = blockIdx.y;
-    if (v_head >= v_heads || v_tile >= 8u || tokens == 0u || tokens > 16u) return;
+    if (v_head >= v_heads || v_tile >= 4u || tokens == 0u || tokens > 16u) return;
 
     const uint32_t v_sub = threadIdx.x;
-    const uint32_t chunk = threadIdx.y;
-    const uint32_t tid = chunk * 16u + v_sub;
+    const uint32_t chunk = threadIdx.y & 7u;
+    const uint32_t tid = threadIdx.y * 16u + v_sub;
     const uint32_t warp = tid >> 5;
     const uint32_t wlane = tid & 31u;
-    const uint32_t v_col = v_tile * 16u + v_sub;
+    const uint32_t v_local = (threadIdx.y >> 3u) * 16u + v_sub;
+    const uint32_t v_col = v_tile * 32u + v_local;
     const uint32_t row0 = chunk * 16u;
     const uint32_t qk_head = v_head / (v_heads / qk_heads);
     const uint32_t qk_dim = qk_heads * dim;
@@ -1053,12 +1054,12 @@ extern "C" __global__ __launch_bounds__(128, 4) void ion_gdn_verify_readonly128_
 
     __shared__ float s_q[16][dim];
     __shared__ float s_k[16][dim];
-    __shared__ float s_v[16][16];
-    __shared__ float s_sk[16][16];
-    __shared__ float s_sq[16][16];
-    __shared__ float s_delta[16][16];
+    __shared__ float s_v[16][32];
+    __shared__ float s_sk[16][32];
+    __shared__ float s_sq[16][32];
+    __shared__ float s_delta[16][32];
     __shared__ union {
-        float part[4][16][16];
+        float part[4][16][32];
         struct {
             float kk[16][16];
             float kq[16][16];
@@ -1071,8 +1072,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void ion_gdn_verify_readonly128_
     const float a_log_h = __ldg(&a_log[v_head]);
     const float dt_bias_h = __ldg(&dt_bias[v_head]);
 
-    // Stage 1: Load & L2-normalize all <= 16 tree nodes in parallel across 4 warps.
-    for (uint32_t t = warp; t < tokens; t += 4u) {
+    for (uint32_t t = warp; t < tokens; t += 8u) {
         const __nv_bfloat16* qkv_t = qkv_conv + static_cast<size_t>(t) * qkv_stride;
         const __nv_bfloat16* q_src = qkv_t + qk_head * dim;
         const __nv_bfloat16* k_src = qkv_t + qk_dim + qk_head * dim;
@@ -1105,11 +1105,9 @@ extern "C" __global__ __launch_bounds__(128, 4) void ion_gdn_verify_readonly128_
             s_k[t][d] = kn;
             if (saved) saved[d] = kn;
         }
-        if (wlane < 16u) {
-            s_v[t][wlane] = __bfloat162float(
-                __ldg(&qkv_t[2u * qk_dim + v_head * dim + v_tile * 16u + wlane])
-            );
-        }
+        s_v[t][wlane] = __bfloat162float(
+            __ldg(&qkv_t[2u * qk_dim + v_head * dim + v_tile * 32u + wlane])
+        );
         if (wlane == 0u) {
             const __nv_bfloat16* ab_t = ab_raw + static_cast<size_t>(t) * 2u * v_heads;
             const float a_raw = __bfloat162float(__ldg(&ab_t[v_head]));
@@ -1123,7 +1121,6 @@ extern "C" __global__ __launch_bounds__(128, 4) void ion_gdn_verify_readonly128_
     }
     __syncthreads();
 
-    // Stage 2: Single-pass read-only S_init @ [K, Q] across all tree nodes (zero state spills).
     float acc_k[16] = {};
     float acc_q[16] = {};
     const float* state_col = rec_state + head_offset + static_cast<size_t>(row0) * dim + v_col;
@@ -1149,90 +1146,86 @@ extern "C" __global__ __launch_bounds__(128, 4) void ion_gdn_verify_readonly128_
             }
         }
     }
-    // Pair-reduce (chunk 2w, 2w+1) in-warp, then reduce 4 warp partials in 4 KiB SMEM
-    // (preserves exact ((p0+p1)+(p2+p3))+((p4+p5)+(p6+p7)) order with half the barriers).
     if (tokens == 16u) {
         #pragma unroll
         for (uint32_t t = 0u; t < 16u; ++t) {
             const float pk = acc_k[t] + __shfl_xor_sync(0xffffffffu, acc_k[t], 16);
-            if ((chunk & 1u) == 0u) u_smem.part[warp][t][v_sub] = pk;
+            if ((chunk & 1u) == 0u) u_smem.part[warp & 3u][t][v_local] = pk;
         }
         __syncthreads();
         #pragma unroll
         for (uint32_t step = 0u; step < 2u; ++step) {
             const uint32_t t = chunk + step * 8u;
-            s_sk[t][v_sub] =
-                (u_smem.part[0][t][v_sub] + u_smem.part[1][t][v_sub])
-              + (u_smem.part[2][t][v_sub] + u_smem.part[3][t][v_sub]);
+            s_sk[t][v_local] =
+                (u_smem.part[0][t][v_local] + u_smem.part[1][t][v_local])
+              + (u_smem.part[2][t][v_local] + u_smem.part[3][t][v_local]);
         }
         __syncthreads();
         #pragma unroll
         for (uint32_t t = 0u; t < 16u; ++t) {
             const float pq = acc_q[t] + __shfl_xor_sync(0xffffffffu, acc_q[t], 16);
-            if ((chunk & 1u) == 0u) u_smem.part[warp][t][v_sub] = pq;
+            if ((chunk & 1u) == 0u) u_smem.part[warp & 3u][t][v_local] = pq;
         }
         __syncthreads();
         #pragma unroll
         for (uint32_t step = 0u; step < 2u; ++step) {
             const uint32_t t = chunk + step * 8u;
-            s_sq[t][v_sub] =
-                (u_smem.part[0][t][v_sub] + u_smem.part[1][t][v_sub])
-              + (u_smem.part[2][t][v_sub] + u_smem.part[3][t][v_sub]);
+            s_sq[t][v_local] =
+                (u_smem.part[0][t][v_local] + u_smem.part[1][t][v_local])
+              + (u_smem.part[2][t][v_local] + u_smem.part[3][t][v_local]);
         }
         __syncthreads();
     } else {
         for (uint32_t t = 0u; t < tokens; ++t) {
             const float pk = acc_k[t] + __shfl_xor_sync(0xffffffffu, acc_k[t], 16);
-            if ((chunk & 1u) == 0u) u_smem.part[warp][t][v_sub] = pk;
+            if ((chunk & 1u) == 0u) u_smem.part[warp & 3u][t][v_local] = pk;
         }
         __syncthreads();
         for (uint32_t t = chunk; t < tokens; t += 8u) {
-            s_sk[t][v_sub] =
-                (u_smem.part[0][t][v_sub] + u_smem.part[1][t][v_sub])
-              + (u_smem.part[2][t][v_sub] + u_smem.part[3][t][v_sub]);
+            s_sk[t][v_local] =
+                (u_smem.part[0][t][v_local] + u_smem.part[1][t][v_local])
+              + (u_smem.part[2][t][v_local] + u_smem.part[3][t][v_local]);
         }
         __syncthreads();
         for (uint32_t t = 0u; t < tokens; ++t) {
             const float pq = acc_q[t] + __shfl_xor_sync(0xffffffffu, acc_q[t], 16);
-            if ((chunk & 1u) == 0u) u_smem.part[warp][t][v_sub] = pq;
+            if ((chunk & 1u) == 0u) u_smem.part[warp & 3u][t][v_local] = pq;
         }
         __syncthreads();
         for (uint32_t t = chunk; t < tokens; t += 8u) {
-            s_sq[t][v_sub] =
-                (u_smem.part[0][t][v_sub] + u_smem.part[1][t][v_sub])
-              + (u_smem.part[2][t][v_sub] + u_smem.part[3][t][v_sub]);
+            s_sq[t][v_local] =
+                (u_smem.part[0][t][v_local] + u_smem.part[1][t][v_local])
+              + (u_smem.part[2][t][v_local] + u_smem.part[3][t][v_local]);
         }
         __syncthreads();
     }
 
-    // Stage 3: Parallel lower-triangular 16x16 Gram matrices (k_a^T k_t, k_a^T q_t).
-    const uint32_t total_pairs = tokens * tokens;
-    for (uint32_t idx = warp; idx < total_pairs; idx += 4u) {
-        const uint32_t t = (tokens == 16u) ? (idx >> 4) : (idx / tokens);
-        const uint32_t a = (tokens == 16u) ? (idx & 15u) : (idx - t * tokens);
-        if (a > t) continue;
-        float dkk = 0.0f, dkq = 0.0f;
-        #pragma unroll
-        for (uint32_t u = 0u; u < 4u; ++u) {
-            const uint32_t d = wlane + u * 32u;
-            const float ka = s_k[a][d];
-            dkk = fmaf(ka, s_k[t][d], dkk);
-            dkq = fmaf(ka, s_q[t][d], dkq);
-        }
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            dkk += __shfl_xor_sync(0xffffffffu, dkk, off);
-            dkq += __shfl_xor_sync(0xffffffffu, dkq, off);
-        }
-        if (wlane == 0u) {
-            u_smem.gram.kk[a][t] = dkk;
-            u_smem.gram.kq[a][t] = dkq;
+    for (uint32_t t = warp; t < tokens; t += 8u) {
+        int32_t a = static_cast<int32_t>(t);
+        for (uint32_t depth = 0u; a >= 0 && depth < 16u; ++depth, a = s_par[a]) {
+            float dkk = 0.0f, dkq = 0.0f;
+            #pragma unroll
+            for (uint32_t u = 0u; u < 4u; ++u) {
+                const uint32_t d = wlane + u * 32u;
+                const float ka = s_k[a][d];
+                dkk = fmaf(ka, s_k[t][d], dkk);
+                dkq = fmaf(ka, s_q[t][d], dkq);
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                dkk += __shfl_xor_sync(0xffffffffu, dkk, off);
+                dkq += __shfl_xor_sync(0xffffffffu, dkq, off);
+            }
+            if (wlane == 0u) {
+                u_smem.gram.kk[a][t] = dkk;
+                u_smem.gram.kq[a][t] = dkq;
+            }
         }
     }
     __syncthreads();
 
-    // Stage 4: Exact ancestor-path tree recurrence (zero barriers, zero local-memory arrays).
-    if (chunk == 0u) {
+    if (tid < 32u) {
+        const uint32_t output_col = v_tile * 32u + tid;
         for (uint32_t t = 0u; t < tokens; ++t) {
             const float alpha_t = s_alpha[t];
             const int32_t par_t = s_par[t];
@@ -1241,31 +1234,31 @@ extern "C" __global__ __launch_bounds__(128, 4) void ion_gdn_verify_readonly128_
             int32_t a = par_t;
             uint32_t steps = 0u;
             while (a >= 0 && steps < 15u) {
-                v_pred = fmaf(p * u_smem.gram.kk[a][t], s_delta[a][v_sub], v_pred);
+                v_pred = fmaf(p * u_smem.gram.kk[a][t], s_delta[a][tid], v_pred);
                 p *= s_alpha[a];
                 a = s_par[a];
                 ++steps;
             }
-            v_pred = fmaf(p, s_sk[t][v_sub], v_pred);
-            const float delta = s_beta[t] * (s_v[t][v_sub] - v_pred);
-            s_delta[t][v_sub] = delta;
+            v_pred = fmaf(p, s_sk[t][tid], v_pred);
+            const float delta = s_beta[t] * (s_v[t][tid] - v_pred);
+            s_delta[t][tid] = delta;
 
             float* saved = reinterpret_cast<float*>(updates + static_cast<size_t>(t) * update_stride)
                 + static_cast<size_t>(v_head) * (2u * dim + 1u);
-            saved[dim + v_col] = delta;
+            saved[dim + output_col] = delta;
 
             float o_val = u_smem.gram.kq[t][t] * delta;
             float po = alpha_t;
             int32_t ao = par_t;
             uint32_t osteps = 0u;
             while (ao >= 0 && osteps < 15u) {
-                o_val = fmaf(po * u_smem.gram.kq[ao][t], s_delta[ao][v_sub], o_val);
+                o_val = fmaf(po * u_smem.gram.kq[ao][t], s_delta[ao][tid], o_val);
                 po *= s_alpha[ao];
                 ao = s_par[ao];
                 ++osteps;
             }
-            o_val = fmaf(po, s_sq[t][v_sub], o_val);
-            const uint64_t out_idx = static_cast<uint64_t>(t) * v_heads * dim + v_head * dim + v_col;
+            o_val = fmaf(po, s_sq[t][tid], o_val);
+            const uint64_t out_idx = static_cast<uint64_t>(t) * v_heads * dim + v_head * dim + output_col;
             out[out_idx] = __float2bfloat16(o_val);
         }
     }
