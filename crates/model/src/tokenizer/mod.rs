@@ -1,5 +1,3 @@
-//! Native HuggingFace `tokenizer.json` BPE tokenizer and Qwen chat template.
-
 mod bpe;
 mod chat;
 
@@ -10,7 +8,6 @@ pub use chat::ChatMessage;
 
 use crate::error::Result;
 
-/// Byte-level BPE tokenizer loaded directly from a checkpoint's `tokenizer.json`.
 pub struct Tokenizer {
     bpe: BpeModel,
 }
@@ -30,8 +27,6 @@ impl Tokenizer {
         self.bpe.decode(tokens, skip_special)
     }
 
-    /// Appends `token`'s bytes to `pending_bytes` and returns any newly completed
-    /// valid UTF-8 prefix, keeping partial multi-byte sequences buffered.
     pub fn decode_stream_step(
         &self,
         pending_bytes: &mut Vec<u8>,

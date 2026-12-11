@@ -1,13 +1,8 @@
-//! Auto-starts and manages a local lazy `ion serve` child process for `ion-ui`
-//! when no server is already listening at the configured URL.
-
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-/// Owns an auto-launched local `ion serve` child and guarantees cleanup on exit
-/// (via both `Drop` and a Windows Job Object with `KILL_ON_JOB_CLOSE`).
 pub struct ManagedServer {
     child: Option<Child>,
     #[cfg(windows)]
@@ -15,11 +10,6 @@ pub struct ManagedServer {
 }
 
 impl ManagedServer {
-    /// Checks whether a server is already reachable at `url`. If not (and
-    /// `no_autostart` is false), spawns sibling `ion serve --lazy` bound to the
-    /// local address in `url`.
-    ///
-    /// Returns `(managed_server, optional_startup_error)`.
     pub fn ensure(
         url: &str,
         models_dir: Option<&str>,

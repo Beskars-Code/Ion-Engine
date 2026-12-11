@@ -1,10 +1,3 @@
-//! `AutoencoderKLFlux2` (RGB 3-channel, 32-channel VAE latents with 2x2 patchify
-//! to 128 channels and BatchNorm running mean/var normalization).
-//!
-//! Runs both encoding (multi-reference editing inputs) and decoding (128-ch packed
-//! latents -> RGBA8 pixels) on GPU with Tensor-Core `im2col` Conv2d and feathered
-//! spatial tiling for 2K/4K outputs inside 16 GB VRAM.
-
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -200,8 +193,6 @@ impl Flux2Vae {
         Ok(())
     }
 
-    /// Encodes an RGBA8 image (`W x H`, divisible by 16) into BN-normalized packed
-    /// `[128, H/16, W/16]` F32 latents (CHW layout).
     pub fn encode(
         &self,
         ops: &KernelOps,
@@ -242,9 +233,6 @@ impl Flux2Vae {
         Ok(packed)
     }
 
-    /// Encodes an RGBA8 image (`W x H`, divisible by 8) into raw unnormalized
-    /// `[latent_channels, H/8, W/8]` F32 latents (after `quant_conv`, skipping FLUX.2 BN/patchify).
-    /// Used by `Ideogram-4.6-dev` reference image conditioning.
     pub fn encode_raw_32ch(
         &self,
         ops: &KernelOps,
@@ -413,9 +401,6 @@ impl Flux2Vae {
         Ok((mean, cur_h, cur_w))
     }
 
-    /// Decodes raw `[latent_channels, lat_h, lat_w]` F32 latents (after caller-applied
-    /// unpatching and denormalization) into an RGBA8 image (`lat_w*8 x lat_h*8`).
-    /// Used by `Ideogram-4.6-dev`.
     #[allow(clippy::too_many_arguments)]
     pub fn decode_raw_32ch(
         &self,
@@ -630,8 +615,6 @@ impl Flux2Vae {
         Ok((rgb_chw, cur_w, cur_h))
     }
 
-    /// Decodes BN-normalized packed `[128, lh, lw]` F32 latents into an RGBA8 image
-    /// (`lw*16 x lh*16`, opaque alpha = 255).
     #[allow(clippy::too_many_arguments)]
     pub fn decode(
         &self,
@@ -1004,8 +987,6 @@ impl Flux2Vae {
     }
 }
 
-/// Matches `Flux2KleinPipeline._patchify_latents`:
-/// `[C, H, W] -> view(C, H/2, 2, W/2, 2).permute(0, 2, 4, 1, 3).reshape(C*4, H/2, W/2)`.
 fn patchify_latents(z: &[f32], c: usize, h: usize, w: usize) -> Vec<f32> {
     let ph = h / 2;
     let pw = w / 2;
@@ -1026,8 +1007,6 @@ fn patchify_latents(z: &[f32], c: usize, h: usize, w: usize) -> Vec<f32> {
     out
 }
 
-/// Matches `Flux2KleinPipeline._unpatchify_latents`:
-/// `[C*4, ph, pw] -> [C, ph*2, pw*2]`.
 fn unpatchify_latents(packed: &[f32], c: usize, ph: usize, pw: usize) -> Vec<f32> {
     let h = ph * 2;
     let w = pw * 2;

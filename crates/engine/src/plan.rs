@@ -1,10 +1,3 @@
-//! Maps a probed GPU and a checkpoint to a concrete execution plan.
-//!
-//! Discrete GPUs are capacity-bound: dense weights and as many routed experts
-//! as fit go to VRAM, the rest of the experts to pinned host RAM, and the PLE
-//! table stays memory-mapped on the host. Unified-memory machines are
-//! bandwidth-bound: everything lives in the one coherent pool.
-
 use ion_hal::{DeviceProfile, MemoryKind};
 use ion_kernels::linear::{WeightFormat, backend_for};
 use ion_model::arch::RoutedLayerFormat;
@@ -15,8 +8,6 @@ use crate::runtime::EXPERT_SLOT_ALIGNMENT;
 use crate::runtime::state::{KvResidency, StateMemoryLayout, config_supports_compressed_indexer};
 
 const GIB: u64 = 1 << 30;
-/// Maximum speculative draft tokens per step (`MAX_VERIFY_TOKENS - 1`), shared
-/// across planning, rollback ring sizing, and drafting (F1 + F12).
 pub const MAX_SPECULATION_DEPTH: u32 = 63;
 
 pub struct PlannerInput<'a> {
@@ -25,25 +16,17 @@ pub struct PlannerInput<'a> {
     pub weights: &'a WeightInventory,
     pub host_ram_bytes: u64,
     pub max_batch: u32,
-    /// Context length to reserve KV pages for, per sequence.
     pub context_tokens: u64,
-    /// Optional cap on usable VRAM (e.g. leaving headroom on Windows WDDM).
     pub vram_budget_bytes: Option<u64>,
-    /// Optional cap on routed experts placed in VRAM (the remainder offload to pinned host RAM).
     pub max_resident_experts: Option<u64>,
-    /// Optional explicit speculative draft depth (`Some(0)` forces standard decode;
-    /// `None` auto-enables MTP speculation on unified-memory machines when MTP weights exist).
     pub speculation_depth: Option<u32>,
-    /// Local directory or cached hub ID of the DFlash2 draft checkpoint.
     pub dflash_checkpoint: Option<&'a str>,
 }
 
-/// Where a class of weights is stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pool {
     Vram,
     PinnedHost,
-    /// Memory-mapped from the checkpoint file; rows are gathered on demand.
     HostMmap,
     Unified,
     NotLoaded,
@@ -56,7 +39,6 @@ pub struct Placement {
     pub bytes: u64,
 }
 
-/// How routed experts split between VRAM and host RAM.
 #[derive(Clone, Debug)]
 pub struct ExpertTiering {
     pub total_experts: u64,
@@ -77,7 +59,6 @@ impl KvPrecision {
         match self {
             Self::Bf16 => 2.0,
             Self::Fp8 => 1.0,
-            // 4-bit values plus one FP8 scale per 16.
             Self::Nvfp4 => 0.5625,
         }
     }
@@ -86,12 +67,8 @@ impl KvPrecision {
 #[derive(Clone, Debug)]
 pub struct ExecutionPlan {
     pub weight_format: WeightFormat,
-    /// Store selected NVFP4 target projections in the 16-row DFlash verification layout.
     pub(crate) tile_nvfp4: bool,
-    /// Quantize BF16 `[256, 8192]` / `[8192, 256]` HyperConnections weights to FP8 Block-128
-    /// at load time, halving HyperConn bandwidth (671 -> 335 MB/step) and freeing ~324 MiB VRAM.
     pub(crate) fp8_hyperconn: bool,
-    /// Exact VRAM bytes saved in `WeightClass::Dense` by `fp8_hyperconn`.
     pub(crate) fp8_hc_saved_bytes: u64,
     pub iq_decode_activations: Option<&'static str>,
     pub split_fp8_routed_layers: usize,
@@ -103,9 +80,7 @@ pub struct ExecutionPlan {
     pub kv_host_pinned_bytes: u64,
     pub compressed_indexer: bool,
     pub recurrent_state_bytes: u64,
-    /// Batch sizes with a captured CUDA Graph; other sizes pad up.
     pub graph_buckets: Vec<u32>,
-    /// Draft tokens per step; 0 runs standard decode.
     pub speculation_depth: u32,
     pub dflash_bytes: u64,
     pub dflash_pinned_bytes: u64,
@@ -142,7 +117,6 @@ impl ExecutionPlan {
 }
 
 pub struct HardwarePlanner {
-    /// VRAM held back for activations, cuBLASLt workspace, and the driver.
     pub activation_reserve_bytes: u64,
 }
 
@@ -239,7 +213,6 @@ impl HardwarePlanner {
         } else {
             0
         };
-        // `Fp8Blockwise` shares `DequantGemm` with `Nvfp4Gemv`, so no extra 32 MiB workspace is needed.
         let fp8_dequant_extra = if fp8_hyperconn
             && !matches!(format, WeightFormat::Fp8Block128 | WeightFormat::Nvfp4)
         {
@@ -265,7 +238,6 @@ impl HardwarePlanner {
             };
             placements.push(Placement { class, pool, bytes })
         };
-        // Vision/unused weights are never loaded; MTP loads only when speculation is active.
         if !load_mtp {
             place(WeightClass::Mtp, Pool::NotLoaded);
         }
@@ -387,9 +359,6 @@ impl HardwarePlanner {
                     .vram_budget_bytes
                     .map_or(device.vram_bytes, |cap| cap.min(device.vram_bytes));
                 let reserve = if input.vram_budget_bytes.is_some() {
-                    // Explicit budgets target tight consumer VRAM (e.g. RTX 5080 16 GiB):
-                    // runtime scratch + cuBLASLt + dequant buffer need ~350 MiB, so 640 MiB
-                    // preserves ~300 MiB safety margin while freeing ~896 MiB for extra experts.
                     self.activation_reserve_bytes
                         .min(640 << 20)
                         .min(avail_vram / 4)
@@ -418,8 +387,6 @@ impl HardwarePlanner {
                     let live_free = device
                         .free_vram_bytes
                         .map_or(avail_vram, |free| free.min(avail_vram));
-                    // Preserve `activation_reserve_bytes` (1.5 GiB) of live free VRAM for runtime
-                    // scratch, rollback ring, CUDA graphs, cuBLASLt, and WDDM paging headroom.
                     live_free
                         .saturating_sub(self.activation_reserve_bytes)
                         .min(avail_vram.saturating_sub(reserve))
@@ -431,8 +398,6 @@ impl HardwarePlanner {
                 } else {
                     KvResidency::PinnedHostWithVramIndexer
                 };
-                // Keep all indexer keys in VRAM and spend available headroom above the
-                // routed experts on hot VRAM KV pages shared across all QSA layers.
                 let host_base = weights.bytes_of(WeightClass::Embedding)
                     + dflash_pinned_bytes
                     + host_snapshot_bytes;
@@ -473,8 +438,6 @@ impl HardwarePlanner {
                         (count, count * per_expert, count * per_expert)
                     };
                 let offloaded_bytes = routed - resident_bytes;
-                // Tiered mode pins authoritative host backing copies of all routed experts
-                // so cold misses and evictions never re-read from disk (F12).
                 let pinned = if offloaded_bytes > 0 {
                     routed + weights.bytes_of(WeightClass::Embedding)
                 } else {
@@ -538,7 +501,6 @@ fn plan_tiered_routed(
     }
 
     let (mut count, mut bytes, mut vram) = (0, 0, 0);
-    // Match the round-robin layer order used to size and warm VRAM slots.
     for expert in 0..layers.iter().map(|layer| layer.0).max().unwrap_or(0) {
         for &(experts, payload, slot) in &layers {
             if expert >= experts {
@@ -566,8 +528,6 @@ fn fits(what: &'static str, needed: u64, available: u64) -> Result<()> {
     Ok(())
 }
 
-/// Shared snapshot slot count policy used by both [`HardwarePlanner`] and
-/// [`crate::Qwen4Runtime`] so planned memory matches runtime allocation (F12).
 pub fn snapshot_slot_count(per_seq_state_bytes: u64) -> usize {
     if per_seq_state_bytes <= (16 << 20) {
         8
@@ -578,8 +538,6 @@ pub fn snapshot_slot_count(per_seq_state_bytes: u64) -> usize {
     }
 }
 
-/// Picks an updated speculative draft depth from measured mean accepted draft
-/// tokens per verification step (M5 adaptive policy for bandwidth-bound devices).
 pub fn recommended_speculation_depth(mean_accepted_per_step: f64, max_depth: u32) -> u32 {
     if max_depth == 0 || !mean_accepted_per_step.is_finite() {
         return 0;
@@ -591,7 +549,6 @@ pub fn recommended_speculation_depth(mean_accepted_per_step: f64, max_depth: u32
     }
 }
 
-/// Powers of two up to `max_batch`, plus `max_batch` itself.
 fn graph_buckets(max_batch: u32) -> Vec<u32> {
     let mut buckets: Vec<u32> = (0..)
         .map(|shift| 1u32 << shift)

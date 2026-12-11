@@ -1,8 +1,3 @@
-//! `AutoencoderKLQwenImage21` (native RGBA 4-channel, 64 latent channels, 16x spatial).
-//!
-//! Runs both encoding (input reference images for editing) and decoding (64-ch
-//! denoised latents -> RGBA8 pixels) in pure Rust + CUDA using `vision.cu`.
-
 use std::cell::RefCell;
 use std::sync::atomic::AtomicBool;
 
@@ -20,14 +15,14 @@ use crate::media::vae_weights::VaeWeights;
 use crate::media::{ImageBuffer, check_cancelled};
 
 const VAE_RMS_EPS: f32 = 1e-12;
-const VAE_TILE_LATENT: usize = 48; // 768x768 px baseline tile (~2.3 GiB)
-const VAE_TILE_OVERLAP: usize = 8; // 128 px linear-feathered overlap border
+const VAE_TILE_LATENT: usize = 48;
+const VAE_TILE_OVERLAP: usize = 8;
 
 fn pick_decode_tile_latent(free_vram_bytes: u64) -> usize {
     if free_vram_bytes >= 6_000_000_000 {
-        80 // 1280x1280 px tiles -> 8 tiles at 4K instead of 24 (~4.4 GiB peak)
+        80
     } else if free_vram_bytes >= 4_200_000_000 {
-        64 // 1024x1024 px tiles -> 15 tiles at 4K instead of 24 (~3.2 GiB peak)
+        64
     } else {
         VAE_TILE_LATENT
     }
@@ -37,7 +32,6 @@ fn pick_decode_tile_latent(free_vram_bytes: u64) -> usize {
 struct VaeScratch {
     col_buf: Option<GpuBuffer>,
     y_buf: Option<GpuBuffer>,
-    /// Reusable F32 activation slots across tiles (`0..3` ping-pong, `3` stage_in).
     act: [Option<GpuBuffer>; 4],
 }
 
@@ -83,7 +77,6 @@ impl VaeScratch {
     fn write_slot_f32(&mut self, slot: usize, vals: &[f32], stream: &Stream) -> Result<DevicePtr> {
         let bytes = std::mem::size_of_val(vals);
         let _ = self.ensure_slot(slot, bytes, stream)?;
-        // SAFETY: `f32` has no padding bytes and aligns cleanly for byte copies.
         let raw = unsafe { std::slice::from_raw_parts(vals.as_ptr().cast::<u8>(), bytes) };
         self.act[slot]
             .as_ref()
@@ -97,7 +90,6 @@ impl VaeScratch {
     }
 }
 
-/// GPU-accelerated RGBA encoder/decoder for `Qwen-Image-2.1`.
 pub struct QwenImage21Vae {
     cfg: QwenImage21VaeConfig,
     weights: VaeWeights,
@@ -123,11 +115,6 @@ impl QwenImage21Vae {
         &self.cfg
     }
 
-    /// Encodes an RGBA8 image (`W x H`, both divisible by 16) into normalized
-    /// `[z_dim, H/16, W/16]` F32 latents (CHW layout, `sample_mode = argmax`).
-    ///
-    /// Automatically switches to overlap-feathered spatial tiling above `768x768` so
-    /// 2K and 4K images encode inside ~1.2 GiB VRAM alongside a resident DiT.
     pub fn encode(
         &self,
         ops: &KernelOps,
@@ -297,10 +284,6 @@ impl QwenImage21Vae {
         Ok(latents)
     }
 
-    /// Decodes normalized `[z_dim, lh, lw]` F32 latents into an RGBA8 image (`lw*16 x lh*16`).
-    ///
-    /// Automatically adapts tile size (`768`, `1024`, or `1280` px) to available VRAM so 4K
-    /// images use 8-15 tiles instead of 24 when headroom allows.
     #[allow(clippy::too_many_arguments)]
     pub fn decode(
         &self,
@@ -378,7 +361,6 @@ impl QwenImage21Vae {
             .borrow_mut()
             .write_slot_f32(0, &unnorm, stream)?;
 
-        // conv2 (post_quant_conv) + decoder.conv1 (64 -> 1152)
         self.conv2d_slot(
             ops,
             linear,
@@ -423,8 +405,6 @@ impl QwenImage21Vae {
             true,
         )?;
 
-        // decoder.upsamples.{0..4} (`is_residual = true`: 4 ResBlocks each + 2x nearest
-        // upsample + GPU `QwenImage21DupUp3D` outer skip on stages 0..3 with `first_chunk = true`).
         let up_stages = self.cfg.dim_mult.len() - 1;
         for (stage, &mult) in self.cfg.dim_mult.iter().rev().enumerate() {
             let out_ch = self.cfg.decoder_base_dim * mult;
@@ -463,7 +443,6 @@ impl QwenImage21Vae {
                 let nh = cur_h * 2;
                 let nw = cur_w * 2;
                 let up_bytes = ch * nh * nw * 4;
-                // Place largest upsampled buffers in slots 0 and 1 whenever `cur == 2`.
                 let (up_slot, out_slot) = match cur {
                     2 => (0, 1),
                     1 => (0, 2),
@@ -498,7 +477,6 @@ impl QwenImage21Vae {
                 cur_h = nh;
                 cur_w = nw;
 
-                // Reuse `up_slot` for GPU `dup_up_3d_first_chunk` skip and add in-place into `out_slot`.
                 let factor_t = self.temporal_factor(up_stages - stage - 1);
                 let (stage_in_ptr, skip_ptr, out_ptr) = {
                     let sc = self.scratch.borrow();
@@ -528,7 +506,6 @@ impl QwenImage21Vae {
             }
         }
 
-        // decoder.head -> RGBA [4, H, W]
         let (norm_slot, out_slot) = match cur {
             0 => (1, 2),
             1 => (0, 2),
@@ -782,7 +759,6 @@ impl QwenImage21Vae {
         )?;
 
         if tensor_cores && ch % 8 == 0 && (64..=8192).contains(&hw) {
-            // Tensor-Core cuBLASLt BF16 single-head attention (`O = softmax(Q @ K^T / sqrt(ch)) @ V`).
             let (qkv_ptr, attn_ptr) = {
                 let mut sc = self.scratch.borrow_mut();
                 let attn = sc.ensure_slot(tmp_a, ch * hw * 4, stream)?;

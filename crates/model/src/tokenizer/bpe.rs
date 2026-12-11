@@ -1,5 +1,3 @@
-//! Native HuggingFace `tokenizer.json` byte-level BPE encoder and decoder.
-
 use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
@@ -607,7 +605,6 @@ fn parse_merges(
     Ok(map)
 }
 
-/// GPT-2 / Qwen reversible byte-to-unicode table for ByteLevel BPE.
 fn build_byte_unicode_tables() -> ([char; 256], HashMap<char, u8>) {
     let mut byte_to_char = ['\0'; 256];
     let mut char_to_byte = HashMap::with_capacity(256);
@@ -629,8 +626,6 @@ fn build_byte_unicode_tables() -> ([char; 256], HashMap<char, u8>) {
     (byte_to_char, char_to_byte)
 }
 
-/// Drains the longest valid UTF-8 prefix from `buf`, leaving incomplete trailing
-/// multi-byte sequences buffered for the next streamed token.
 fn drain_valid_utf8_prefix(buf: &mut Vec<u8>) -> String {
     match std::str::from_utf8(buf) {
         Ok(valid) => {

@@ -1,11 +1,8 @@
-//! Configuration struct for `Ideogram-4.6-dev` (`Ideogram4_6Transformer`).
-
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::error::{ModelError, Result};
 
-/// Schema matching `Ideogram4_6Config` (`transformer/config.json`).
 #[derive(Clone, Debug, Deserialize)]
 pub struct Ideogram46Config {
     #[serde(default = "default_emb_dim", alias = "hidden_size")]

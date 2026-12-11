@@ -1,9 +1,6 @@
-//! Prometheus text-format metrics for `GET /metrics`.
-
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Decode throughput after the first token, or 0 when there is nothing to time.
 pub fn decode_tok_s(generated_tokens: u64, decode_secs: f64) -> f64 {
     if decode_secs > 0.0 && generated_tokens > 1 {
         (generated_tokens - 1) as f64 / decode_secs

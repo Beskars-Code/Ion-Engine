@@ -1,5 +1,3 @@
-//! Native HuggingFace checkpoint access: no Python, no `transformers`.
-
 mod dir;
 mod index;
 mod quant;

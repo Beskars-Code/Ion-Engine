@@ -1,12 +1,8 @@
-//! Configuration structs for `FLUX.2` / `FLUX.2-klein` (`Flux2Transformer2DModel`
-//! and `AutoencoderKLFlux2`).
-
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::error::{ModelError, Result};
 
-/// Schema matching `transformer/config.json` for `Flux2Transformer2DModel`.
 #[derive(Clone, Debug, Deserialize)]
 pub struct Flux2TransformerConfig {
     #[serde(default = "default_in_channels")]
@@ -95,7 +91,6 @@ impl Flux2TransformerConfig {
     }
 }
 
-/// Schema matching `vae/config.json` for `AutoencoderKLFlux2`.
 #[derive(Clone, Debug, Deserialize)]
 pub struct Flux2VaeConfig {
     #[serde(default = "default_rgb")]
@@ -153,17 +148,14 @@ impl Flux2VaeConfig {
             .map_err(|e| ModelError::InvalidConfig(format!("Flux2VaeConfig: {e}")))
     }
 
-    /// Packed channel count fed into `Flux2Transformer2DModel` (`latent_channels * ph * pw`, 128).
     pub fn patch_channels(&self) -> usize {
         self.latent_channels * self.patch_size[0] * self.patch_size[1]
     }
 
-    /// Spatial compression from pixels to VAE latents before 2x2 patchification (`8`).
     pub fn vae_scale_factor(&self) -> usize {
         1usize << self.block_out_channels.len().saturating_sub(1)
     }
 
-    /// Total spatial compression from pixels to packed DiT latent grid (`16`).
     pub fn total_scale_factor(&self) -> usize {
         self.vae_scale_factor() * self.patch_size[0]
     }

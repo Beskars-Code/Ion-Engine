@@ -1,17 +1,5 @@
-"""Import routed MoE experts directly from a GGUF v2/v3 checkpoint (such as
-ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF or unsloth/Qwen4-35B-A3B-GGUF) into Ion-Engine.
-
-Inspect a GGUF file without writing:
-  uv run --with numpy python scripts/pack_qwen4_gguf_experts.py --inspect path/to/model.gguf
-
-Build a ready-to-serve Ion checkpoint using dense/LM-head/PLE weights from a base checkpoint:
-  uv run --with numpy python scripts/pack_qwen4_gguf_experts.py \
-      Z:/models/qwen4-35b-a3b/ion-iq3 \
-      path/to/model.gguf \
-      Z:/models/qwen4-35b-a3b/ion-gguf \
-      --decode-activations q8_1
-"""
 import argparse
+import sys
 import hashlib
 import json
 import os
@@ -33,37 +21,33 @@ from pack_qwen4_w3_experts import EXPERTS, HIDDEN, INTERMEDIATE, LAYERS, prepare
 
 GGUF_MAGIC = b"GGUF"
 GGUF_SCALAR_SIZES = {
-    0: 1,   # UINT8
-    1: 1,   # INT8
-    2: 2,   # UINT16
-    3: 2,   # INT16
-    4: 4,   # UINT32
-    5: 4,   # INT32
-    6: 4,   # FLOAT32
-    7: 1,   # BOOL
-    10: 8,  # UINT64
-    11: 8,  # INT64
-    12: 8,  # FLOAT64
+    0: 1,
+    1: 1,
+    2: 2,
+    3: 2,
+    4: 4,
+    5: 4,
+    6: 4,
+    7: 1,
+    10: 8,
+    11: 8,
+    12: 8,
 }
-
 
 def _read_u32(f):
     return struct.unpack("<I", f.read(4))[0]
 
-
 def _read_u64(f):
     return struct.unpack("<Q", f.read(8))[0]
-
 
 def _read_str(f):
     n = _read_u64(f)
     return f.read(n).decode("utf-8", errors="replace")
 
-
 def _skip_value(f, vtype):
-    if vtype == 8:  # STRING
+    if vtype == 8:
         f.seek(_read_u64(f), os.SEEK_CUR)
-    elif vtype == 9:  # ARRAY
+    elif vtype == 9:
         elem_type = _read_u32(f)
         count = _read_u64(f)
         if elem_type in GGUF_SCALAR_SIZES:
@@ -76,9 +60,7 @@ def _skip_value(f, vtype):
     else:
         raise ValueError(f"Unsupported GGUF metadata value type: {vtype}")
 
-
 def read_gguf_tensors(path):
-    """Parse a GGUF v2/v3 header and return `(data_offset, {name: (dims, ggml_type, rel_offset)})`."""
     with path.open("rb") as f:
         if f.read(4) != GGUF_MAGIC:
             raise ValueError(f"Not a GGUF file: {path}")
@@ -107,9 +89,7 @@ def read_gguf_tensors(path):
         data_offset = ((pos + alignment - 1) // alignment) * alignment
     return data_offset, tensors
 
-
 def inspect_gguf_layers(gguf_path, *, allow_mixed_gate_up=False):
-    """Return per-layer GGML IQ layouts for the routed projections."""
     data_offset, tensors = read_gguf_tensors(gguf_path)
     layers = []
     for l in range(LAYERS):
@@ -174,7 +154,6 @@ def inspect_gguf_layers(gguf_path, *, allow_mixed_gate_up=False):
             }
         )
     return layers
-
 
 def convert(base_dir, gguf_path, dest_dir, decode_activations="q8_1"):
     if dest_dir.exists():
@@ -256,7 +235,6 @@ def convert(base_dir, gguf_path, dest_dir, decode_activations="q8_1"):
         routed_sha256 = digest.hexdigest()
         verify_digest(stage / SHARD, routed_sha256)
 
-        # Replace any prior routed expert mappings with the new GGML IQ tensors.
         for key in list(index["weight_map"].keys()):
             if ".mlp.experts." in key:
                 del index["weight_map"][key]
@@ -286,9 +264,19 @@ def convert(base_dir, gguf_path, dest_dir, decode_activations="q8_1"):
         stage.rename(dest_dir)
     print(f"Saved GGUF-imported Ion checkpoint to {dest_dir}", flush=True)
 
-
 def main():
-    p = argparse.ArgumentParser(description=__doc__)
+    p = argparse.ArgumentParser(
+        description=(
+            'Import routed MoE experts directly from a GGUF v2/v3 checkpoint (such as\n'
+            'ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF or unsloth/Qwen4-35B-A3B-GGUF) into Ion-Engine.\n'
+            '\n'
+            'Inspect a GGUF file without writing:\n'
+            '  uv run --with numpy python scripts/pack_qwen4_gguf_experts.py --inspect path/to/model.gguf\n'
+            '\n'
+            'Build a ready-to-serve Ion checkpoint using dense/LM-head/PLE weights from a base checkpoint:\n'
+            '  uv run --with numpy python scripts/pack_qwen4_gguf_experts.py       Z:/models/qwen4-35b-a3b/ion-iq3       path/to/model.gguf       Z:/models/qwen4-35b-a3b/ion-gguf       --decode-activations q8_1\n'
+        ) if sys.flags.optimize < 2 else None,
+    )
     p.add_argument("args", nargs="+", help="<gguf> with --inspect, or <base_dir> <gguf> <dest_dir>")
     p.add_argument("--inspect", action="store_true", help="Print per-layer IQ types and VRAM size only")
     p.add_argument("--decode-activations", choices=["q8_1", "bf16"], default="q8_1")
@@ -311,7 +299,6 @@ def main():
     if len(ns.args) != 3:
         p.error("Expected <base_dir> <gguf> <dest_dir> (or --inspect <gguf>)")
     convert(Path(ns.args[0]), Path(ns.args[1]), Path(ns.args[2]), ns.decode_activations)
-
 
 if __name__ == "__main__":
     main()

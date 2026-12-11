@@ -1,14 +1,3 @@
-//! `QwenImage21Transformer2DModel` (7B single-stream DiT, 32 blocks).
-//!
-//! Implements:
-//! - ComfyUI per-tensor FP8 (`qwen-image-2.1-step90000-FP8-comfy.safetensors`) + BF16
-//! - Runtime 4-step Turbo LoRA (`chatrlabs-omni-turbo-4step-fp32.safetensors`),
-//!   automatically mapping split `img_mlp.gate_layer` + `img_mlp.proj` onto the
-//!   fused `img_mlp.gate_up` projection via strided `LoraBranch::col_offset`
-//! - Shared `modulation.1` (`4096 -> 16384`) with `causal_condition = true` (`[t, 0]`)
-//! - 3-axis RoPE `[16, 56, 56]` with centered negative spatial coordinates
-//! - Block-causal prefix KV cache (`extract` on step 0, `cached` on steps 1..N)
-
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -27,7 +16,6 @@ use crate::media::streaming::{
     estimate_staged_bytes, f32_to_bf16_bytes, load_bf16_vec_checked,
 };
 
-/// Cached prefix K/V per block across denoising steps (`kv_cache_mode = cached`).
 pub struct PrefixKvCache {
     pub prefix_len: usize,
     cos: GpuBuffer,
@@ -62,7 +50,6 @@ impl FirstBlockCache {
     }
 }
 
-/// Contiguous segment within the prefill prefix (`(start, end, is_image)`).
 #[derive(Clone, Copy, Debug)]
 struct PrefixSegment {
     start: usize,
@@ -70,7 +57,6 @@ struct PrefixSegment {
     is_image: bool,
 }
 
-/// GPU-resident or block-streamed LoRA adapter mapped onto `Qwen-Image-2.1` DiT targets.
 enum LoraStore {
     Resident {
         branches: BTreeMap<String, Vec<LoraBranch>>,
@@ -96,8 +82,6 @@ fn load_lora_layer_into(
     let a = sink.upload(&a_bf16)?;
     let b = sink.upload(&b_bf16)?;
 
-    // Map split Diffusers `img_mlp.gate_layer` / `img_mlp.proj` onto ComfyUI's
-    // fused `img_mlp.gate_up` (`[gate; up]` along output columns).
     let (mapped_target, col_offset) =
         if let Some(stem) = layer.target_prefix.strip_suffix(".img_mlp.gate_layer") {
             (format!("{stem}.img_mlp.gate_up"), 0)
@@ -144,7 +128,6 @@ impl LoraStore {
     }
 }
 
-/// One loaded `QwenImage21Transformer2DModel` block (~220 MB in FP8).
 struct DiTBlock {
     norm_q: GpuBuffer,
     norm_k: GpuBuffer,
@@ -340,8 +323,6 @@ pub(super) struct DitWorkspace {
     out_bf16: GpuBuffer,
 }
 
-/// Adaptive `Qwen-Image-2.1` DiT: GPU-resident (~7.12 GB FP8) when free VRAM allows,
-/// or automatically layer-streamed (~220 MB active block) when VRAM is constrained.
 pub struct QwenImage21DiT {
     cfg: QwenImage21Config,
     img_in: LoadedLinear,
@@ -387,7 +368,6 @@ impl QwenImage21DiT {
         let weights = WeightIndex::open_files(weight_paths)?;
         let d = cfg.hidden_dim();
         let img_in = LoadedLinear::load_checked(&weights, "img_in", d, cfg.in_channels)?;
-        // `QwenImage21ZeroCenterRMSNorm`: checkpoint stores `scale - 1`, so add `+ 1.0`.
         let (tn_info, tn_bytes) = weights
             .tensor("txt_in.text_norm.weight")
             .ok_or_else(|| EngineError::MissingWeight("txt_in.text_norm.weight".into()))?;
@@ -521,12 +501,6 @@ impl QwenImage21DiT {
         })
     }
 
-    /// Runs one denoising step predicting velocity `[target_tokens, 64]` in F32.
-    ///
-    /// On step 0 (`cache.is_none()`), processes the full `[prefix + target]`
-    /// sequence with block-causal attention and extracts `PrefixKvCache`.
-    /// On steps 1..N (`cache.is_some()`), processes only `[target]` tokens
-    /// attending against `[cached_prefix_kv; target_kv]`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn forward_step(
         &mut self,
@@ -777,9 +751,6 @@ impl QwenImage21DiT {
                         .copy_from_device_async(k_buf.ptr(), prefix_bytes, stream)?;
                     pv.ptr()
                         .copy_from_device_async(v_buf.ptr(), prefix_bytes, stream)?;
-                    // Exact Qwen-Image-2.1 block-causal prefill attention:
-                    // text segments are strictly causal over `[0..end)`; each image block
-                    // (condition or target) attends bidirectionally over `[0..end)`.
                     for seg in prefix_segments {
                         let seg_len = seg.end - seg.start;
                         let q_off = seg.start * d * 2;
@@ -871,7 +842,6 @@ impl QwenImage21DiT {
             }
 
             unsafe {
-                // `norm_buf` is no longer live after attention, so reuse it as the projection buffer.
                 linear.forward(
                     ops,
                     stream,
@@ -1040,7 +1010,6 @@ impl QwenImage21DiT {
             });
         }
 
-        // 3. Final norm + proj_out on target tokens only (`[active_tokens - target_tokens..]`).
         let target_offset = (active_tokens - target_tokens) * d * 2;
         let target_ptr = hidden.ptr().offset(target_offset);
         unsafe {
@@ -1225,7 +1194,6 @@ impl QwenImage21DiT {
             )?;
         }
 
-        // Project condition images + target image through `img_in`.
         let mut all_img_f32 = Vec::new();
         let mut cond_tokens = 0usize;
         for (lat, ch_h, ch_w) in cond_latents {
@@ -1265,8 +1233,6 @@ impl QwenImage21DiT {
             )?;
         }
 
-        // Interleave condition-image tokens into `<|image_pad|>` slots (each VLM slot = 4 latent
-        // tokens), matching `QwenImage21Transformer2DModel.forward`, and append target tokens.
         let mut joint_is_img: Vec<bool> = Vec::new();
         let row_bytes = d * 2;
         let mut cond_cursor = 0usize;
@@ -1327,7 +1293,6 @@ impl QwenImage21DiT {
         let prefix_len = active_tokens - target_tokens;
         let prefix_segments = build_prefix_segments(&joint_is_img[..prefix_len]);
 
-        // Prefix tokens use modulation row 1 (t=0); target tokens use row 0 (t_sample).
         let mut mod_idx = vec![1u32; prefix_len];
         mod_idx.resize(active_tokens, 0u32);
         let mod_gpu = GpuBuffer::from_u32(&mod_idx)?;
@@ -1385,10 +1350,6 @@ fn sinusoidal_timestep_embed(timesteps: &[f32], dim: usize) -> Vec<f32> {
     out
 }
 
-/// 3-axis RoPE `[16, 56, 56]` matching `QwenImage21Rope.forward`:
-/// text advances a shared 1D position across all 3 axes; each image block freezes
-/// the frame axis at the current position, lays out centered `(h, w)` around 0,
-/// and advances the position counter by `max(height, width)`.
 fn build_qwen_image21_rope_full(
     axes_dims: &[usize; 3],
     img_shapes: &[(usize, usize)],

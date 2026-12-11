@@ -1,5 +1,3 @@
-//! OpenAI-compatible HTTP and SSE wire schemas.
-
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize)]
@@ -36,7 +34,6 @@ pub struct ChatMessageInput {
     pub reasoning: Option<MessageContent>,
 }
 
-// The template gives an explicitly null reasoning_content precedence over reasoning.
 fn read_reasoning_content<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<Option<MessageContent>, D::Error> {
@@ -184,7 +181,6 @@ pub struct ImageGenerationApiRequest {
     pub negative_prompt: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
-    /// Optional base64-encoded PNG/JPEG/WebP input images for image editing.
     #[serde(default)]
     pub input_images: Vec<String>,
     #[serde(default)]

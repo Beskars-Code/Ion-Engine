@@ -1,9 +1,3 @@
-//! Unified model manifest covering text, image, and video checkpoints.
-//!
-//! Reads Ion's `ion_pipeline.json` (multi-component media models), Diffusers
-//! `model_index.json`, or standard HuggingFace `config.json` (text LLMs) into
-//! one strongly typed [`ModelManifest`].
-
 mod discovery;
 
 use std::collections::BTreeMap;
@@ -17,7 +11,6 @@ use crate::hf::ModelDir;
 
 pub use discovery::discover_models;
 
-/// High-level execution family for a registered checkpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelKind {
@@ -26,7 +19,6 @@ pub enum ModelKind {
     Video,
 }
 
-/// Concrete actions a served model supports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelCapability {
@@ -40,7 +32,6 @@ pub enum ModelCapability {
     Audio,
 }
 
-/// Default generation knobs advertised by `/v1/models` and `/v1/status`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct MediaDefaults {
     #[serde(default)]
@@ -61,7 +52,6 @@ pub struct MediaDefaults {
     pub lora: Option<String>,
 }
 
-/// One neural component inside a multi-stage checkpoint (transformer, encoder, VAE, etc.).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ComponentSpec {
     #[serde(default)]
@@ -84,7 +74,6 @@ pub struct ComponentSpec {
     pub audio_shift: Option<f32>,
 }
 
-/// Named LoRA adapter bundled with a checkpoint (for example 4-step Turbo LoRAs).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LoraSpec {
     pub name: String,
@@ -95,7 +84,6 @@ pub struct LoraSpec {
     pub default_guidance: Option<f32>,
 }
 
-/// Resolved checkpoint metadata used by `ModelRegistry`, `ion serve`, and clients.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ModelManifest {
     pub id: String,
@@ -128,15 +116,11 @@ struct RawIonPipeline {
 }
 
 impl ModelManifest {
-    /// Opens a checkpoint specification (directory path or local HF cache id)
-    /// and determines whether it is a text, image, or video model.
     pub fn open(spec: &str) -> Result<Self> {
         let dir = ModelDir::resolve(spec)?;
         Self::from_dir(dir.root())
     }
 
-    /// Parses a checkpoint directory from `ion_pipeline.json`, `model_index.json`,
-    /// or `config.json`.
     pub fn from_dir(root: &Path) -> Result<Self> {
         let ion_path = root.join("ion_pipeline.json");
         if ion_path.is_file() {
@@ -160,7 +144,6 @@ impl ModelManifest {
         self.capabilities.contains(&cap)
     }
 
-    /// Resolves a relative path declared inside this manifest against `self.root`.
     pub fn resolve_path(&self, rel: &str) -> PathBuf {
         let p = Path::new(rel);
         if p.is_absolute() {
@@ -305,9 +288,6 @@ fn parse_diffusers_index(root: &Path, path: &Path) -> Result<ModelManifest> {
             ))
         })?;
 
-    // Discover every component subdirectory listed in `model_index.json` generically;
-    // family-specific kind, capabilities, and required component validation live on
-    // the registered `MediaFamily` collaborator in `ion-engine`.
     let mut components: BTreeMap<String, ComponentSpec> = BTreeMap::new();
     for (comp_name, _) in obj {
         if comp_name.starts_with('_') {
@@ -370,8 +350,6 @@ fn parse_text_config(root: &Path, path: &Path) -> Result<ModelManifest> {
         .and_then(|a| a.first())
         .and_then(|v| v.as_str())
         .unwrap_or("unknown");
-    // Validate through the existing text architecture registry so draft models
-    // or unknown configs fail cleanly.
     let _ = crate::arch::from_config(&value)?;
     Ok(ModelManifest {
         id: default_model_id(root),

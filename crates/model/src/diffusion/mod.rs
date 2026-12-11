@@ -1,10 +1,3 @@
-//! Typed configuration structs and LoRA adapter loading for diffusion
-//! transformers, VAEs, and multimodal text encoders.
-//!
-//! Pipeline registration lives in `ion-engine` (`load_media_pipeline` +
-//! `MediaPipeline` + `ResidencyManager`), while this module holds the shared
-//! checkpoint config schemas and memory-mapped `LoraAdapter`.
-
 pub mod flux2;
 pub mod ideogram46;
 pub mod lora;

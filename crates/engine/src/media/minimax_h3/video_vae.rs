@@ -1,6 +1,3 @@
-//! `MiniMaxH3VideoVAE`: 3D Causal CNN encoder (for FL2VA first/last frames) and
-//! 36-layer `ViT3DDecoder` (layer-streamed in BF16/FP16 to stay well inside 16 GB VRAM).
-
 use std::cell::RefCell;
 use std::path::PathBuf;
 
@@ -65,8 +62,6 @@ impl MiniMaxH3VideoVae {
         &self.cfg
     }
 
-    /// Encodes a single conditioning frame (`W x H`, divisible by 16) into a
-    /// normalized `[24, H/16, W/16]` F32 latent frame using the causal 3D CNN encoder.
     pub fn encode_single_frame(
         &self,
         ops: &KernelOps,
@@ -81,7 +76,6 @@ impl MiniMaxH3VideoVae {
         let mut cur_h = h;
         let mut cur_w = w;
 
-        // encoder.conv_in: 3 -> 128 (causal 3x3x3 on T=1)
         x = self.conv3d(
             ops,
             linear,
@@ -101,8 +95,6 @@ impl MiniMaxH3VideoVae {
         )?;
         ch = 128;
 
-        // ch_mult = [1, 2, 2, 4, 4, 8] -> [128, 256, 256, 512, 512, 1024]
-        // space_down = [2, 2, 2, 2, 1, 1]
         let stage_dims = [128usize, 256, 256, 512, 512, 1024];
         let space_down = [true, true, true, true, false, false];
         for (stage, (&out_ch, &do_down)) in stage_dims.iter().zip(space_down.iter()).enumerate() {
@@ -124,7 +116,6 @@ impl MiniMaxH3VideoVae {
             }
         }
 
-        // encoder.norm_out -> SiLU -> encoder.conv_out (1024 -> 48) -> quant_conv (48 -> 48)
         x = self.groupnorm_silu(ops, stream, &x, "encoder.norm_out", ch, cur_h, cur_w)?;
         let z2 = self.cfg.latent_channels * 2;
         x = self.conv3d(
@@ -171,9 +162,6 @@ impl MiniMaxH3VideoVae {
         Ok(out)
     }
 
-    /// Decodes normalized video latents `[lt, lh, lw, 24]` (row-major tokens) into
-    /// RGBA8 video frames (`4 * lt - vae_token_drop` frames, `lw * 16 x lh * 16`).
-    ///
     #[allow(clippy::too_many_arguments)]
     pub fn decode_clip(
         &self,
@@ -494,7 +482,6 @@ impl MiniMaxH3VideoVae {
         let num_patches = lt * lh * lw;
         let c = self.cfg.latent_channels;
 
-        // 1. Un-normalize + post_quant_conv + x_embedder directly into `hidden[0..num_patches]`.
         let mut unnorm = vec![0f32; num_patches * c];
         for p in 0..num_patches {
             for ch in 0..c {
@@ -531,7 +518,6 @@ impl MiniMaxH3VideoVae {
                 num_patches,
                 &[],
             )?;
-            // 2. Append 4 register tokens + 1 zero CLS token on GPU (zero host roundtrip).
             hidden.ptr().offset(patch_bytes).copy_from_device_async(
                 heads.reg_gpu.ptr(),
                 reg_bytes,
@@ -543,13 +529,10 @@ impl MiniMaxH3VideoVae {
                 .zero_async(cls_bytes, stream)?;
         }
 
-        // 3. Build 3D RoPE (`rope_dim_ratio = 0.75`, `rope_theta = 100.0`, `use_angle = True`,
-        // `length_normalized` coords in `(-1, 1)`, non-interleaved split-half on dims `0..48`).
         let (cos_h, sin_h) = build_vit3d_rope(lt, lh, lw, num_suffix);
         let cos_gpu = GpuBuffer::from_f32(&cos_h)?;
         let sin_gpu = GpuBuffer::from_f32(&sin_h)?;
 
-        // 4. Execute all 36 ViT3D decoder blocks (resident or double-buffered async streamed).
         let norm_buf = GpuBuffer::alloc(total_tokens * VIT_DIM * 2)?;
         let qkv_buf = GpuBuffer::alloc(total_tokens * 3 * VIT_DIM * 2)?;
         let q_buf = GpuBuffer::alloc(total_tokens * VIT_DIM * 2)?;
@@ -618,7 +601,6 @@ impl MiniMaxH3VideoVae {
             }
         }
 
-        // 5. `decoder.norm_out` (LayerNorm) -> `decoder.proj_out` (`2048 -> 3072`) on `:num_patches`.
         let patches_bf16 = GpuBuffer::alloc(num_patches * 3072 * 2)?;
         let patches_f32 = GpuBuffer::alloc(num_patches * 3072 * 4)?;
         unsafe {
@@ -650,7 +632,6 @@ impl MiniMaxH3VideoVae {
                 (num_patches * 3072) as u64,
             )?;
         }
-        // Single synchronization per tile keeps `z_in`/`z_post` and all tile scratch live until complete.
         stream.synchronize()?;
         drop((z_in, z_post));
         patches_f32.read_f32(num_patches * 3072)
@@ -801,8 +782,6 @@ impl MiniMaxH3VideoVae {
         let bs = load_f32(&self.weights, &format!("{prefix}.bias"), cout)?;
         let out = GpuBuffer::alloc(cout * tout * hout * wout * 4)?;
 
-        // For single-frame (`T = 1`) causal `3x3x3` conv (`pt_left = 2`), only temporal kernel
-        // slice `dt == 2` touches `it == 0`. Use Tensor-Core 2D im2col + cuBLASLt BF16 GEMM.
         let k_dim = cin * 9;
         if tin == 1 && tout == 1 && sh == sw && cout >= 8 && cout % 8 == 0 && k_dim % 8 == 0 {
             let full_w =
@@ -810,7 +789,7 @@ impl MiniMaxH3VideoVae {
             let mut slice_dt2 = Vec::with_capacity(cout * k_dim);
             for oc in 0..cout {
                 for ic in 0..cin {
-                    let base = (oc * cin + ic) * 27 + 18; // dt = 2 slice (`2 * 9 = 18`)
+                    let base = (oc * cin + ic) * 27 + 18;
                     slice_dt2.extend_from_slice(&full_w[base..base + 9]);
                 }
             }
@@ -858,7 +837,7 @@ impl MiniMaxH3VideoVae {
                     st: 1,
                     sh: sh as u32,
                     sw: sw as u32,
-                    pt_left: 2, // causal temporal pad
+                    pt_left: 2,
                     ph: if sh > 1 { 0 } else { 1 },
                     pw: if sw > 1 { 0 } else { 1 },
                     reflect_spatial: false,
@@ -1215,11 +1194,6 @@ fn convert_linear_to_bf16(
 }
 
 fn build_vit3d_rope(lt: usize, lh: usize, lw: usize, num_suffix: usize) -> (Vec<f32>, Vec<f32>) {
-    // Exact `RotaryEmbeddingND(dim=48, rotary_base=100.0, n_dim=3, use_angle=True)` +
-    // `create_token_ids(..., id_type="length_normalized")`:
-    //   coords(i, n) = 2 * ((i + 0.5) / n) - 1   in (-1, 1)
-    //   angle = 2 * pi * coord * (100^(-d / 8))  for d in 0..8, flattened [t, y, x] -> 24 pairs.
-    // Suffix tokens (4 register + 1 zero CLS) have id = [0, 0, 0] -> cos = 1, sin = 0.
     let axis_pairs = 8usize;
     let total_pairs = 24usize;
     let theta = 100.0f64;

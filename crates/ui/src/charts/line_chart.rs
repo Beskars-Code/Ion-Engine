@@ -1,6 +1,3 @@
-//! Time-series line chart: zero-based scale, hairline grid, 2px lines, live end dots,
-//! and a crosshair readout that lists every series at the hovered moment.
-
 use gpui::{
     App, BorderStyle, Bounds, DispatchPhase, Font, Hsla, IntoElement, MouseMoveEvent,
     ParentElement, Path, PathBuilder, Pixels, Point, Rgba, ShapedLine, SharedString, Styled,
@@ -18,9 +15,7 @@ const LINE_WIDTH: f32 = 2.0;
 const DOT_DIAMETER: f32 = 8.0;
 const DOT_RING: f32 = 2.0;
 const AREA_OPACITY: f32 = 0.10;
-/// Samples further apart than this are not joined: the server was unreachable in between.
 const GAP_SECS: f32 = 3.5;
-/// A series counts as live while its newest sample is this recent.
 const LIVE_SECS: f32 = 3.5;
 const READOUT_TEXT: f32 = 11.0;
 const READOUT_ROW: f32 = 16.0;
@@ -36,16 +31,13 @@ pub struct Series {
 
 pub struct LineChart {
     pub series: Vec<Series>,
-    /// Width of the time window, ending now.
     pub span_secs: f32,
     pub ceiling: Ceiling,
     pub unit: Unit,
-    /// A fixed level drawn as a neutral line, such as installed capacity.
     pub reference: Option<(&'static str, f32)>,
     pub height: f32,
 }
 
-/// Renders the chart with its axes, and a legend when more than one mark needs naming.
 pub fn line_chart(chart: LineChart) -> impl IntoElement {
     let reference_level = chart.reference.map_or(0.0, |(_, level)| level);
     let ceiling = chart.ceiling.resolve(chart.data_max().max(reference_level));
@@ -183,7 +175,6 @@ fn age_label(secs: f32) -> String {
     format!("{minutes:.1} min ago")
 }
 
-/// Everything the canvas needs to paint, owned so it can move into the paint closure.
 struct Plot {
     series: Vec<Series>,
     span_secs: f32,
@@ -203,7 +194,6 @@ impl Plot {
         if hovered {
             self.paint_readout(pointer, bounds, window, cx);
         }
-        // Repaint while the pointer is over the plot, and once more as it leaves.
         window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, _| {
             let over_plot = hovered || bounds.contains(&event.position);
             if phase == DispatchPhase::Bubble && over_plot {
@@ -242,7 +232,6 @@ impl Plot {
     fn paint_series(&self, series: &Series, bounds: Bounds<Pixels>, window: &mut Window) {
         let color: Hsla = series.color.into();
         let baseline = bounds.origin.y + bounds.size.height;
-        // A lone series gets an area wash; overlapping washes would hide each other.
         let washed = self.series.len() == 1;
         for run in series
             .points
@@ -268,7 +257,6 @@ impl Plot {
         }
     }
 
-    /// The sample age nearest to the pointer, across all series.
     fn snap(&self, pointer_age: f32) -> Option<f32> {
         self.series
             .iter()
@@ -342,7 +330,6 @@ fn area_path(placed: &[Point<Pixels>], baseline: Pixels) -> Option<Path<Pixels>>
     builder.build().ok()
 }
 
-/// A series-colored dot with a surface-colored ring, so it stays legible over lines.
 fn paint_dot(center: Point<Pixels>, color: Hsla, window: &mut Window) {
     let outer = DOT_DIAMETER + 2.0 * DOT_RING;
     let bounds = Bounds::centered_at(center, size(px(outer), px(outer)));
@@ -386,7 +373,6 @@ fn shape(text: String, color: Rgba, window: &mut Window) -> ShapedLine {
         .shape_line(text, px(READOUT_TEXT), &[run], None)
 }
 
-/// `42.1 %  Utilization`: the value leads in primary ink, the name follows.
 fn readout_row(value: f32, unit: Unit, label: &str, window: &mut Window) -> ShapedLine {
     let value = unit.reading(value);
     let text: SharedString = format!("{value}  {label}").into();

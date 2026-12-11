@@ -1,9 +1,3 @@
-//! Multi-model registry and GPU residency manager.
-//!
-//! Enforces Rule 2: only one active heavy GPU pipeline resides in VRAM at a
-//! time on a 16 GB discrete GPU. Switching models drops the previous pipeline
-//! and synchronizes the CUDA context before loading the replacement.
-
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -18,7 +12,6 @@ use crate::media::{
     ImageOutput, ImageRequest, MediaPipeline, ProgressCallback, VideoOutput, VideoRequest,
 };
 
-/// Public model summary served by `GET /v1/models` and `GET /v1/status`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ModelDescriptor {
     pub id: String,
@@ -30,7 +23,6 @@ pub struct ModelDescriptor {
     pub active: bool,
 }
 
-/// Catalog of registered text, image, and video checkpoints.
 #[derive(Clone, Debug)]
 pub struct ModelRegistry {
     manifests: BTreeMap<String, ModelManifest>,
@@ -38,12 +30,6 @@ pub struct ModelRegistry {
 }
 
 impl ModelRegistry {
-    /// Builds a registry from an explicit list of checkpoint paths and/or model
-    /// root directories (such as `Z:/models`).
-    ///
-    /// When a single direct checkpoint path is passed (legacy `ion serve <model>`),
-    /// the exact CLI string is preserved as the model's canonical ID so existing
-    /// single-model OpenAI clients continue working unchanged (Rule 1).
     pub fn from_specs(specs: &[String]) -> Result<Self> {
         let mut manifests = BTreeMap::new();
         let mut first_id: Option<String> = None;
@@ -127,12 +113,9 @@ fn discover_spec(spec: &str) -> Result<Vec<ModelManifest>> {
     Ok(vec![ModelManifest::open(spec)?])
 }
 
-/// Factory callback that instantiates a [`MediaPipeline`] on the GPU worker thread.
 pub type MediaPipelineLoader =
     Arc<dyn Fn(&ModelManifest, &Arc<Context>) -> Result<Box<dyn MediaPipeline>>>;
 
-/// Owns the currently resident media pipeline and guarantees deterministic VRAM
-/// release before loading another model.
 pub struct ResidencyManager {
     ctx: Arc<Context>,
     registry: ModelRegistry,
@@ -166,8 +149,6 @@ impl ResidencyManager {
             .map_or(0, |pipe| pipe.active_vram_bytes())
     }
 
-    /// Drops the currently resident media pipeline and synchronizes the GPU
-    /// before allocating any replacement model.
     pub fn unload_active(&mut self) -> Result<()> {
         if self.active_media.take().is_some() {
             self.ctx.synchronize()?;
@@ -176,7 +157,6 @@ impl ResidencyManager {
         Ok(())
     }
 
-    /// Ensures `model_id` is resident as the active media pipeline.
     pub fn ensure_media_active(&mut self, model_id: &str) -> Result<&mut (dyn MediaPipeline + '_)> {
         if self.active_id.as_deref() != Some(model_id) || self.active_media.is_none() {
             self.unload_active()?;

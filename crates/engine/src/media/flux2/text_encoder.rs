@@ -1,12 +1,3 @@
-//! Layer-streamed `Qwen3ForCausalLM` text encoder for `FLUX.2-klein` (4B and 9B).
-//!
-//! Matches `Flux2KleinPipeline._get_qwen3_prompt_embeds`:
-//! - Formats prompts with the Qwen3 no-thinking chat template
-//! - Right-pads to `512` tokens with `<|endoftext|>` (`151643`)
-//! - Runs layers `0..=26` via double-buffered async PCIe streaming (~1.1 GB peak VRAM)
-//! - Extracts hidden states after layers `8`, `17`, and `26` (HF indices `(9, 18, 27)`)
-//! - Concatenates per token into row-major `[512, 3 * hidden_size]` BF16 (`[512, 12288]` on 9B)
-
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
@@ -20,9 +11,8 @@ use crate::media::qwen3::{Qwen3Text, user_turn};
 use crate::media::qwen3_vl::mrope::build_mrope_tables;
 
 pub const FLUX2_MAX_SEQ_LEN: usize = 512;
-const FLUX2_TAP_LAYERS: [usize; 3] = [8, 17, 26]; // HF hidden_states[9], [18], [27]
+const FLUX2_TAP_LAYERS: [usize; 3] = [8, 17, 26];
 
-/// Encoded FLUX.2-klein text conditioning (`[seq_len, 3 * hidden_size]` BF16).
 #[derive(Clone, Debug)]
 pub struct Flux2PromptEmbeds {
     pub hidden_bf16: Vec<u8>,
@@ -30,8 +20,6 @@ pub struct Flux2PromptEmbeds {
     pub joint_dim: usize,
 }
 
-/// Bounded host-RAM LRU cache for FLUX.2 prompt embeddings (instant seed re-rolls
-/// and zero-cost repeated empty negative prompts).
 pub struct Flux2PromptCache {
     capacity: usize,
     entries: VecDeque<(String, Flux2PromptEmbeds)>,
@@ -64,7 +52,6 @@ impl Flux2PromptCache {
     }
 }
 
-/// Layer-streamed `Qwen3ForCausalLM` encoder runtime for FLUX.2-klein.
 pub struct Flux2TextEncoder {
     cfg: Qwen3VlTextConfig,
     tokenizer: Tokenizer,
@@ -103,8 +90,6 @@ impl Flux2TextEncoder {
         })
     }
 
-    /// Encodes `prompt` into `[512, 3 * hidden_size]` BF16 hidden states and drops all
-    /// temporary GPU staging and activation buffers before returning.
     pub fn encode(
         &self,
         ops: &KernelOps,

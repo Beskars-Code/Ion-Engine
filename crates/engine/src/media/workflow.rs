@@ -1,9 +1,5 @@
-//! Typed workflow graph seam shared by Phase-1 studio runs and future
-//! Phase-2 ComfyUI-style visual node workflows.
-
 use serde::{Deserialize, Serialize};
 
-/// Discrete stage in a local multi-model AI workflow.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkflowStage {
@@ -17,7 +13,6 @@ pub enum WorkflowStage {
     DecodeAudio,
 }
 
-/// Reference to a produced artifact that can be fed into a downstream node.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WorkflowArtifact {
@@ -44,7 +39,6 @@ pub enum WorkflowArtifact {
     },
 }
 
-/// One node in a local workflow DAG.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WorkflowNode {
     pub id: String,
@@ -53,9 +47,6 @@ pub struct WorkflowNode {
     pub input_node_ids: Vec<String>,
 }
 
-/// Ordered workflow description. Phase-1 studio submits single-model or chained
-/// two-step runs (such as Image -> Edit or Image -> Video); a future ComfyUI-like
-/// GPUI canvas edits and submits the same graph structure.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct WorkflowGraph {
     pub nodes: Vec<WorkflowNode>,

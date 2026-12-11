@@ -1,10 +1,3 @@
-//! Partial-resident + async double-buffered `MiniMaxH3DiTModel` (50 NVFP4 + Rank-32
-//! BF16 SVDQuant blocks + 2 BF16 `token_refiner` blocks + compressed `adaln_t_table`).
-//!
-//! Keeps as many DiT blocks resident in VRAM as free memory permits (all 50 on an
-//! idle 16 GB RTX 5080) and streams any remaining tail blocks over a dedicated copy
-//! stream overlapped with GPU compute.
-
 use std::path::{Path, PathBuf};
 
 use ion_hal::{Context, DevicePtr, Stream};
@@ -23,15 +16,13 @@ use crate::media::streaming::{
     f32_to_bf16_bytes, load_bf16_vec_checked, tensor_to_bf16_bytes,
 };
 
-const ROPE_PAIRS: usize = 48; // 3 axes x 16 = 96 rotated dims of head_dim 128
+const ROPE_PAIRS: usize = 48;
 const HEADROOM_ALL_RESIDENT: u64 = 2_000_000_000;
 const HEADROOM_WITH_STAGING: u64 = 3_000_000_000;
 const MLP_TOKEN_CHUNK: usize = 4096;
 
-/// One conditioning keyframe latent (`FL2VA` first or last frame).
 pub struct KeyframeCond {
     pub frame_index: usize,
-    /// Patchified `[ (lh/2) * (lw/2), 96 ]` F32.
     pub patches_f32: Vec<f32>,
 }
 
@@ -84,7 +75,6 @@ struct LoadedLora {
     _b_gpu: GpuBuffer,
 }
 
-/// GPU-resident DiT block weights kept across all denoising steps.
 struct ResidentH3Block {
     adaln_w: LoadedLinear,
     n1: GpuBuffer,
@@ -101,8 +91,6 @@ struct ResidentH3Block {
     lora_fc2: Option<LoadedLora>,
 }
 
-/// Borrowed device pointers for one DiT block, backed by either a resident block
-/// or an async [`StagingSlot`].
 #[derive(Clone, Copy)]
 struct H3BlockView {
     adaln_w: MediaLinearWeight,
@@ -140,13 +128,12 @@ impl ResidentH3Block {
     }
 }
 
-/// Partial-resident + async double-buffered `MiniMax-H3` DiT runner.
 pub struct MiniMaxH3DiT {
     cfg: MiniMaxH3DiTConfig,
     weights: WeightIndex,
     prefix: &'static str,
-    adaln_t_table: Vec<f32>, // [1025, 8]
-    rope_inv_freq: Vec<f32>, // [16]
+    adaln_t_table: Vec<f32>,
+    rope_inv_freq: Vec<f32>,
     lora: Option<LoraAdapter>,
     video_patch_proj: LoadedLinear,
     audio_patch_proj: Option<LoadedLinear>,
@@ -215,7 +202,6 @@ impl MiniMaxH3DiT {
             None => None,
         };
 
-        // Preload tiny fixed input/output projections (< 2 MB total) once for all steps.
         let h = cfg.hidden_size;
         let vid_patch_dim =
             cfg.latents_dim * cfg.patch_size[0] * cfg.patch_size[1] * cfg.patch_size[2];
@@ -256,8 +242,6 @@ impl MiniMaxH3DiT {
             None
         };
 
-        // Preload as many DiT blocks as fit comfortably in live free VRAM.
-        // If all blocks fit with `HEADROOM_ALL_RESIDENT`, skip allocating any streaming slabs.
         let block_estimates: Vec<usize> = (0..cfg.num_layers)
             .map(|i| estimate_dit_block_bytes(&weights, prefix, lora.as_ref(), i))
             .collect();
@@ -318,8 +302,6 @@ impl MiniMaxH3DiT {
         format!("{}{suffix}", self.prefix)
     }
 
-    /// Runs `condition_proj` -> `token_refiner.blocks.{0,1}` -> `token_refiner.final_norm`
-    /// once per prompt so all denoising steps reuse the refined text tokens.
     fn refine_text(
         &self,
         ops: &KernelOps,
@@ -622,7 +604,6 @@ impl MiniMaxH3DiT {
 
         let mlp_chunk = total_tokens.min(MLP_TOKEN_CHUNK);
 
-        // 3a. Execute all VRAM-resident blocks back-to-back with zero host synchronization.
         for block in &self.resident_blocks {
             let view = block.as_view();
             self.execute_dit_block(
@@ -652,7 +633,6 @@ impl MiniMaxH3DiT {
             )?;
         }
 
-        // 3b. Stream any remaining tail blocks with async PCIe DMA overlapped with compute.
         let first_tail = self.resident_blocks.len();
         let tail_count = self.cfg.num_layers.saturating_sub(first_tail);
         if tail_count > 0 {
@@ -952,11 +932,6 @@ impl MiniMaxH3DiT {
         let scale2 = mod_rows.ptr().offset(4 * h * 2);
         let gate2 = mod_rows.ptr().offset(5 * h * 2);
 
-        // Project 3 curves `[t_v, t_a, t_clean]` -> `[3, 18 * H]` and assemble 4 stream rows on GPU:
-        //   row 0: curve 0 (t_v), tag 0 (video)
-        //   row 1: curve 0 (t_v), tag 1 (text)
-        //   row 2: curve 1 (t_a), tag 2 (audio)
-        //   row 3: curve 2 (t_clean), tag 0 (cond frame)
         unsafe {
             linear.forward(ops, stream, &block.adaln_w, curves, raw_mod.ptr(), 3, &[])?;
             mod_rows
@@ -979,7 +954,6 @@ impl MiniMaxH3DiT {
                     stream,
                 )?;
 
-            // Attention sublayer (NVFP4 + SVDQuant + optional Turbo LoRA).
             ops.rmsnorm(
                 stream,
                 RmsNormArgs {
@@ -1097,7 +1071,6 @@ impl MiniMaxH3DiT {
                 },
             )?;
 
-            // MLP sublayer (chunked along tokens when `tokens > MLP_TOKEN_CHUNK`).
             ops.rmsnorm(
                 stream,
                 RmsNormArgs {

@@ -1,4 +1,3 @@
-//! Qwen4's text-only compatibility template, used for an explicit effort.
 use std::fmt::Write;
 
 use clap::ValueEnum;

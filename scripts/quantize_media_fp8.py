@@ -1,6 +1,6 @@
-"""Pack resident FLUX.2 and Ideogram-4.6 checkpoints on the CPU."""
 
 import argparse
+import sys
 from contextlib import ExitStack
 import json
 from pathlib import Path
@@ -10,11 +10,9 @@ import tempfile
 
 import numpy as np
 
-
 FP8 = "fp8_e4m3_channelwise"
 INT8 = "int8_convrot"
 CONVROT = b'{"format":"int8_tensorwise","convrot":true,"convrot_groupsize":256}'
-
 
 def quantized_matrix(name, info, family, quant):
     if info["dtype"] != "BF16" or len(info["shape"]) != 2 or not name.endswith(".weight"):
@@ -25,7 +23,6 @@ def quantized_matrix(name, info, family, quant):
         return name.startswith(("transformer_blocks.", "single_transformer_blocks."))
     return name.startswith("layers.") and (".attention." in name or ".feed_forward." in name)
 
-
 def encode_e4m3(values):
     magnitude = np.abs(values)
     bits = magnitude.view(np.uint32)
@@ -35,7 +32,6 @@ def encode_e4m3(values):
     codes[subnormal] = np.rint(magnitude[subnormal] * 512).astype(np.uint8)
     sign = (values.view(np.uint32) >> 24).astype(np.uint8) & 128
     return codes | sign
-
 
 def write_matrix(source, output, shape, quant):
     rows, cols = shape
@@ -63,7 +59,6 @@ def write_matrix(source, output, shape, quant):
     scales.tofile(output)
     if quant == INT8:
         output.write(CONVROT)
-
 
 def pack_shard(source_path, destination_path, family, quant):
     with source_path.open("rb") as source:
@@ -122,7 +117,6 @@ def pack_shard(source_path, destination_path, family, quant):
     print(f"{source_path.name}: {len(matrices)} matrices, {offset / 1e9:.2f} GB", flush=True)
     return output_header, offset
 
-
 def pack_pipeline(source, destination):
     manifest_path = Path("ion_pipeline.json")
     manifest = json.loads((source / manifest_path).read_text(encoding="utf-8"))
@@ -173,14 +167,16 @@ def pack_pipeline(source, destination):
         staging.rename(destination)
     print(destination, flush=True)
 
-
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=(
+            'Pack resident FLUX.2 and Ideogram-4.6 checkpoints on the CPU.'
+        ) if sys.flags.optimize < 2 else None,
+    )
     parser.add_argument("source", type=Path, help="BF16 Ion checkpoint directory")
     parser.add_argument("destination", type=Path, help="New ion-fp8 checkpoint directory")
     args = parser.parse_args()
     pack_pipeline(args.source.resolve(), args.destination.resolve())
-
 
 if __name__ == "__main__":
     main()

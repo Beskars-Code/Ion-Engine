@@ -1,5 +1,3 @@
-// Dense bidirectional / block-causal FlashAttention (SDPA), LayerNorm, AdaLN,
-// GeLU-tanh, SwiGLU, general multi-axis RoPE, Philox RNG, and FlowMatch kernels.
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -11,11 +9,10 @@ __device__ __forceinline__ float silu_f32(float x) {
 }
 
 __device__ __forceinline__ float gelu_tanh_f32(float x) {
-    const float k = 0.7978845608028654f; // sqrt(2 / pi)
+    const float k = 0.7978845608028654f;
     return 0.5f * x * (1.0f + tanhf(k * (x + 0.044715f * x * x * x)));
 }
 
-// LayerNorm with optional affine weight and bias (`weight` / `bias` may be null).
 template <bool Rms, bool Modulate>
 __device__ __forceinline__ void norm_bf16(
     const __nv_bfloat16* x,
@@ -119,10 +116,6 @@ extern "C" __global__ void ion_norm_adaln_bf16(
     }
 }
 
-// AdaLN modulation: `out[t, d] = x_norm[t, d] * (1 + scale[idx, d]) + shift[idx, d]`.
-// `shift` may be null (scale-only modulation such as Qwen-Image-2.1).
-// `mod_indices` may be null (uses row 0 for every token) or maps each token `t`
-// to a modulation row (for example 0=t_sample, 1=t_zero, or video/audio/text).
 extern "C" __global__ void ion_adaln_modulate_bf16(
     const __nv_bfloat16* x_norm,
     const __nv_bfloat16* scale,
@@ -146,9 +139,6 @@ extern "C" __global__ void ion_adaln_modulate_bf16(
     out[idx] = __float2bfloat16(y);
 }
 
-// Gated residual update: `residual[t, d] += gate_fn(gate[idx, d]) * sublayer[t, d]`,
-// where `use_tanh != 0` applies `tanhf(gate)` (Qwen-Image-2.1) and `use_tanh == 0`
-// applies linear `gate` (MiniMax-H3 / standard DiT AdaLN-Zero).
 extern "C" __global__ void ion_adaln_gate_add_bf16(
     __nv_bfloat16* residual,
     const __nv_bfloat16* sublayer,
@@ -171,15 +161,12 @@ extern "C" __global__ void ion_adaln_gate_add_bf16(
     residual[idx] = __float2bfloat16(r);
 }
 
-// In-place `gelu_pytorch_tanh` activation for Qwen3-VL vision transformer MLPs.
 extern "C" __global__ void ion_gelu_tanh_inplace_bf16(__nv_bfloat16* x, uint64_t n) {
     uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= n) return;
     x[idx] = __float2bfloat16(gelu_tanh_f32(__bfloat162float(x[idx])));
 }
 
-// Fused SwiGLU on a `[tokens, 2 * hidden]` matrix.
-// `gate_first != 0`: `[gate; up]`, `gate_first == 0`: `[up; gate]`.
 extern "C" __global__ void ion_swiglu_fused_bf16(
     const __nv_bfloat16* gate_up,
     __nv_bfloat16* out,
@@ -199,7 +186,6 @@ extern "C" __global__ void ion_swiglu_fused_bf16(
     out[idx] = __float2bfloat16(y);
 }
 
-// Separate-buffer SwiGLU: `out[i] = silu(gate[i]) * up[i]`.
 extern "C" __global__ void ion_swiglu_pair_bf16(
     const __nv_bfloat16* gate,
     const __nv_bfloat16* up,
@@ -211,7 +197,6 @@ extern "C" __global__ void ion_swiglu_pair_bf16(
     out[idx] = __float2bfloat16(silu_f32(__bfloat162float(gate[idx])) * __bfloat162float(up[idx]));
 }
 
-// Adds a 1D BF16 or F32 bias vector `bias[cols]` to every row of `x[rows, cols]`.
 extern "C" __global__ void ion_bias_add_bf16(
     __nv_bfloat16* x,
     const __nv_bfloat16* bias_bf16,
@@ -227,10 +212,6 @@ extern "C" __global__ void ion_bias_add_bf16(
     x[idx] = __float2bfloat16(__bfloat162float(x[idx]) + b);
 }
 
-// Applies precomputed per-token RoPE `(cos, sin)` tables `[tokens, rot_half]`
-// to `x[tokens, heads, head_dim]` in-place.
-// `interleaved != 0`: pairs are `(2*i, 2*i + 1)` (complex/Qwen-Image/MiniMax).
-// `interleaved == 0`: rotate-half pairs `(i, i + rot_half)` (Qwen3-VL / NeoX).
 extern "C" __global__ void ion_rope_table_bf16(
     __nv_bfloat16* x,
     const float* cos_table,
@@ -263,7 +244,6 @@ extern "C" __global__ void ion_rope_table_bf16(
     x[base + idx1] = __float2bfloat16(x0 * s + x1 * c);
 }
 
-// Per-head RMSNorm (optional affine `weight[head_dim]`) on `[tokens, heads, head_dim]`.
 template <uint32_t Segments>
 __device__ __forceinline__ float head_rms_sum(
     const __nv_bfloat16* row, uint32_t lane, uint32_t dim
@@ -320,15 +300,6 @@ extern "C" __global__ void ion_head_rmsnorm_bf16(
     }
 }
 
-// Tiled online-softmax FlashAttention / SDPA (BF16 I/O, FP32 accumulation).
-// Layout: Q[q_len, q_heads, head_dim], K/V[kv_len, kv_heads, head_dim], O[q_len, q_heads, head_dim].
-// Supports:
-//   - mask_mode = 0: full bidirectional
-//   - mask_mode = 1: strictly causal (q_pos = q_offset + q_idx >= k_idx)
-//   - mask_mode = 2: block-causal prefix (`q_idx < prefix_len` attends only to `k_idx < prefix_len`;
-//                    `q_idx >= prefix_len` attends to all `k_idx < kv_len`)
-// Tile shape: BQ = 16 queries/CTA (8 warps x 2 queries/warp), BK = 32 keys/tile in shared memory
-// (16 KB SMEM), register-resident Q & O, supports head_dim <= 128.
 extern "C" __global__ void ion_dense_sdpa_bf16(
     const __nv_bfloat16* q,
     const __nv_bfloat16* k,
@@ -413,7 +384,6 @@ extern "C" __global__ void ion_dense_sdpa_bf16(
         uint32_t tile_k = cta_kv_limit - k_base;
         if (tile_k > 32u) tile_k = 32u;
 
-        // Cooperative coalesced load of K and V tiles into shared memory.
         for (uint32_t r = warp_id; r < tile_k; r += 8u) {
             const __nv_bfloat16* kr = k + static_cast<uint64_t>(k_base + r) * kv_stride + kv_head_off;
             const __nv_bfloat16* vr = v + static_cast<uint64_t>(k_base + r) * kv_stride + kv_head_off;
@@ -575,10 +545,6 @@ __device__ __forceinline__ void mma_m16n8k16_bf16(
     );
 }
 
-// Pipelined Tensor-Core BF16 FlashAttention-2 (mma.sync.aligned.m16n8k16, FP32 accumulation & softmax).
-// Tile shape: BQ = 128 queries/CTA (8 warps x 16 queries/warp, blockDim.x = 256), BK = 32 keys/tile,
-// 2-stage cp.async double-buffering, XOR bank-conflict-free SMEM swizzle, ldmatrix.x4 / ldmatrix.x4.trans,
-// and base-2 exp2f softmax. Supports HEAD_DIM = 128 and HEAD_DIM = 64.
 template <uint32_t HEAD_DIM>
 __device__ void flash_attn_mma_bf16_impl(
     const __nv_bfloat16* __restrict__ q,
@@ -669,7 +635,6 @@ __device__ void flash_attn_mma_bf16_impl(
         o_acc[db][3] = 0.0f;
     }
 
-    // 2-stage XOR-swizzled shared memory (32 KB for D=128, 16 KB for D=64).
     __shared__ __align__(16) __nv_bfloat16 s_k[2][BK][HEAD_DIM];
     __shared__ __align__(16) __nv_bfloat16 s_v[2][BK][HEAD_DIM];
 
@@ -734,9 +699,7 @@ __device__ void flash_attn_mma_bf16_impl(
         }
         __syncthreads();
 
-        // Uniform warp predicate: all 32 lanes enter/skip MMA + ldmatrix + shuffles together.
         if (__any_sync(0xFFFFFFFFu, k_base < warp_lim)) {
-            // 1. S[16, 32] = scale_log2 * (Q[16, D] @ K[32, D]^T) via ldmatrix.x4 + mma.m16n8k16.
             float s_acc[4][4];
             #pragma unroll
             for (uint32_t p = 0u; p < 2u; ++p) {
@@ -776,7 +739,6 @@ __device__ void flash_attn_mma_bf16_impl(
                 s_acc[nb1][3] = (c2 + 1u < lim1) ? (s13 * scale_log2) : -1e30f;
             }
 
-            // 2. Online base-2 softmax overwriting s_acc in-place (keeps register count tight).
             float m0_tile = -1e30f;
             float m1_tile = -1e30f;
             #pragma unroll
@@ -857,7 +819,6 @@ __device__ void flash_attn_mma_bf16_impl(
                 m1 = m1_new;
             }
 
-            // 3. O[16, D] += P[16, 32] @ V[32, D] via ldmatrix.x4.trans + mma.m16n8k16.
             #pragma unroll
             for (uint32_t ks = 0u; ks < 2u; ++ks) {
                 uint32_t nb0 = ks * 2u;
@@ -948,9 +909,6 @@ extern "C" __global__ __launch_bounds__(256) void ion_flash_attn_mma_d64_bf16(
     );
 }
 
-// Tensor-Core BF16 FlashAttention-2 specialized for HEAD_DIM = 256 (Ideogram 4.6 dev).
-// Keeps Q[64, 256] (32 KB) and a shared K/V[32, 256] (16 KB) tile in 48 KB static SMEM so
-// 4 warps (blockDim.x = 128) run full mma.m16n8k16 without spilling Q fragments.
 extern "C" __global__ __launch_bounds__(128) void ion_flash_attn_mma_d256_bf16(
     const __nv_bfloat16* __restrict__ q,
     const __nv_bfloat16* __restrict__ k,
@@ -1255,14 +1213,6 @@ extern "C" __global__ __launch_bounds__(128) void ion_flash_attn_mma_d256_bf16(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Blackwell / Ada FP8 Tensor-Core FlashAttention (SageAttention2-style):
-//   1. K-mean smoothing + per-32-key-tile FP8 E4M3 quantization (`ion_sage_k_*`)
-//   2. Per-channel V amax + tile-transposed FP8 E4M3 quantization (`ion_sage_v_*`)
-//   3. Pipelined mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 for BOTH
-//      Q@K^T and P@V with per-query-row Q FP8 scaling and base-2 online softmax.
-// ---------------------------------------------------------------------------
-
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 890
 __device__ __forceinline__ uint16_t pack_f32x2_to_fp8x2_u16(float a, float b) {
     __nv_fp8x2_storage_t v = __nv_cvt_float2_to_fp8x2(
@@ -1347,8 +1297,8 @@ extern "C" __global__ void ion_sage_quantize_k_fp8_d128(
     __syncthreads();
 
     uint32_t r_base = tile * 32u;
-    uint32_t r_sub = tid >> 4;        // 0..15
-    uint32_t c_base = (tid & 15u) * 8u; // 0..120 step 8
+    uint32_t r_sub = tid >> 4;
+    uint32_t c_base = (tid & 15u) * 8u;
     uint64_t kv_stride = static_cast<uint64_t>(kv_heads) * 128ull;
     uint64_t head_off = static_cast<uint64_t>(h) * 128ull;
 
@@ -1425,8 +1375,6 @@ extern "C" __global__ void ion_sage_quantize_k_fp8_d128(
     *reinterpret_cast<uint2*>(dst1) = q1;
 }
 
-// Pass 2a: Per-head channel amax of V[kv_len, kv_heads, 128] into pre-zeroed `v_amax[kv_heads, 128]`.
-// Grid: (kv_heads, num_chunks, 1), blockDim: 128.
 extern "C" __global__ void ion_sage_v_amax_d128(
     const __nv_bfloat16* __restrict__ v,
     float* __restrict__ v_amax,
@@ -1455,9 +1403,6 @@ extern "C" __global__ void ion_sage_v_amax_d128(
     }
 }
 
-// Pass 2b: Quantize V per channel using `v_amax[h, d]` and transpose each 32-key tile into
-// `v_fp8_t[kv_heads, num_tiles, 128, 32]` for non-transposed `ldmatrix.x4` + FP8 `m16n8k32` P@V.
-// Grid: (num_tiles, kv_heads, 1), blockDim: 256.
 extern "C" __global__ void ion_sage_quantize_v_trans_fp8_d128(
     const __nv_bfloat16* __restrict__ v,
     const float* __restrict__ v_amax,
@@ -1481,8 +1426,8 @@ extern "C" __global__ void ion_sage_quantize_v_trans_fp8_d128(
     __syncthreads();
 
     uint32_t r_base = tile * 32u;
-    uint32_t r_sub = tid >> 4;        // 0..15
-    uint32_t c_base = (tid & 15u) * 8u; // 0..120 step 8
+    uint32_t r_sub = tid >> 4;
+    uint32_t c_base = (tid & 15u) * 8u;
     uint64_t kv_stride = static_cast<uint64_t>(kv_heads) * 128ull;
     uint64_t head_off = static_cast<uint64_t>(h) * 128ull;
 
@@ -1506,7 +1451,6 @@ extern "C" __global__ void ion_sage_quantize_v_trans_fp8_d128(
     }
     __syncthreads();
 
-    // Coalesced 16-byte transposed store: 256 threads cover 128 channels x 2 halves of 16 keys.
     uint32_t d = tid >> 1;
     uint32_t half = tid & 1u;
     uint32_t r0 = half * 16u;
@@ -1532,9 +1476,6 @@ extern "C" __global__ void ion_sage_quantize_v_trans_fp8_d128(
     *reinterpret_cast<uint4*>(dst) = make_uint4(w0, w1, w2, w3);
 }
 
-// Pipelined FP8 Tensor-Core FlashAttention (`mma.m16n8k32.e4m3`, HEAD_DIM = 128, BQ = 128, BK = 32).
-// Consumes BF16 Q, pre-smoothed/quantized FP8 K (`[kv_heads, num_tiles, 32, 128]`), and
-// tile-transposed FP8 V (`[kv_heads, num_tiles, 128, 32]`), writing BF16 O.
 extern "C" __global__ __launch_bounds__(256) void ion_flash_attn_fp8_d128(
     const __nv_bfloat16* __restrict__ q,
     const uint8_t* __restrict__ k_fp8,
@@ -1553,8 +1494,8 @@ extern "C" __global__ __launch_bounds__(256) void ion_flash_attn_fp8_d128(
     constexpr uint32_t HEAD_DIM = 128u;
     constexpr uint32_t BQ = 128u;
     constexpr uint32_t BK = 32u;
-    constexpr uint32_t K_STEPS_FP8 = HEAD_DIM / 32u; // 4
-    constexpr uint32_t N_BLOCKS_O = HEAD_DIM / 8u;   // 16
+    constexpr uint32_t K_STEPS_FP8 = HEAD_DIM / 32u;
+    constexpr uint32_t N_BLOCKS_O = HEAD_DIM / 8u;
     constexpr float LOG2E = 1.4426950408889634f;
     constexpr float INV_448_SQ = 1.0f / (448.0f * 448.0f);
 
@@ -1598,7 +1539,6 @@ extern "C" __global__ __launch_bounds__(256) void ion_flash_attn_fp8_d128(
         cta_kv_limit = (kv_len < q_offset_or_prefix) ? kv_len : q_offset_or_prefix;
     }
 
-    // 0. Load Q rows [q_idx0, q_idx1], compute per-row amax, and quantize into FP8 fragments.
     uint64_t q_stride = static_cast<uint64_t>(q_heads) * HEAD_DIM;
     uint64_t q_head_off = static_cast<uint64_t>(q_head) * HEAD_DIM;
     const __nv_bfloat16* qp0 = (q_idx0 < q_len) ? (q + static_cast<uint64_t>(q_idx0) * q_stride + q_head_off) : nullptr;
@@ -1666,7 +1606,6 @@ extern "C" __global__ __launch_bounds__(256) void ion_flash_attn_fp8_d128(
         o_acc[db][3] = 0.0f;
     }
 
-    // 2-stage XOR-swizzled FP8 shared memory (16 KB total).
     __shared__ __align__(16) uint8_t s_k[2][BK][HEAD_DIM];
     __shared__ __align__(16) uint8_t s_v[2][HEAD_DIM][BK];
 
@@ -1674,11 +1613,11 @@ extern "C" __global__ __launch_bounds__(256) void ion_flash_attn_fp8_d128(
     uint32_t num_tiles = (cta_kv_limit + BK - 1u) / BK;
     uint64_t head_tile_base = static_cast<uint64_t>(kv_head) * total_tiles;
 
-    uint32_t k_load_r = tid >> 3;         // 0..31
-    uint32_t k_load_vc = tid & 7u;        // 0..7 (16-byte vectors)
+    uint32_t k_load_r = tid >> 3;
+    uint32_t k_load_vc = tid & 7u;
     uint32_t k_load_phys = (k_load_vc ^ (k_load_r & 7u)) * 16u;
-    uint32_t v_load_d = tid >> 1;         // 0..127
-    uint32_t v_load_half = tid & 1u;      // 0..1 (16-byte halves)
+    uint32_t v_load_d = tid >> 1;
+    uint32_t v_load_half = tid & 1u;
     uint32_t v_load_phys = (v_load_half ^ ((v_load_d >> 2) & 1u)) * 16u;
 
     auto load_kv_tile = [&](uint32_t stage, uint32_t t_idx) {
@@ -1721,7 +1660,6 @@ extern "C" __global__ __launch_bounds__(256) void ion_flash_attn_fp8_d128(
             float sc0 = q0_scale_log2 * k_sc;
             float sc1 = q1_scale_log2 * k_sc;
 
-            // 1. S[16, 32] = sc * (Q_fp8[16, 128] @ K_fp8[32, 128]^T) via ldmatrix.x4 + mma.m16n8k32.
             float s_acc[4][4];
             #pragma unroll
             for (uint32_t p = 0u; p < 2u; ++p) {
@@ -1761,7 +1699,6 @@ extern "C" __global__ __launch_bounds__(256) void ion_flash_attn_fp8_d128(
                 s_acc[nb1][3] = (c2 + 1u < lim1) ? (s13 * sc1) : -1e30f;
             }
 
-            // 2. Online base-2 softmax -> P in [0, 1].
             float m0_tile = -1e30f;
             float m1_tile = -1e30f;
             #pragma unroll
@@ -1842,7 +1779,6 @@ extern "C" __global__ __launch_bounds__(256) void ion_flash_attn_fp8_d128(
                 m1 = m1_new;
             }
 
-            // 3. Repack P[16, 32] * 448.0 into FP8 A-operand layout via 4-lane warp shuffles.
             uint32_t r0_01 = static_cast<uint32_t>(pack_f32x2_to_fp8x2_u16(s_acc[0][0] * 448.0f, s_acc[0][1] * 448.0f))
                 | (static_cast<uint32_t>(pack_f32x2_to_fp8x2_u16(s_acc[1][0] * 448.0f, s_acc[1][1] * 448.0f)) << 16);
             uint32_t r1_01 = static_cast<uint32_t>(pack_f32x2_to_fp8x2_u16(s_acc[0][2] * 448.0f, s_acc[0][3] * 448.0f))
@@ -1861,7 +1797,6 @@ extern "C" __global__ __launch_bounds__(256) void ion_flash_attn_fp8_d128(
             uint32_t pa3 = ((__shfl_sync(0xFFFFFFFFu, r1_23, shfl_lo) >> shfl_shift) & 0xFFFFu)
                 | (((__shfl_sync(0xFFFFFFFFu, r1_23, shfl_hi) >> shfl_shift) & 0xFFFFu) << 16);
 
-            // 4. O[16, 128] += P_fp8[16, 32] @ V_fp8_t[128, 32]^T via ldmatrix.x4 + mma.m16n8k32.
             uint32_t v_half = m_id & 1u;
             #pragma unroll
             for (uint32_t db = 0u; db < N_BLOCKS_O; db += 2u) {
@@ -1909,7 +1844,6 @@ extern "C" __global__ __launch_bounds__(256) void ion_flash_attn_fp8_d128(
 
 #endif
 
-// Deterministic Philox 4x32-10 + Box-Muller standard normal RNG on GPU.
 __device__ __forceinline__ void philox4x32_round(
     uint32_t& c0, uint32_t& c1, uint32_t& c2, uint32_t& c3,
     uint32_t k0, uint32_t k1
@@ -1958,7 +1892,6 @@ extern "C" __global__ void ion_philox_randn_f32(
     }
 }
 
-// Rectified-flow Euler update (`sample += dt * v_cond` or CFG blend when `v_uncond != null`).
 extern "C" __global__ void ion_flow_euler_step_f32(
     float* sample,
     const float* v_cond,
@@ -1996,7 +1929,6 @@ extern "C" __global__ void ion_dit_euler_step(
     sample[idx] = __fadd_rn(x, __fmul_rn(dt, v));
 }
 
-// Computes `out[i] = a[i] - b[i]` in BF16 (used for First-Block Residual Caching).
 extern "C" __global__ void ion_sub_bf16(
     const __nv_bfloat16* __restrict__ a,
     const __nv_bfloat16* __restrict__ b,
@@ -2008,7 +1940,6 @@ extern "C" __global__ void ion_sub_bf16(
     out[idx] = __float2bfloat16_rn(__bfloat162float(a[idx]) - __bfloat162float(b[idx]));
 }
 
-// Reduces `sum(|a[i] - b[i]|)` into `sums[0]` and `sum(|b[i]|)` into `sums[1]` (pre-zeroed F32[2]).
 extern "C" __global__ void ion_l1_diff_bf16(
     const __nv_bfloat16* __restrict__ a,
     const __nv_bfloat16* __restrict__ b,
@@ -2071,8 +2002,6 @@ extern "C" __global__ void ion_l1_diff_bf16(
     }
 }
 
-// In-place row softmax on `x[rows, cols]` BF16 with pre-scale (used for Tensor-Core VAE mid-attention).
-// Grid: (rows, 1, 1), blockDim: 256.
 extern "C" __global__ void ion_softmax_rows_bf16(
     __nv_bfloat16* __restrict__ x,
     uint32_t rows,
@@ -2136,7 +2065,6 @@ extern "C" __global__ void ion_softmax_rows_bf16(
     }
 }
 
-// Elementwise SiLU `out[i] = silu(x[i])` in BF16 (`out` may alias `x`).
 extern "C" __global__ void ion_silu_bf16(
     const __nv_bfloat16* __restrict__ x,
     __nv_bfloat16* __restrict__ out,
@@ -2147,8 +2075,6 @@ extern "C" __global__ void ion_silu_bf16(
     out[idx] = __float2bfloat16_rn(silu_f32(__bfloat162float(x[idx])));
 }
 
-// Concatenates `a[rows, cols_a]` and `b[rows, cols_b]` along columns into
-// `out[rows, cols_a + cols_b]` in BF16 (used by FLUX.2 single-stream `to_out`).
 extern "C" __global__ void ion_concat_cols_bf16(
     const __nv_bfloat16* __restrict__ a,
     const __nv_bfloat16* __restrict__ b,

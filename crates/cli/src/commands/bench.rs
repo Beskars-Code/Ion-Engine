@@ -13,7 +13,6 @@ use crate::client::bench_suite::{
 use crate::report::{print_session, size};
 use crate::session::Session;
 
-/// Runs the autonomous `ion chat` benchmark loop against a running `ion serve` instance.
 pub fn bench_server(
     url: &str,
     gen_tokens: u32,
@@ -58,9 +57,6 @@ pub fn bench_server(
     })
 }
 
-/// Measures TTFT, decode tok/s (single, batched, or speculative), achieved GB/s
-/// and its share of the measured roofline, and VRAM and host RAM use
-/// (see docs/benchmarks.md).
 pub fn bench(
     spec: &str,
     ordinal: usize,
@@ -90,13 +86,11 @@ pub fn bench(
     let peak_gb_s = session.device.measured_bandwidth_gb_s;
     let prompt: Vec<u32> = (0..prompt_tokens).map(|i| (i % (vocab - 1)) + 1).collect();
 
-    // Run or load per-GPU autotuner winners for all key decode BF16 GEMV shapes (M2).
     let (autotune, tuned_report) = session.ensure_autotune();
 
     let speculation_depth = session.plan.speculation_depth;
     let (context, mut strategy) = session.into_strategy(runtime_args.context, &autotune)?;
 
-    // Warmup run (smaller token count to warm cuBLASLt heuristics and GPU boost clocks).
     run_batch_once(
         strategy.as_mut(),
         &prompt[..prompt.len().min(32)],
@@ -105,13 +99,10 @@ pub fn bench(
         1000,
     )?;
 
-    // `run_batch_once` resets expert & speculative counters immediately after prefill so
-    // telemetry covers the measured decode loop only (F24).
     let timing = run_batch_once(strategy.as_mut(), &prompt, gen_tokens, batch_size, 2000)?;
     let expert_stats = strategy.expert_cache_stats();
     let spec_stats = strategy.speculative_stats();
     let decode_bytes_total = if let Some(ec) = expert_stats {
-        // Tiered mode: modeled dense + per-step state traffic plus ACTUAL resident expert hits.
         timing.modeled_non_expert_bytes + ec.vram_expert_bytes
     } else {
         timing.modeled_non_expert_bytes + timing.modeled_expert_bytes
@@ -301,7 +292,6 @@ fn run_batch_once(
         }
     }
 
-    // Scope expert-cache and speculative counters strictly to decode steps.
     strategy.reset_expert_cache_stats();
     strategy.reset_speculative_stats();
     let dense_per_step = strategy.decode_step_dense_bytes();

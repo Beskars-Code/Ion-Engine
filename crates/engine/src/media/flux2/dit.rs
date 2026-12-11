@@ -1,18 +1,3 @@
-//! `Flux2Transformer2DModel` (MMDiT backbone for `FLUX.2-klein-4B` and `FLUX.2-klein-9B`).
-//!
-//! Architecture:
-//! - Shared `Flux2Modulation` projections (`double_stream_modulation_{img,txt}`, `single_stream_modulation`)
-//! - `num_layers` (8 on 9B, 5 on 4B) dual-stream blocks with joint 4D RoPE SDPA + SwiGLU FFN
-//! - `num_single_layers` (24 on 9B, 20 on 4B) parallel single-stream blocks with zero-copy
-//!   `to_qkv_mlp_proj` row slicing and fused `[attn, mlp] -> to_out`
-//! - `AdaLayerNormContinuous` (`norm_out`, `[scale, shift]`) + `proj_out`
-//!
-//! Memory strategy on 16 GB GPUs:
-//! - If all blocks fit in free VRAM with activation headroom (e.g. 4B or quantized 9B), loads
-//!   100% GPU-resident with zero PCIe staging.
-//! - Otherwise (e.g. 18.16 GB BF16 9B on 16 GB RTX 5080), pins as many blocks as fit in VRAM
-//!   and overlaps PCIe 5.0 HtoD transfers for the remaining tail blocks via [`DoubleBufferedStaging`].
-
 use std::path::{Path, PathBuf};
 
 use ion_hal::{DevicePtr, Stream};
@@ -33,15 +18,12 @@ use crate::media::streaming::{
     f32_to_bf16_bytes, load_bf16_vec_checked,
 };
 
-/// Chunk size for token-wise MLP / `to_out` passes so 2K and 4K activations stay bounded.
 const MLP_TOKEN_CHUNK: usize = 4096;
 
-/// GPU-resident or hybrid VRAM + PCIe-streamed `Flux2Transformer2DModel`.
 pub struct Flux2DiT {
     cfg: Flux2TransformerConfig,
     weights: WeightIndex,
     lora: DiTLora,
-    // Global weights (always resident in VRAM, ~0.71 GB on 9B BF16).
     x_embedder: LoadedLinear,
     context_embedder: LoadedLinear,
     time_lin1: LoadedLinear,
@@ -53,11 +35,8 @@ pub struct Flux2DiT {
     mod_single: LoadedLinear,
     norm_out_linear: LoadedLinear,
     proj_out: LoadedLinear,
-    // Blocks `0..resident_double.len()` live in VRAM; remaining double blocks stream via PCIe.
     resident_double: Vec<ResidentDoubleBlock>,
-    // Blocks `0..resident_single.len()` live in VRAM; remaining single blocks stream via PCIe.
     resident_single: Vec<ResidentSingleBlock>,
-    // Reusable async staging slots when any block is streamed.
     staging: Option<DoubleBufferedStaging>,
 }
 
@@ -221,7 +200,6 @@ impl Flux2DiT {
         let mlp_h = cfg.mlp_hidden_dim();
         let out_ch = cfg.effective_out_channels();
 
-        // Load global projections (~0.71 GB on 9B BF16).
         let x_embedder =
             LoadedLinear::load_checked(&weights, "x_embedder", inner, cfg.in_channels)?;
         let context_embedder = LoadedLinear::load_checked(
@@ -295,7 +273,6 @@ impl Flux2DiT {
             + norm_out_linear.vram_bytes()
             + proj_out.vram_bytes();
 
-        // Estimate exact block byte sizes to decide full-resident vs hybrid VRAM+PCIe streaming.
         let double_block_bytes: Vec<_> = (0..cfg.num_layers)
             .map(|idx| estimate_double_block_bytes(&weights, idx) as u64)
             .collect();
@@ -307,8 +284,6 @@ impl Flux2DiT {
         let all_double_bytes: u64 = double_block_bytes.iter().sum();
         let all_blocks_bytes = all_double_bytes + single_block_bytes.iter().sum::<u64>();
 
-        // Leave >= 2.6 GiB for activations, SageAttention scratch, and CUDA context when fully
-        // resident; if streaming is needed, also reserve space for the 2 async staging slots.
         const ACT_RESERVE_FULL: u64 = 2_600_000_000;
         let resident_bytes = global_bytes + all_blocks_bytes + ACT_RESERVE_FULL;
         let fully_fits = free_vram_bytes >= resident_bytes;
@@ -325,8 +300,6 @@ impl Flux2DiT {
             }
         } else {
             check_streamable_transformer(&weights, resident_bytes, free_vram_bytes)?;
-            // Check whether all double blocks fit so staging only needs single-block slots (~920 MB
-            // instead of ~1.85 GB), maximizing the number of resident blocks on 16 GB GPUs.
             let single_stage_pair = 2 * single_slot_bytes;
             let double_stage_pair = 2 * double_slot_bytes.max(single_slot_bytes);
             const ACT_RESERVE_STREAM: u64 = 2_700_000_000;
@@ -660,9 +633,6 @@ impl Flux2DiT {
             )?;
         }
 
-        // Unpack modulation pointers:
-        // - Flux2Modulation: `(shift, scale, gate)` per set
-        // - AdaLayerNormContinuous (`norm_out`): `(scale, shift)`
         let img_shift1 = ws.mod_img_buf;
         let img_scale1 = ws.mod_img_buf.offset(mod_stride);
         let img_gate1 = ws.mod_img_buf.offset(2 * mod_stride);
@@ -713,7 +683,6 @@ impl Flux2DiT {
             txt_gate2,
         };
 
-        // 3. Double-stream blocks (resident first, then async PCIe-streamed tail if any).
         let res_d_count = self.resident_double.len();
         for (idx, blk) in self.resident_double.iter().enumerate() {
             dispatch_double_block(
@@ -764,7 +733,6 @@ impl Flux2DiT {
             }
         }
 
-        // 4. Single-stream blocks (resident first, then async PCIe-streamed tail if any).
         let res_s_count = self.resident_single.len();
         for (idx, blk) in self.resident_single.iter().enumerate() {
             dispatch_single_block(
@@ -819,7 +787,6 @@ impl Flux2DiT {
             }
         }
 
-        // 5. Final AdaLayerNormContinuous (`scale, shift`) + `proj_out` on target tokens only.
         unsafe {
             ops.layernorm_adaln_bf16(
                 stream,
@@ -918,7 +885,6 @@ fn dispatch_double_block(
     let attn_img = ws.attn_joint.offset(txt_bytes);
 
     unsafe {
-        // 1. Attention modulation + QKV + QK-RMSNorm for text (`0..txt_len`) and image (`txt_len..`).
         ops.layernorm_adaln_bf16(
             stream,
             &LayerNormArgs {
@@ -1015,7 +981,6 @@ fn dispatch_double_block(
             cfg.eps,
         )?;
 
-        // 2. Joint 4D interleaved RoPE + joint bidirectional SDPA (FP8 SageAttention2 on Blackwell).
         ops.rope_table_bf16(
             stream,
             &RopeTableArgs {
@@ -1060,7 +1025,6 @@ fn dispatch_double_block(
             &ws.sdpa,
         )?;
 
-        // 3. Separate output projections + linear-gated residuals.
         linear.forward(
             ops,
             stream,
@@ -1107,7 +1071,6 @@ fn dispatch_double_block(
             },
         )?;
 
-        // 4. Text SwiGLU FFN (`ff_context`).
         ops.layernorm_adaln_bf16(
             stream,
             &LayerNormArgs {
@@ -1162,7 +1125,6 @@ fn dispatch_double_block(
             },
         )?;
 
-        // 5. Image SwiGLU FFN (`ff`), chunked by `MLP_TOKEN_CHUNK` for bounded 2K/4K VRAM.
         ops.layernorm_adaln_bf16(
             stream,
             &LayerNormArgs {
@@ -1245,7 +1207,6 @@ fn dispatch_single_block(
     let hd = cfg.attention_head_dim as u32;
     let attn_scale = 1.0 / (cfg.attention_head_dim as f32).sqrt();
 
-    // Zero-copy row slices of `to_qkv_mlp_proj [3*inner + 2*mlp_h, inner]`.
     let (w_q, w_k, w_v, w_mlp_in) = slice_qkv_mlp_weight(blk.to_qkv_mlp_proj, inner, mlp_h)?;
     let packed_lora = lora.branches("attn.to_qkv_mlp_proj").first();
     let slice_lora = |start: usize, rows| {
@@ -1354,7 +1315,6 @@ fn dispatch_single_block(
             &ws.sdpa,
         )?;
 
-        // Chunked parallel MLP + concat([attn, mlp]) + `to_out` + linear-gated residual.
         let mut off = 0usize;
         while off < ws.total_len {
             let chunk = (ws.total_len - off).min(MLP_TOKEN_CHUNK);
@@ -1775,7 +1735,6 @@ fn stage_single_block(
     })
 }
 
-/// Sinusoidal timestep embedding matching Diffusers `Timesteps(dim, flip_sin_to_cos=True, downscale_freq_shift=0)`.
 fn sinusoidal_timestep_embed(t: f32, dim: usize) -> Vec<f32> {
     let half = dim / 2;
     let max_period = 10_000.0f64;
@@ -1789,10 +1748,6 @@ fn sinusoidal_timestep_embed(t: f32, dim: usize) -> Vec<f32> {
     out
 }
 
-/// Builds 4D RoPE `(cos, sin)` tables `[total_tokens, head_dim / 2]` matching `Flux2PosEmbed`:
-/// - Text tokens `0..txt_len`: `(0, 0, 0, l)`
-/// - Target latent grid `(lh, lw)`: `(0, y, x, 0)`
-/// - Each reference image `r` with grid `(rh, rw)`: `(10 + 10 * r, y, x, 0)`
 pub fn build_flux2_rope_tables(
     axes_dims: &[usize; 4],
     rope_theta: f64,

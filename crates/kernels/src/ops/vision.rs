@@ -1,6 +1,3 @@
-//! Launch wrappers for `vision.cu` (2D/3D GroupNorm, channel RMSNorm, 3D Conv,
-//! 3D nearest upsample, 1D Conv / ConvTranspose1d, BigVGAN SnakeBeta).
-
 use std::ffi::c_void;
 
 use ion_hal::{DevicePtr, LaunchConfig, Stream};
@@ -67,8 +64,6 @@ pub struct Conv1dArgs {
 }
 
 impl KernelOps {
-    /// # Safety
-    /// Buffers must match `[c, t, h, w]` F32 layout.
     pub unsafe fn groupnorm_3d_f32(&self, stream: &Stream, args: &GroupNorm3dArgs) -> Result<()> {
         let func = self.vision.function(c"ion_groupnorm_3d_f32")?;
         let (mut x, mut w, mut b, mut out) = (
@@ -116,7 +111,6 @@ impl KernelOps {
         (args.groups * group_elements.div_ceil(GROUP_NORM_CHUNK)) as usize * 8
     }
 
-    #[doc = "# Safety\nBuffers hold one F32 frame in CHW layout. Scratch has spatial_groupnorm_scratch_bytes bytes with 8-byte alignment. Input and output are distinct and channels divide evenly over groups."]
     pub unsafe fn spatial_groupnorm_f32(
         &self,
         stream: &Stream,
@@ -186,7 +180,6 @@ impl KernelOps {
         Ok(())
     }
 
-    #[doc = "# Safety\nThe input holds three CHW F32 planes and the output holds three 256-byte-aligned BF16 planes. Q and K are transposed to HWC."]
     pub unsafe fn pack_spatial_qkv_bf16(
         &self,
         stream: &Stream,
@@ -212,7 +205,6 @@ impl KernelOps {
         Ok(())
     }
 
-    #[doc = "# Safety\nInput holds one CHW F32 frame. Output holds the requested downsampled spatial shape and channel count. Factors are nonzero, and expanded input channels divide evenly over output channels."]
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn avg_down_3d_single_frame_f32(
         &self,
@@ -249,7 +241,6 @@ impl KernelOps {
         Ok(())
     }
 
-    #[doc = "# Safety\nQKV and output are contiguous BF16 with 72 elements per head. The four BF16 workspace planes each have 128 elements per head. RoPE tables hold 36 FP32 values per token."]
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn vision_attention_d72_bf16(
         &self,
@@ -326,7 +317,6 @@ impl KernelOps {
         Ok(())
     }
 
-    #[doc = "# Safety\nThe BF16 tensors `hidden` and `proj` hold distinct contiguous rows with `dim` channels. `scale` holds one BF16 value per channel."]
     pub unsafe fn scaled_residual_add_bf16(
         &self,
         stream: &Stream,
@@ -355,8 +345,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// # Safety
-    /// Buffers must hold `[c, spatial_voxels]` F32 and `gamma[c]` F32.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn channel_rmsnorm_3d_f32(
         &self,
@@ -391,8 +379,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// # Safety
-    /// Buffers must match the F32 shapes specified in `Conv3dArgs`.
     pub unsafe fn conv3d_f32(&self, stream: &Stream, args: &Conv3dArgs) -> Result<()> {
         let func = self.vision.function(c"ion_conv3d_f32")?;
         let (mut x, mut w, mut b, mut out) = (
@@ -447,8 +433,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// # Safety
-    /// Buffers must match `[c, tin, hin, win]` and `[c, tin*ft, hin*fh, win*fw]`.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn upsample_nearest_3d_f32(
         &self,
@@ -491,13 +475,10 @@ impl KernelOps {
         Ok(())
     }
 
-    /// # Safety
-    /// Buffers must match `[cin, lin]` / `[cout, cin, k]` / `[cout, lout]`.
     pub unsafe fn conv1d_f32(&self, stream: &Stream, args: &Conv1dArgs) -> Result<()> {
         unsafe { self.launch_conv1d(stream, args, 1, false) }
     }
 
-    #[doc = "# Safety\nInput and output hold the requested number of contiguous F32 samples. Weights and bias are shared."]
     pub unsafe fn conv1d_batch_f32(
         &self,
         stream: &Stream,
@@ -507,13 +488,10 @@ impl KernelOps {
         unsafe { self.launch_conv1d(stream, args, batch, false) }
     }
 
-    /// # Safety
-    /// Buffers must match `[cin, lin]` / `[cin, cout, k]` / `[cout, lout]`.
     pub unsafe fn conv_transpose1d_f32(&self, stream: &Stream, args: &Conv1dArgs) -> Result<()> {
         unsafe { self.launch_conv1d(stream, args, 1, true) }
     }
 
-    #[doc = "# Safety\nInput and output hold the requested number of contiguous F32 samples. Weights and bias are shared."]
     pub unsafe fn conv_transpose1d_batch_f32(
         &self,
         stream: &Stream,
@@ -595,8 +573,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// # Safety
-    /// `x`/`out` hold `[channels, length]` F32; `alpha`/`beta` hold `[channels]` F32.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn snake_beta_f32(
         &self,
@@ -611,7 +587,6 @@ impl KernelOps {
         unsafe { self.snake_beta_batch_f32(stream, x, alpha, beta, out, channels, length, 1) }
     }
 
-    #[doc = "# Safety\nInput, output, and antialias scratch hold the requested number of contiguous samples. All weights are shared."]
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn snake_beta_batch_f32(
         &self,
@@ -645,11 +620,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Alias-free BigVGAN `Activation1d`: 2x FIR upsample -> SnakeBeta -> 2x FIR downsample.
-    ///
-    /// # Safety
-    /// `x`/`out` hold `[channels, length]` F32, `up_scratch` holds `[channels, 2 * length]` F32,
-    /// `up_filter`/`down_filter` hold `[12]` F32, and `alpha`/`beta` hold `[channels]` F32.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn antialias_snake_beta_f32(
         &self,
@@ -681,7 +651,6 @@ impl KernelOps {
         }
     }
 
-    #[doc = "# Safety\nInput, output, and antialias scratch hold the requested number of contiguous samples. All weights are shared."]
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn antialias_snake_beta_batch_f32(
         &self,
@@ -738,8 +707,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// # Safety
-    /// `a`, `b`, and `out` hold at least `n` F32 values (`out` may alias `a` or `b`).
     pub unsafe fn add_f32(
         &self,
         stream: &Stream,
@@ -768,8 +735,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// # Safety
-    /// `x` holds `[cin, hin, win]` F32 and `col` holds `[pix_count, cin * k * k]` BF16.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn im2col_2d_f32_to_bf16(
         &self,
@@ -825,8 +790,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// # Safety
-    /// `src` holds `[pix_count, cout]` BF16 and `dst` holds `[cout, total_hw]` F32.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn bf16_hwc_to_chw_f32(
         &self,
@@ -863,8 +826,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// # Safety
-    /// `qkv` holds `[3 * ch, hw]` F32, `out` holds `[ch, hw]` F32, and `ch <= 1280`.
     pub unsafe fn spatial_attn_f32(
         &self,
         stream: &Stream,
@@ -893,8 +854,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// # Safety
-    /// `src` and `dst` must hold at least `n` F32 values (`dst[i] += scale * src[i]`).
     pub unsafe fn scale_add_f32(
         &self,
         stream: &Stream,
@@ -923,8 +882,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// # Safety
-    /// `x` holds `[in_c, h, w]` F32 and `out` holds `[out_c, h * factor_s, w * factor_s]` F32.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn dup_up_3d_first_chunk_f32(
         &self,
@@ -966,8 +923,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// # Safety
-    /// `qkv` holds `[tokens, 3 * dim]` BF16; `q`/`k`/`v` each hold `[tokens, dim]` BF16.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn split_qkv_rows_bf16(
         &self,
@@ -1003,8 +958,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// # Safety
-    /// `qkv` holds `[tokens, heads, 3, head_dim]` BF16; `q`/`k`/`v` each hold `[tokens, heads * head_dim]` BF16.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn split_qkv_per_head_bf16(
         &self,

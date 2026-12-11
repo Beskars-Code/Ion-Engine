@@ -1,11 +1,3 @@
-//! Stage-managed `Ideogram-4.6-dev` pipeline implementing [`MediaPipeline`] for
-//! native Text-to-Image and multi-reference Image Editing (CFG-free 12-step Euler).
-//!
-//! Reuses:
-//! - [`Qwen3VlEncoder`] (13-layer interleaved hidden-state taps `(0, 3, ..., 33, 35)`)
-//! - [`Flux2Vae`] (`encode_raw_32ch` / `decode_raw_32ch` + Ideogram-4.6 `LATENT_SHIFT`/`LATENT_SCALE`)
-//! - [`Ideogram46DiT`] (34-layer `head_dim = 256` single-stream DiT, adaptive resident/hybrid PCIe)
-
 pub mod dit;
 pub mod latent_norm;
 pub(super) mod lora;
@@ -38,9 +30,7 @@ use crate::media::{
     check_cancelled, resolve_registered_lora,
 };
 
-/// Official 13 Qwen3-VL layers concatenated for `Ideogram-4.6-dev`.
 const IDEOGRAM46_QWEN3_TAPS: [usize; 13] = [0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 35];
-/// Official `V4_6_TURBO_12` resolution-aware logit-normal schedule defaults.
 const DEFAULT_MU: f32 = 1.25;
 const DEFAULT_STD: f32 = 2.25;
 const DEFAULT_ALPHA: f32 = 0.25;
@@ -174,7 +164,6 @@ impl Ideogram46Pipeline {
 
         let tok_path = super::tokenizer_path(&self.manifest)?;
 
-        // Stage 1: Encode prompt via Qwen3-VL-8B (13-layer interleaved hidden states, cached).
         let add_gen_prompt = req.input_images.is_empty();
         let style = if add_gen_prompt {
             Qwen3VlPromptStyle::Ideogram46T2i
@@ -224,7 +213,6 @@ impl Ideogram46Pipeline {
         };
         check_cancelled(cancel)?;
 
-        // Stage 2: Encode optional reference images into 4x4 patched 512-ch tokens.
         let mut ref_bf16 = Vec::new();
         let mut ref_grids: Vec<(usize, usize)> = Vec::with_capacity(req.input_images.len());
         if !req.input_images.is_empty() {
@@ -257,7 +245,6 @@ impl Ideogram46Pipeline {
             self.ctx.synchronize()?;
         }
 
-        // Stage 3: Load (or reuse) Ideogram46DiT and run CFG-free logit-normal Euler denoising.
         if self
             .cached_dit
             .as_ref()
@@ -310,7 +297,6 @@ impl Ideogram46Pipeline {
             ref_len,
         )?;
 
-        // Initial Gaussian noise `z ~ N(0, I)` at `t ~ 0`.
         let lat_elems = num_img_tokens * dit_cfg.in_channels;
         let noise_gpu = sample_noise_gpu(&self.ops, &self.stream, lat_elems, req.seed)?;
 
@@ -430,7 +416,6 @@ impl Ideogram46Pipeline {
         drop(rope_sin_gpu);
         let _ = self.ops.release_scratch(&self.stream);
 
-        // Stage 4: Denormalize, unpatch 2x2 -> `[32, grid_h*2, grid_w*2]`, decode via Flux2Vae.
         self.evict_cached_dit_if_tight(MIN_FREE_VRAM_FOR_VAE)?;
         check_cancelled(cancel)?;
         self.emit(
@@ -472,8 +457,6 @@ impl Ideogram46Pipeline {
     }
 }
 
-/// Snaps a reference image to multiples of 32 pixels within `4096 x 4096` pixels
-/// (matching `Ideogram4_6Pipeline._snap_reference_size`).
 fn snap_reference_image(img: &ImageBuffer) -> Result<ImageBuffer> {
     let area = (img.width as u64) * (img.height as u64);
     let scale = if area > MAX_REF_PIXELS {

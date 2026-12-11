@@ -1,11 +1,3 @@
-//! Stage-managed `Qwen-Image-2.1` pipeline implementing [`MediaPipeline`].
-//!
-//! Enforces Rule 2 on 16 GB VRAM by executing one stage at a time:
-//! 1. Load & run `Qwen3-VL-8B` (layer-streamed) -> drop
-//! 2. If editing (`input_images` non-empty), load `AutoencoderKLQwenImage21` -> encode -> drop
-//! 3. Load `QwenImage21DiT` (7.12 GB FP8 + optional 4-step Turbo LoRA) -> FlowMatch denoise -> drop
-//! 4. Load `AutoencoderKLQwenImage21` -> decode RGBA8 PNG -> drop
-
 pub mod dit;
 pub mod vae;
 
@@ -185,17 +177,12 @@ impl QwenImage21Pipeline {
 
         let tok_path = super::tokenizer_path(&self.manifest)?;
 
-        // Pre-align input images once to multiples of 32 within `[384^2, 768^2]` so that
-        // Qwen3-VL ViT merged tokens (stride 32) and VAE latents (stride 16) satisfy the
-        // exact 4:1 ratio (`_IMG_TOKENS_PER_SLOT = 4`).
         let mut aligned_inputs = Vec::with_capacity(req.input_images.len());
         for img in &req.input_images {
             let (tw, th) = align_condition_image_dims(img.width, img.height);
             aligned_inputs.push(crate::media::codec::resize_image(img, tw, th)?);
         }
 
-        // Stage 1: Encode prompt (+ optional reference images) via layer-streamed Qwen3-VL-8B
-        // with bounded host-RAM LRU caching for instant seed re-rolls.
         let style = Qwen3VlPromptStyle::QwenImage21;
         let need_neg = req.guidance_scale > 1.0;
         let neg_str = req.negative_prompt.as_deref().unwrap_or("");
@@ -257,7 +244,6 @@ impl QwenImage21Pipeline {
             }
         };
 
-        // Stage 2: Encode optional reference input images through VAE.
         check_cancelled(cancel)?;
         let vae_weights = self.manifest.component_weight_paths("vae")?;
         let mut cond_latents = Vec::new();
@@ -287,7 +273,6 @@ impl QwenImage21Pipeline {
             self.ctx.synchronize()?;
         }
 
-        // Stage 3: Load (or reuse warm resident) DiT (+ optional Turbo LoRA) and run FlowMatch loop.
         check_cancelled(cancel)?;
         let lh = (req.height as usize) / vae_cfg.scale_factor_spatial;
         let lw = (req.width as usize) / vae_cfg.scale_factor_spatial;
@@ -302,8 +287,6 @@ impl QwenImage21Pipeline {
             self.ctx.synchronize()?;
         }
 
-        // Sum the exact positive and optional negative prefix K/V cache lengths AND
-        // request-dependent DiT activation buffers (which scale with prefix + target tokens).
         let cond_latent_tokens: usize = cond_latents.iter().map(|(_, h, w)| h * w).sum();
         let prefix_len_for = |seq_len: usize, pad_mask: &[bool]| -> u64 {
             let slots = pad_mask.iter().filter(|&&b| b).count();
@@ -317,11 +300,8 @@ impl QwenImage21Pipeline {
         let prefix_kv_bytes = pos_prefix_tokens
             .saturating_add(neg_prefix_tokens)
             .saturating_mul(hidden)
-            .saturating_mul(4) // K + V in BF16 (2 bytes each)
+            .saturating_mul(4)
             .saturating_mul(dit_cfg.num_layers as u64);
-        // Per-step activations in `QwenImage21DiT::forward_step`: hidden, norm/proj, mod,
-        // Q/K/V, attn, plus cached K/V staging (9 * d BF16 per token) and bounded 4096-token
-        // chunked SwiGLU MLP workspace (`3 * mlp_ratio * d * 2` bytes per chunk token).
         let peak_active_tokens = pos_prefix_tokens
             .max(neg_prefix_tokens)
             .saturating_add(target_tokens as u64);
@@ -368,7 +348,7 @@ impl QwenImage21Pipeline {
             );
             let free_vram = self.free_vram_bytes();
             let dit_stream_overhead = 1_024_000_000u64;
-            let dit_resident_weights = 7_900_000_000u64; // 32 FP8 blocks + Turbo LoRA + fixed heads
+            let dit_resident_weights = 7_900_000_000u64;
             let min_stream_vram = prefix_kv_bytes
                 .saturating_add(dit_activation_bytes)
                 .saturating_add(dit_stream_overhead);
@@ -381,7 +361,6 @@ impl QwenImage21Pipeline {
                     free_vram as f64 / (1024.0 * 1024.0 * 1024.0),
                 )));
             }
-            // Keep all 32 FP8 blocks + LoRA resident only when weights + prefix K/V + activations fit.
             let resident_required = dit_resident_weights.saturating_add(working_vram_required);
             let stream_blocks = free_vram < resident_required;
             let loaded = QwenImage21DiT::load(dit_cfg, &dit_weights, lora_ref, stream_blocks)?;
@@ -391,7 +370,6 @@ impl QwenImage21Pipeline {
 
         let mut sched_cfg = FlowMatchConfig::qwen_image_21();
         if lora_path.is_some() {
-            // Distilled 4-step/8-step Turbo LoRAs require unstretched terminal sigmas.
             sched_cfg.shift_terminal = None;
         }
         let scheduler = FlowMatchEulerScheduler::new(sched_cfg);
@@ -402,9 +380,6 @@ impl QwenImage21Pipeline {
 
         let sampler_kernels = MediaStep::load()?;
         let (latents_hwc, dit) = if use_hires {
-            // Stage 3a: Generate global layout & anatomy at half linear resolution (16x cheaper attention).
-            // Align coarse dims to 32 px (`latent % 2 == 0`) so `coarse_lh * coarse_lw` is
-            // divisible by 16 and hits native Blackwell FP8 Tensor Cores on Stage 1.
             let coarse_w = ((req.width / 2 + 16) / 32).max(16) * 32;
             let coarse_h = ((req.height / 2 + 16) / 32).max(16) * 32;
             let coarse_lw = (coarse_w as usize) / vae_cfg.scale_factor_spatial;
@@ -457,7 +432,6 @@ impl QwenImage21Pipeline {
             self.ops.release_scratch(&self.stream)?;
             self.ctx.synchronize()?;
 
-            // Pixel-space bicubic upscale -> tiled VAE re-encode keeps resident DiT warm.
             let bridge_free = self.free_vram_bytes();
             require_hires_vram(bridge_free, 2_800_000_000, "tiled VAE bridge")?;
             let bridge_vae = QwenImage21Vae::open(vae_cfg.clone(), &vae_weights)?;
@@ -483,7 +457,6 @@ impl QwenImage21Pipeline {
                 "detail refinement",
             )?;
 
-            // Stage 3b: Full-resolution 4K detail refinement from `sigma = HIRES_REFINE_START_SIGMA`.
             let refine_sched = scheduler.build_refinement_schedule(
                 refine_steps,
                 target_tokens,
@@ -587,8 +560,6 @@ impl QwenImage21Pipeline {
             self.ctx.synchronize()?;
             (latents_hwc, dit)
         };
-        // Keep resident DiT warm across Stage 4 VAE decode when at least 2.8 GiB remains free
-        // (cached 768x768 tiled VAE peaks at ~2.36 GiB); otherwise evict cleanly.
         if !stream_blocks && self.free_vram_bytes() >= 2_800_000_000 {
             self.cached_dit = Some((dit_key, dit));
         } else {
@@ -597,7 +568,6 @@ impl QwenImage21Pipeline {
             self.ctx.synchronize()?;
         }
 
-        // Stage 4: Decode denoised latents to RGBA8 image via VAE.
         check_cancelled(cancel)?;
         self.emit(
             on_progress,
@@ -764,13 +734,12 @@ impl QwenImage21Pipeline {
 }
 
 pub(crate) fn estimate_edit_prefix_kv_bytes(input_dims: &[(u32, u32)], cfg_enabled: bool) -> u64 {
-    let mut latent_tokens = 256u64; // conservative prompt token overhead
+    let mut latent_tokens = 256u64;
     for &(w, h) in input_dims {
         let (tw, th) = align_condition_image_dims(w, h);
         latent_tokens = latent_tokens.saturating_add(((tw / 16) as u64) * ((th / 16) as u64));
     }
     let cfg_branches = if cfg_enabled { 2u64 } else { 1u64 };
-    // 32 blocks x 2 (K + V) x 4096 hidden x 2 bytes (BF16) = 524,288 bytes/token/branch.
     latent_tokens
         .saturating_mul(32 * 2 * 4096 * 2)
         .saturating_mul(cfg_branches)

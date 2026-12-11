@@ -1,10 +1,3 @@
-//! Row-chunked Tensor-Core linear executor for diffusion, vision, and VLM layers.
-//!
-//! Handles BF16, FP16, F32, per-tensor FP8 (`qwen-image-2.1`), per-channel INT8
-//! plus optional Regular-Hadamard `convrot` (`qwen3vl-8b`), ComfyUI NVFP4-AWQ
-//! (`qwen3vl-32b`), Sfumato NVFP4 plus SmoothQuant and Rank-32 BF16 SVDQuant
-//! (`minimax-h3`), and runtime LoRA deltas in bounded disjoint scratch arenas.
-
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
@@ -39,7 +32,6 @@ fn force_nvfp4_dequant() -> bool {
     })
 }
 
-/// Quantized or dense weight descriptor for one media projection.
 #[derive(Clone, Copy, Debug)]
 pub enum MediaWeightEncoding {
     Bf16,
@@ -55,16 +47,12 @@ pub enum MediaWeightEncoding {
     Nvfp4 {
         scales: DevicePtr,
         tensor_scale: f32,
-        /// Swap high/low 4-bit nibbles on GPU (true for ComfyUI NVFP4-AWQ, false for Sfumato).
         nibble_swap: bool,
-        /// Optional SmoothQuant (`smooth_scale`, divide) or AWQ (`pre_quant_scale`, multiply).
         input_scale: Option<(DevicePtr, bool)>,
-        /// Optional Rank-R BF16 SVDQuant residual branch (`lora_down [r, in]`, `lora_up [out, r]`).
         svd_branch: Option<LoraBranch>,
     },
 }
 
-/// Optional BF16 low-rank branch `y[:, col_offset..col_offset+out] += scale * (x @ a^T) @ b^T`.
 #[derive(Clone, Copy, Debug)]
 pub struct LoraBranch {
     pub a: DevicePtr,
@@ -122,7 +110,6 @@ struct PackedNvfp4 {
 
 type Projection<'a> = (ScaledMediaWeight, DevicePtr, &'a [LoraBranch]);
 
-/// Reusable scratch + `cuBLASLt` runner for media/VLM linear projections.
 pub struct MediaLinearRunner {
     cublas: CublasLt,
     dense_a4: Option<Module>,
@@ -130,7 +117,6 @@ pub struct MediaLinearRunner {
     dequant_buf: Region,
     act_buf: Region,
     lora_mid_buf: Region,
-    /// 256-byte scratch holding `[amax_f32 @ 0, act_scale_f32 @ 64, one_f32 @ 128]`.
     fp8_scalars: Region,
 }
 
@@ -166,14 +152,6 @@ impl MediaLinearRunner {
         &self.cublas
     }
 
-    /// Computes `y[tokens, out] = x[tokens, in] @ W^T + bias + sum(loras)` in BF16.
-    ///
-    /// Automatically chunks along the token dimension so transformed activations
-    /// and low-rank intermediates always stay inside their disjoint 32 MiB scratch
-    /// arenas regardless of sequence length.
-    ///
-    /// # Safety
-    /// All device pointers in `w`, `loras`, `x`, and `y` must be valid until `stream` finishes.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn forward(
         &self,
@@ -188,10 +166,6 @@ impl MediaLinearRunner {
         unsafe { self.forward_shared(ops, stream, x, tokens, &[(w.into(), y, loras)]) }
     }
 
-    /// Projects three weight matrices sharing the same input activation `x` (`to_q`, `to_k`, `to_v`).
-    ///
-    /// # Safety
-    /// All pointers must remain valid until `stream` completes.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn forward_triple_shared_x(
         &self,
@@ -224,8 +198,6 @@ impl MediaLinearRunner {
         }
     }
 
-    #[doc = "# Safety
-Projection weights, input and distinct outputs must remain valid until the stream completes."]
     pub unsafe fn forward_pair_shared_x(
         &self,
         ops: &KernelOps,

@@ -1,24 +1,4 @@
 #!/usr/bin/env python3
-"""Resumable downloader for Ion-Engine's first image and video checkpoints.
-
-Downloads:
-  1. Z:/models/qwen-image-2.1/ion-fp8/
-     - DiT FP8 + 4-step Turbo LoRA from chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized
-     - BF16 RGBA VAE + Qwen3-VL-8B INT8 ConvRot encoder from Comfy-Org/Qwen-Image-2.1
-     - Configs & tokenizer from Qwen/Qwen-Image-2.1
-  2. Z:/models/minimax-h3/ion-fl2va-nvfp4/
-     - FL2VA NVFP4 + SVDQuant DiT from sfumato-ai/MiniMax-H3-NVFP4
-     - Qwen3-VL-32B NVFP4-AWQ encoder, Video VAE FP16, Audio VAE FP32, and
-       4-step Turbo LoRA from Comfy-Org/MiniMax-H3
-     - Configs & tokenizer from MiniMaxAI/MiniMax-H3
-  3. Z:/models/ideogram-4.6-dev/ion-bf16/
-     - Converted BF16 transformer from AcademiaSD/Ideogram4.6_weights
-     - Ideogram transformer config from AcademiaSD's mirror of the official config
-     - Qwen3-VL-8B INT8 ConvRot encoder, config & tokenizer from the Qwen-Image-2.1 sources
-     - BF16 VAE and config from unsloth/FLUX.2-klein-base-9B
-
-Uses `curl.exe -C -` for fast, resumable downloads with zero extra Python deps.
-"""
 
 from __future__ import annotations
 
@@ -32,13 +12,10 @@ from pathlib import Path
 
 HF_BASE = "https://huggingface.co"
 
-
 def hf_resolve(repo: str, filename: str) -> str:
     return f"{HF_BASE}/{repo}/resolve/main/{filename}"
 
-
 QWEN_IMAGE_21_FILES: list[tuple[str, str, str]] = [
-    # (hf_repo, remote_path, local_rel_path)
     (
         "chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized",
         "qwen-image-2.1-step90000-FP8-comfy.safetensors",
@@ -196,7 +173,6 @@ IDEOGRAM_46_FILES: list[tuple[str, str, str]] = [
     ),
 ]
 
-
 def write_qwen_manifest(root: Path) -> None:
     manifest = {
         "schema_version": 1,
@@ -251,7 +227,6 @@ def write_qwen_manifest(root: Path) -> None:
     tmp = root / "ion_pipeline.json.tmp"
     tmp.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     tmp.replace(root / "ion_pipeline.json")
-
 
 def write_minimax_manifest(root: Path) -> None:
     manifest = {
@@ -320,7 +295,6 @@ def write_minimax_manifest(root: Path) -> None:
     tmp.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     tmp.replace(root / "ion_pipeline.json")
 
-
 def write_flux2_klein_manifest(root: Path) -> None:
     manifest = {
         "schema_version": 1,
@@ -376,7 +350,6 @@ def write_flux2_klein_manifest(root: Path) -> None:
     tmp.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     tmp.replace(root / "ion_pipeline.json")
 
-
 def convert_ideogram_transformer_config(root: Path) -> None:
     path = root / "transformer/config.json"
     config = json.loads(path.read_text(encoding="utf-8"))
@@ -389,7 +362,6 @@ def convert_ideogram_transformer_config(root: Path) -> None:
     tmp = path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
     tmp.replace(path)
-
 
 def write_ideogram_manifest(root: Path) -> None:
     manifest = {
@@ -434,7 +406,6 @@ def write_ideogram_manifest(root: Path) -> None:
     tmp.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     tmp.replace(root / "ion_pipeline.json")
 
-
 def download_file(url: str, dst: Path, quiet_progress: bool = False) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     part = dst.with_suffix(dst.suffix + ".part")
@@ -464,7 +435,6 @@ def download_file(url: str, dst: Path, quiet_progress: bool = False) -> None:
     part.replace(dst)
     print(f"[done] {dst} ({dst.stat().st_size / 1e6:.1f} MB)", flush=True)
 
-
 def download_batch(files: list[tuple[str, str, str]], root: Path, jobs: int) -> None:
     root.mkdir(parents=True, exist_ok=True)
     if jobs <= 1:
@@ -478,7 +448,6 @@ def download_batch(files: list[tuple[str, str, str]], root: Path, jobs: int) -> 
         ]
         for fut in as_completed(futs):
             fut.result()
-
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Download Ion-Engine image and video checkpoints")
@@ -514,7 +483,6 @@ def main() -> int:
 
     print("All requested downloads complete.", flush=True)
     return 0
-
 
 if __name__ == "__main__":
     sys.exit(main())

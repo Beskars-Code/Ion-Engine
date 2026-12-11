@@ -1,4 +1,3 @@
-"""Fit v3 projections using routed activation covariance and GPTQ feedback."""
 
 import _ctypes
 import ctypes
@@ -14,9 +13,7 @@ from scipy.special import expit
 from pack_qwen4_w3_experts import E4M3, EXPERTS, HIDDEN, INTERMEDIATE, LAYERS
 from qwen4_gptq.v3 import SIGNS, bf16, pack_bank, unpack_bank
 
-
 INVERT_TRIANGULAR = get_lapack_funcs("trtri", dtype=np.float32)
-
 
 class Capture:
     def __init__(self, path):
@@ -43,11 +40,9 @@ class Capture:
         by_expert = [(np.flatnonzero(w), w[w > 0]) for w in weights]
         return encoder.rotate(x, HIDDEN), by_expert, np.square(route).sum(axis=1)
 
-
 def gram(x, route):
     weighted = x * route[:, None]
     return (weighted.T @ weighted) / max(float(route @ route), 1e-20)
-
 
 def inverse_factor(x, route, pooled, damp, prior_rows):
     width = x.shape[1]
@@ -71,12 +66,10 @@ def inverse_factor(x, route, pooled, damp, prior_rows):
         raise ValueError(f"Cannot invert Cholesky factor, LAPACK status {info}")
     return np.ascontiguousarray(inverse_chol[::-1, ::-1])
 
-
 def normalize_rows(weights, columns):
     sample = weights[:, columns].copy()
     sample /= np.maximum(np.linalg.norm(sample, axis=1, keepdims=True), 1e-20)
     return sample
-
 
 def match_neurons(reference, packed):
     for columns in (slice(None, None, 16), slice(None, None, 4)):
@@ -92,11 +85,9 @@ def match_neurons(reference, packed):
         raise ValueError(f"Cannot match baseline neuron order, minimum cosine {confidence:.3f}")
     return permutation, float(confidence)
 
-
 def gated_hidden(projected):
     gate, up = np.split(projected, 2, axis=1)
     return gate * expit(gate) * up
-
 
 def grouped_bits(split, rows, width, down):
     split = int(split)
@@ -105,7 +96,6 @@ def grouped_bits(split, rows, width, down):
         return np.broadcast_to(2 + (columns < split), (rows, width // 64))
     neurons = np.arange(rows)[:, None]
     return np.broadcast_to(2 + (neurons < split * 64), (rows, width // 64))
-
 
 class Encoder:
     def __init__(self, library):
@@ -189,14 +179,11 @@ class Encoder:
         metrics, held_tokens, held_output = expert_metrics(self, baseline, candidate, (*gates, teacher_down), heldout, i)
         return scales, packed, metrics, confidence, len(tokens), held_tokens, held_output
 
-
 def bank_scale(weights):
     return np.float32(max(float(np.abs(weights).max()), 1e-15) / (4 * 448))
 
-
 def energy(values):
     return float(np.vdot(values.ravel(), values.ravel()))
-
 
 def expert_metrics(encoder, baseline, candidate, teacher, heldout, i):
     result = {name: tuple(energy(v) for v in (truth, orig - truth, new - truth))

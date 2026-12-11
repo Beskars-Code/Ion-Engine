@@ -1,11 +1,8 @@
-//! `Qwen-Image-2.1` DiT and RGBA VAE architecture configurations.
-
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::error::{ModelError, Result};
 
-/// `QwenImage21Transformer2DModel` (7B single-stream DiT, 32 blocks).
 #[derive(Clone, Debug, Deserialize)]
 pub struct QwenImage21Config {
     pub num_layers: usize,
@@ -57,7 +54,6 @@ impl QwenImage21Config {
     }
 }
 
-/// `AutoencoderKLQwenImage21` (native 4-channel RGBA, 64 latent channels, 16x spatial).
 #[derive(Clone, Debug, Deserialize)]
 pub struct QwenImage21VaeConfig {
     pub base_dim: usize,

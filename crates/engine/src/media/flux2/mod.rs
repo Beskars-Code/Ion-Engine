@@ -1,14 +1,3 @@
-//! Stage-managed `FLUX.2-klein` pipeline (`4B` and `9B`, Base and Distilled)
-//! implementing [`MediaPipeline`] for both Text-to-Image and multi-reference Image Editing.
-//!
-//! Enforces strict VRAM discipline on 16 GB desktop GPUs:
-//! 1. Encode prompt (+ optional negative prompt for CFG) via layer-streamed `Qwen3ForCausalLM`
-//!    (cached in host RAM LRU for instant seed re-rolls) -> drop text encoder
-//! 2. If editing (`input_images` non-empty), load `AutoencoderKLFlux2` -> encode references -> drop
-//! 3. Load `Flux2DiT` (adaptive GPU-resident or hybrid VRAM + PCIe 5.0 block streaming) ->
-//!    empirical-mu FlowMatch Euler denoising with live `x0_hat` previews
-//! 4. Ensure VAE headroom (evicting cached DiT only when needed) -> `AutoencoderKLFlux2` decode -> PNG
-
 pub mod dit;
 pub mod text_encoder;
 pub mod vae;
@@ -40,9 +29,7 @@ use crate::media::{
     check_cancelled, resolve_registered_lora,
 };
 
-/// Maximum area for conditioning reference images (`1024 x 1024`, matches Diffusers FLUX.2 Klein).
 const MAX_CONDITION_IMAGE_AREA: u64 = 1024 * 1024;
-/// Minimum free VRAM required before loading `AutoencoderKLFlux2` without evicting a warm DiT.
 const MIN_FREE_VRAM_FOR_VAE: u64 = 2_600_000_000;
 
 type DitCacheKey = Option<(PathBuf, u32)>;
@@ -176,7 +163,6 @@ impl Flux2KleinPipeline {
 
         let tok_path = super::tokenizer_path(&self.manifest)?;
 
-        // Stage 1: Encode prompt (+ negative prompt for CFG when guidance_scale > 1.0).
         let use_cfg = req.guidance_scale > 1.0 && !dit_cfg.guidance_embeds;
         let neg_str = req.negative_prompt.as_deref().unwrap_or("");
         let cached_pos = self.prompt_cache.get(&req.prompt);
@@ -252,7 +238,6 @@ impl Flux2KleinPipeline {
         };
         check_cancelled(cancel)?;
 
-        // Stage 2: Encode optional reference images for editing (`AutoencoderKLFlux2`).
         let mut ref_bf16_chunks: Vec<Vec<u8>> = Vec::with_capacity(req.input_images.len());
         let mut ref_hws: Vec<(usize, usize)> = Vec::with_capacity(req.input_images.len());
         if !req.input_images.is_empty() {
@@ -285,7 +270,6 @@ impl Flux2KleinPipeline {
             self.ctx.synchronize()?;
         }
 
-        // Stage 3: Load (or reuse) Flux2DiT and run empirical-mu FlowMatch Euler denoising.
         if self
             .cached_dit
             .as_ref()
@@ -319,7 +303,6 @@ impl Flux2KleinPipeline {
         let img_len = target_tokens + ref_tokens;
         let txt_len = pos_embeds.seq_len;
 
-        // Precompute 4D RoPE tables on GPU once for the entire denoising loop.
         let (rope_cos_h, rope_sin_h) = build_flux2_rope_tables(
             &dit_cfg.axes_dims_rope,
             dit_cfg.rope_theta,
@@ -330,7 +313,6 @@ impl Flux2KleinPipeline {
         let rope_cos_gpu = GpuBuffer::from_f32(&rope_cos_h)?;
         let rope_sin_gpu = GpuBuffer::from_f32(&rope_sin_h)?;
 
-        // Initial Gaussian latent noise via GPU Philox RNG (`[target_tokens, 128]` F32).
         let lat_elems = target_tokens * patch_ch;
         let noise_gpu = sample_noise_gpu(&self.ops, &self.stream, lat_elems, req.seed)?;
 
@@ -498,7 +480,6 @@ impl Flux2KleinPipeline {
         drop(rope_sin_gpu);
         let _ = self.ops.release_scratch(&self.stream);
 
-        // Stage 4: Decode packed `[128, lh, lw]` latents into RGBA8 image.
         self.evict_cached_dit_if_tight(MIN_FREE_VRAM_FOR_VAE)?;
         check_cancelled(cancel)?;
         self.emit(

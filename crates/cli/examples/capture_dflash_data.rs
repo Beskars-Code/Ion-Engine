@@ -39,7 +39,6 @@ struct Passage {
 }
 
 const ROLLOUT_PROMPTS: &[&str] = &[
-    // Systems, Rust, CUDA, C++, TypeScript, Python, SQL coding & debugging
     "Write a Rust lock-free ring buffer for single-producer single-consumer byte streaming with acquire/release atomics and explain memory ordering.",
     "Implement a CUDA kernel for warp-level segmented prefix sum with vectorized float4 loads and discuss shared-memory bank conflicts.",
     "Write a Python asyncio task pool with bounded concurrency, backpressure, cancellation propagation, and structured error reporting.",
@@ -64,7 +63,6 @@ const ROLLOUT_PROMPTS: &[&str] = &[
     "Implement an adaptive radix tree node lookup in C++ with 4, 16, 48, and 256 child layouts.",
     "Write a Python script using sqlite3 in WAL mode that batches 50,000 inserts safely with retry on SQLITE_BUSY.",
     "Explain how IEEE-754 BF16, FP16, and E4M3 FP8 differ in exponent range, mantissa bits, and rounding behavior during GEMM accumulation.",
-    // Math, algorithms, reasoning
     "Prove that there are infinitely many primes congruent to 3 modulo 4, and verify each logical step.",
     "Derive the closed-form solution for the linear recurrence a_n = 5 a_{n-1} - 6 a_{n-2} with a_0 = 2, a_1 = 5.",
     "A fair die is rolled repeatedly until two consecutive sixes appear. Compute the exact expected number of rolls using Markov states.",
@@ -77,7 +75,6 @@ const ROLLOUT_PROMPTS: &[&str] = &[
     "Compute the determinant of a 4x4 Vandermonde matrix symbolically and show the pattern for general n.",
     "A factory has two machines: A produces 60% of items with 2% defect rate, B produces 40% with 5% defect rate. Find P(B | defective).",
     "Explain why speculative decoding with rejection sampling preserves the exact target token distribution.",
-    // Architecture, design, explanations, structured output
     "Design a local-first distributed key-value store with CRDT last-writer-wins registers and Merkle-tree anti-entropy sync.",
     "Compare paged KV caches versus contiguous ring buffers for long-context transformer inference under memory pressure.",
     "Outline a clean REST API schema in JSON for a CI job runner supporting artifacts, streaming logs, cancellation, and retries.",
@@ -90,7 +87,6 @@ const ROLLOUT_PROMPTS: &[&str] = &[
     "Write a concise technical guide explaining zero-copy mmap model loading and OS page cache behavior on Windows and Linux.",
     "Explain why mixed-precision per-neuron quantization outperforms uniform quantization when router activation frequencies follow a power law.",
     "Compare TCP BBR and CUBIC congestion control algorithms under high-bandwidth, high-RTT links with shallow router buffers.",
-    // Conversational assistant, planning, editing
     "I have 45 minutes to prepare a dinner for four using chicken thighs, lemons, garlic, rice, and broccoli. Give a practical timeline.",
     "Rewrite this stiff email into a clear, friendly message: 'Per our earlier correspondence, the deliverables remain pending review.'",
     "Give five concrete, non-obvious tips for reducing cold-start latency in a Rust CLI tool distributed as a single binary.",
@@ -99,7 +95,6 @@ const ROLLOUT_PROMPTS: &[&str] = &[
     "Explain the difference between index funds, ETFs, and mutual funds in three short paragraphs for a beginner.",
     "Propose a 4-week progressive running plan for someone returning after a 3-month break who wants to run a comfortable 10K.",
     "Create a compact YAML configuration example for a multi-service local development stack with Postgres, Redis, and a Rust API.",
-    // Multilingual (French, Spanish, German, Japanese, Chinese)
     "Explique clairement en francais la difference entre la concurrence et le parallelisme, avec deux exemples concrets en programmation.",
     "Redige une courte note technique en francais sur l'optimisation de la bande passante memoire sur GPU moderne.",
     "Explica en espanol como funciona una tabla hash con direccionamiento abierto y por que importa el factor de carga.",
@@ -136,7 +131,6 @@ fn main() -> Result<()> {
     let context = Context::new(0)?;
     let device = DeviceProfile::probe(&context, 0)?;
 
-    // Phase 1: Generate diverse on-policy self-rollouts using Stage B v3 + DFlash2!
     let t0 = Instant::now();
     let mut sequences: Vec<Vec<u32>> = Vec::new();
     {
@@ -162,7 +156,6 @@ fn main() -> Result<()> {
             let formatted = format_chat(prompt);
             let prompt_ids = tokenizer.encode(&formatted);
             let id = SequenceId((i + 1) as u64);
-            // 2/3 greedy, 1/3 sampled (temp=0.6) for broad yet sharp teacher coverage
             let sampling = if i % 3 == 2 {
                 SamplingParams {
                     temperature: 0.6,
@@ -241,7 +234,6 @@ fn main() -> Result<()> {
         }
     }
 
-    // Add diverse corpus passages for off-policy generalization coverage
     let model2 = Model::open(&args.model)?;
     let tok2 = model2.load_tokenizer()?;
     if let Some(corpus_path) = &args.corpus {
@@ -266,7 +258,6 @@ fn main() -> Result<()> {
     }
     ensure!(!sequences.is_empty(), "no sequences collected");
 
-    // Phase 2: Capture exact Stage B v3 taps [L, 5*2048] BF16 + final_norm [L, 2048] BF16
     let t1 = Instant::now();
     let inventory2 = model2.inventory();
     let plan2 = HardwarePlanner::default().plan(&PlannerInput {

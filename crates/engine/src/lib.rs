@@ -1,7 +1,3 @@
-//! The inference engine: decides how a model runs on this machine
-//! ([`HardwarePlanner`]), how tokens are produced ([`DecodeStrategy`]), and
-//! how many requests share the GPU ([`Scheduler`], [`HybridCacheManager`]).
-
 mod cache;
 mod decode;
 mod error;

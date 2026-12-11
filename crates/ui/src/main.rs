@@ -1,4 +1,3 @@
-//! Standalone Zed GPUI desktop app for Ion-Engine (`ion-ui`).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
@@ -27,7 +26,6 @@ use crate::app::IonStudioApp;
 use crate::client::StudioClient;
 use crate::launcher::ManagedServer;
 
-/// The smallest window in which the sidebar, the composer and its model menu all fit.
 const MIN_WIDTH: f32 = 900.0;
 const MIN_HEIGHT: f32 = 620.0;
 
@@ -38,17 +36,26 @@ const MIN_HEIGHT: f32 = 620.0;
     about = "Zed GPUI desktop studio for Ion-Engine"
 )]
 struct UiCli {
-    /// Base URL of a running or auto-started `ion serve` instance.
-    #[arg(long, default_value = "http://127.0.0.1:8080")]
+    #[arg(
+        long,
+        default_value = "http://127.0.0.1:8080",
+        help = "Base URL of a running or auto-started `ion serve` instance"
+    )]
     url: String,
-    /// Optional models root directory used when auto-starting a local lazy `ion serve`.
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "Optional models root directory used when auto-starting a local lazy `ion serve`"
+    )]
     models_dir: Option<String>,
-    /// Optional initial model id to preload when auto-starting (omitted = lazy 0-VRAM start).
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "Optional initial model id to preload when auto-starting (omitted = lazy 0-VRAM start)"
+    )]
     active: Option<String>,
-    /// Connect only to an existing server at `--url`; never spawn a local server.
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "Connect only to an existing server at `--url`; never spawn a local server"
+    )]
     no_autostart: bool,
 }
 

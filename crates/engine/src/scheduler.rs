@@ -1,10 +1,3 @@
-//! Continuous-batching scheduler (`Scheduler` + concrete `ContinuousScheduler`, M4).
-//!
-//! Each engine step the scheduler admits new requests, reuses cached hybrid
-//! prefixes through [`HybridCacheManager`], splits long prompts into chunked
-//! prefills bounded by `chunk_token_budget`, and keeps active decode sequences
-//! moving in the same [`ScheduledBatch`].
-
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
 
@@ -43,23 +36,18 @@ pub struct GenerationRequest {
     pub stop_tokens: Vec<u32>,
 }
 
-/// A slice of one prompt to prefill this step.
 #[derive(Clone, Debug)]
 pub struct PrefillChunk {
     pub id: SequenceId,
-    /// Prompt token range to process now.
     pub tokens: Range<usize>,
 }
 
-/// Work for one engine step: prefill chunks and decoding sequences together.
 #[derive(Clone, Debug, Default)]
 pub struct ScheduledBatch {
     pub prefill: Vec<PrefillChunk>,
     pub decode: Vec<SequenceId>,
 }
 
-/// Admitted request along with any matched hybrid prefix hit so the runtime can
-/// restore the snapshot before prefilling the remainder.
 #[derive(Clone, Debug)]
 pub struct AdmittedSequence {
     pub request: GenerationRequest,
@@ -68,10 +56,7 @@ pub struct AdmittedSequence {
 
 pub trait Scheduler {
     fn submit(&mut self, request: GenerationRequest) -> Result<()>;
-    /// The next step's batch, or `None` when idle. Reuses cached prefixes and
-    /// allocates cache space through `cache` before returning.
     fn next_batch(&mut self, cache: &mut dyn HybridCacheManager) -> Option<ScheduledBatch>;
-    /// Records accepted tokens; finished sequences release their cache.
     fn complete(&mut self, output: &StepOutput, cache: &mut dyn HybridCacheManager);
     fn cancel(&mut self, id: SequenceId, cache: &mut dyn HybridCacheManager);
 }
@@ -84,8 +69,6 @@ struct ActiveSequence {
     stop_tokens: Vec<u32>,
 }
 
-/// Continuous-batching scheduler mixing chunked prefill with active decode
-/// sequences under a per-step token budget.
 pub struct ContinuousScheduler {
     max_batch: usize,
     chunk_token_budget: usize,
@@ -119,19 +102,14 @@ impl ContinuousScheduler {
         self.active.is_empty() && self.waiting.is_empty()
     }
 
-    /// Drains sequences admitted during the last `next_batch` call so the runtime
-    /// can register them and restore any matched prefix snapshot.
     pub fn take_admitted(&mut self) -> Vec<AdmittedSequence> {
         std::mem::take(&mut self.newly_admitted)
     }
 
-    /// Drains sequences finished during the last `complete` call.
     pub fn take_finished(&mut self) -> Vec<SequenceId> {
         std::mem::take(&mut self.recently_finished)
     }
 
-    /// Admits waiting requests up to `max_batch` while KV blocks allow,
-    /// returning newly admitted sequences BEFORE any prefill cursor advances (F10).
     pub fn admit_waiting(&mut self, cache: &mut dyn HybridCacheManager) -> Vec<AdmittedSequence> {
         while self.active.len() < self.max_batch {
             let Some(front) = self.waiting.front() else {
@@ -165,7 +143,6 @@ impl ContinuousScheduler {
         std::mem::take(&mut self.newly_admitted)
     }
 
-    /// Builds the next step's batch from already-admitted active sequences.
     pub fn schedule_active(&mut self) -> Option<ScheduledBatch> {
         if self.active.is_empty() {
             return None;
@@ -174,7 +151,6 @@ impl ContinuousScheduler {
         let mut batch = ScheduledBatch::default();
         let mut budget = self.chunk_token_budget;
 
-        // Prioritize all active decoding sequences so chunked prefill never stalls decode.
         for (&id, seq) in &self.active {
             if seq.prefilled >= seq.prompt_len {
                 batch.decode.push(id);
@@ -182,7 +158,6 @@ impl ContinuousScheduler {
             }
         }
 
-        // Fill remaining token budget with chunked prefill slices aligned to KV page boundaries.
         for (&id, seq) in &mut self.active {
             if seq.prefilled >= seq.prompt_len {
                 continue;

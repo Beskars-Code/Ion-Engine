@@ -1,8 +1,3 @@
-//! Live telemetry for `GET /v1/telemetry`: hardware readings, engine status,
-//! per-model stats, and the recent-requests log.
-//!
-//! Telemetry never fails a request: an unavailable sensor serializes as `null`.
-
 mod recorder;
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -19,7 +14,6 @@ pub use recorder::{Outcome, Recorder, RequestRecord};
 
 const HARDWARE_SAMPLE_TTL: Duration = Duration::from_secs(1);
 
-/// Response body of `GET /v1/telemetry`.
 #[derive(Serialize)]
 pub struct TelemetrySnapshot {
     server: ServerInfo,
@@ -89,7 +83,6 @@ struct ModelTelemetry {
     last_steps_per_s: Option<f64>,
 }
 
-/// Owns the hardware sampler and the recorder behind `GET /v1/telemetry`.
 pub struct Telemetry {
     started: Instant,
     hardware: Mutex<HardwareSampler>,
@@ -115,7 +108,6 @@ impl HardwareSampler {
 }
 
 impl Telemetry {
-    /// Starts sampling the GPU behind CUDA device `ordinal`.
     pub fn new(ordinal: usize) -> Self {
         Self {
             started: Instant::now(),
@@ -127,19 +119,16 @@ impl Telemetry {
         }
     }
 
-    /// The handle workers and the hub record loads and requests through.
     pub fn recorder(&self) -> &Recorder {
         &self.recorder
     }
 
-    /// Marks `model_id` as loading and returns when the load began.
     pub fn load_started(&self, model_id: &str) -> Instant {
         let vram_before_load_bytes = self.hardware().monitor.vram_used_bytes();
         self.recorder.load_started(model_id, vram_before_load_bytes);
         Instant::now()
     }
 
-    /// Assembles the snapshot around the engine status the hub just read.
     pub fn snapshot(
         &self,
         registry: &ModelRegistry,
@@ -196,8 +185,6 @@ fn model_state(model_id: &str, engine: &ServerStatusSnapshot, loading: Option<&s
     ModelState::Idle
 }
 
-/// A text engine reports its own VRAM; a media model is measured as the device
-/// VRAM it added since just before its load.
 fn resident_vram_bytes(
     kind: ModelKind,
     stats: &ModelStats,

@@ -1,5 +1,3 @@
-//! The headline hardware numbers, each with its trend and, where it has one, its limit.
-
 use std::time::Duration;
 
 use gpui::{AnyElement, Div, IntoElement, ParentElement, Styled, div};

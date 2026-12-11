@@ -1,9 +1,3 @@
-//! Recursive checkpoint discovery under a models root (such as `Z:/models`).
-//!
-//! Recognizes `<models-root>/<family>/<variant>` directories containing
-//! `ion_pipeline.json`, `model_index.json`, or a supported text `config.json`.
-//! Draft-only checkpoints (`draft-*`) are skipped from primary model listings.
-
 use std::fs;
 use std::path::Path;
 
@@ -12,8 +6,6 @@ use crate::error::{ModelError, Result};
 
 const MAX_DISCOVERY_DEPTH: usize = 3;
 
-/// Scans `root` (or opens `root` directly if it is already a checkpoint) and
-/// returns all loadable text, image, and video manifests in sorted id order.
 pub fn discover_models(root: &Path) -> Result<Vec<ModelManifest>> {
     if !root.exists() {
         return Err(ModelError::NotFound(root.display().to_string()));

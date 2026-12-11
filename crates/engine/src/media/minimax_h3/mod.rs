@@ -1,13 +1,3 @@
-//! Stage-managed `MiniMax-H3` FL2VA pipeline implementing [`MediaPipeline`].
-//!
-//! Executes strictly one stage at a time on a 16 GB RTX 5080:
-//! 1. Layer-streamed `Qwen3-VL-32B` NVFP4-AWQ prompt/vision encoder -> drop
-//! 2. Optional First/Last-Frame `MiniMaxH3VideoVAE` 3D CNN encoder -> drop
-//! 3. Layer-streamed `MiniMaxH3DiT` (50 NVFP4 + SVDQuant blocks + optional 4-step Turbo LoRA)
-//!    with dual FlowMatch shift (`video = 12.0`, `audio = 3.0`) -> drop
-//! 4. Layer-streamed `MiniMaxH3VideoVAE` 36-layer ViT3D decoder -> drop
-//! 5. Optional `MiniMaxH3AudioVAE` BigVGAN 32 kHz stereo decoder -> drop
-
 pub mod audio_vae;
 pub mod dit;
 pub mod video_vae;
@@ -198,7 +188,6 @@ impl MiniMaxH3Pipeline {
         }
         let tok_path = super::tokenizer_path(&self.manifest)?;
 
-        // Stage 1: Encode prompt (+ optional negative prompt for undistilled True CFG) via Qwen3-VL-32B.
         let lora_path = resolve_registered_lora(&self.manifest, req.lora.as_deref())?;
         let need_neg = req.guidance_scale > 1.0 && lora_path.is_none();
         let neg_str = req.negative_prompt.as_deref().unwrap_or("");
@@ -269,7 +258,6 @@ impl MiniMaxH3Pipeline {
             }
         };
 
-        // Stage 2: Encode optional first/last frames through MiniMaxH3VideoVAE 3D CNN encoder.
         check_cancelled(cancel)?;
         let lh = (req.height as usize) / VIT_PATCH_S;
         let lw = (req.width as usize) / VIT_PATCH_S;
@@ -284,7 +272,6 @@ impl MiniMaxH3Pipeline {
 
         let mut keyframes = Vec::new();
         if req.first_frame.is_some() || req.last_frame.is_some() {
-            // Single-frame 3D CNN keyframe encode needs ~0.7 GiB; keep resident DiT warm when possible.
             self.evict_cached_dit_if_tight(1_200_000_000)?;
             self.emit(
                 on_progress,
@@ -320,7 +307,6 @@ impl MiniMaxH3Pipeline {
             self.ctx.synchronize()?;
         }
 
-        // Stage 3: Load (or reuse warm resident) MiniMax-H3 DiT and denoise with 2M + True CFG.
         check_cancelled(cancel)?;
         let dit_weights = self.manifest.component_weight_paths("transformer")?;
         let lora_ref = lora_path.as_deref().map(|p| (p, req.lora_strength));
@@ -559,8 +545,6 @@ impl MiniMaxH3Pipeline {
             curves,
         ));
         self.ops.release_scratch(&self.stream)?;
-        // Keep resident MiniMax-H3 DiT warm across small clips (<= 6 ViT3D tiles),
-        // or drop it before multi-tile HD decode so all 36 ViT3D blocks stay VRAM-resident.
         let vae_tiles = tile_size.spans(lh).len() * tile_size.spans(lw).len();
         if vae_tiles <= 6 && self.free_vram_bytes() >= 1_800_000_000 {
             self.cached_dit = Some((dit_key, dit));
@@ -569,7 +553,6 @@ impl MiniMaxH3Pipeline {
             self.ctx.synchronize()?;
         }
 
-        // Stage 4: Decode video frames via 36-layer ViT3D Video VAE.
         check_cancelled(cancel)?;
         self.emit(
             on_progress,
@@ -604,7 +587,6 @@ impl MiniMaxH3Pipeline {
         drop(vvae);
         self.ctx.synchronize()?;
 
-        // Stage 5: Optional stereo audio decode via BigVGAN Audio VAE.
         check_cancelled(cancel)?;
         let audio = if let Some(mut aud_latents) = aud_latents {
             self.emit(

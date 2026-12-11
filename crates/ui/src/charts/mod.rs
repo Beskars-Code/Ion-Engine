@@ -1,5 +1,3 @@
-//! Chart elements painted on GPUI canvases. They draw what they are given and keep no state.
-
 mod line_chart;
 mod scale;
 mod sparkline;

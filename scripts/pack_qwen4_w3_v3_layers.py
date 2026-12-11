@@ -1,15 +1,6 @@
-# /// script
-# requires-python = ">=3.11"
-# dependencies = ["numpy>=1.26"]
-# ///
-"""Replace selected neuron-split v3 routed layers with all-W3 banks.
-
-Each input layer uses the original little-endian BF16 fused gate/up and down
-tensors as raw files named teacher-layer-L-gu.bin and teacher-layer-L-down.bin.
-Unpack the named tensors from the pinned original checkpoint without conversion.
-"""
 
 import argparse
+import sys
 import json
 from pathlib import Path
 import tempfile
@@ -19,7 +10,6 @@ import numpy as np
 from pack_qwen4_iq_experts import INDEX, link_or_copy, read_header, save, write_header
 from pack_qwen4_w3_experts import E4M3, EXPERTS, HIDDEN, INTERMEDIATE, SOURCE_PREFIX, indexed_file, pack_fragments
 
-
 BANK_BYTES = 409600
 SCALE_MIDPOINTS = (E4M3[:126] + E4M3[1:127]) * 0.5
 INPUT_SEED = 0x494F4E5F48323034
@@ -27,14 +17,12 @@ DOWN_SEED = 0x494F4E5F48303634
 PALETTES = np.array([[0.5, 1.5, 3, 6], [0.5, 2, 4, 6]], dtype=np.float32)
 CODES = np.array([[0, 1, 2, 3], [0, 2, 1, 3]], dtype=np.uint8)
 
-
 def splitmix64(value):
     mask = (1 << 64) - 1
     value = (value + 0x9E3779B97F4A7C15) & mask
     value = ((value ^ (value >> 30)) * 0xBF58476D1CE4E5B9) & mask
     value = ((value ^ (value >> 27)) * 0x94D049BB133111EB) & mask
     return value ^ (value >> 31)
-
 
 def rotate(words, width, seed):
     signs = np.array([
@@ -49,7 +37,6 @@ def rotate(words, width, seed):
         blocks[:, :, 0, :] = left + right
         blocks[:, :, 1, :] = left - right
     return (data / np.sqrt(np.float32(width))).reshape(words.shape)
-
 
 def encode_bank(words, width, seed):
     values = rotate(words, width, seed).reshape(-1, 64)
@@ -75,12 +62,10 @@ def encode_bank(words, width, seed):
     best_codes |= (values < 0).astype(np.uint8) << 2
     return pack_fragments(best_codes.reshape(words.shape), best_flags), scale
 
-
 def bf16_matrix(path, shape):
     if path.stat().st_size != int(np.prod(shape)) * 2:
         raise ValueError(f"Unexpected BF16 tensor size in {path}")
     return np.memmap(path, dtype="<u2", mode="r", shape=shape)
-
 
 def write_layer(output, source, layer):
     prefix = f"{SOURCE_PREFIX}{layer}.mlp.experts."
@@ -117,7 +102,6 @@ def write_layer(output, source, layer):
         out.write(scales.tobytes())
     return spec.keys()
 
-
 def copy_remaining_shard(source, output, omit):
     with source.open("rb") as inp:
         source_spec = read_header(inp)
@@ -145,7 +129,6 @@ def copy_remaining_shard(source, output, omit):
                         raise EOFError(source)
                     out.write(chunk)
                     first += len(chunk)
-
 
 def repack(model, source, destination, layers):
     if destination.exists() or destination.is_relative_to(model):
@@ -189,9 +172,16 @@ def repack(model, source, destination, layers):
         save(stage / INDEX, index)
         stage.replace(destination)
 
-
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=(
+            'Replace selected neuron-split v3 routed layers with all-W3 banks.\n'
+            '\n'
+            'Each input layer uses the original little-endian BF16 fused gate/up and down\n'
+            'tensors as raw files named teacher-layer-L-gu.bin and teacher-layer-L-down.bin.\n'
+            'Unpack the named tensors from the pinned original checkpoint without conversion.\n'
+        ) if sys.flags.optimize < 2 else None,
+    )
     parser.add_argument("model", type=Path)
     parser.add_argument("bf16_layer_dir", type=Path)
     parser.add_argument("destination", type=Path)
@@ -200,7 +190,6 @@ def main():
     if len(set(args.layers)) != len(args.layers) or any(not 0 <= layer < 40 for layer in args.layers):
         parser.error("layers must be distinct indices from 0 to 39")
     repack(args.model.resolve(), args.bf16_layer_dir.resolve(), args.destination.resolve(), args.layers)
-
 
 if __name__ == "__main__":
     main()

@@ -1,6 +1,3 @@
-//! Launch wrappers for `diffusion.cu` (dense bidirectional / block-causal SDPA,
-//! LayerNorm, AdaLN, GeLU-tanh, fused SwiGLU, table RoPE, Philox RNG, FlowMatch).
-
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
@@ -105,14 +102,10 @@ pub struct RopeTableArgs {
 }
 
 impl KernelOps {
-    /// # Safety
-    /// All device buffers must be live and appropriately sized until `stream` completes.
     pub unsafe fn layernorm_bf16(&self, stream: &Stream, args: &LayerNormArgs) -> Result<()> {
         unsafe { self.launch_norm_bf16(stream, args, None) }
     }
 
-    #[doc = "# Safety
-All pointers must remain valid for the given rows and dimension until the stream completes."]
     pub unsafe fn layernorm_adaln_bf16(
         &self,
         stream: &Stream,
@@ -123,8 +116,6 @@ All pointers must remain valid for the given rows and dimension until the stream
         unsafe { self.launch_norm_bf16(stream, args, Some((scale, shift, false))) }
     }
 
-    #[doc = "# Safety
-All pointers must remain valid for the given rows and dimension until the stream completes."]
     pub unsafe fn rmsnorm_adaln_bf16(
         &self,
         stream: &Stream,
@@ -196,8 +187,6 @@ All pointers must remain valid for the given rows and dimension until the stream
         Ok(())
     }
 
-    /// # Safety
-    /// Buffers must remain live until `stream` finishes.
     pub unsafe fn adaln_modulate_bf16(
         &self,
         stream: &Stream,
@@ -232,8 +221,6 @@ All pointers must remain valid for the given rows and dimension until the stream
         Ok(())
     }
 
-    /// # Safety
-    /// Buffers must remain live until `stream` finishes.
     pub unsafe fn adaln_gate_add_bf16(
         &self,
         stream: &Stream,
@@ -272,8 +259,6 @@ All pointers must remain valid for the given rows and dimension until the stream
         Ok(())
     }
 
-    /// # Safety
-    /// `x` must point to at least `n` BF16 elements.
     pub unsafe fn gelu_tanh_inplace_bf16(
         &self,
         stream: &Stream,
@@ -295,8 +280,6 @@ All pointers must remain valid for the given rows and dimension until the stream
         Ok(())
     }
 
-    /// # Safety
-    /// `gate_up` holds `[tokens, 2*hidden]` BF16, `out` holds `[tokens, hidden]` BF16.
     pub unsafe fn swiglu_fused_bf16(
         &self,
         stream: &Stream,
@@ -326,8 +309,6 @@ All pointers must remain valid for the given rows and dimension until the stream
         Ok(())
     }
 
-    /// # Safety
-    /// `gate`, `up`, and `out` hold `n` BF16 elements (`out` may alias `gate`).
     pub unsafe fn swiglu_pair_bf16(
         &self,
         stream: &Stream,
@@ -353,8 +334,6 @@ All pointers must remain valid for the given rows and dimension until the stream
         Ok(())
     }
 
-    /// # Safety
-    /// Exactly one of `bias_bf16` or `bias_f32` must be `Some`.
     pub unsafe fn bias_add_bf16(
         &self,
         stream: &Stream,
@@ -388,8 +367,6 @@ All pointers must remain valid for the given rows and dimension until the stream
         Ok(())
     }
 
-    /// # Safety
-    /// `cos_table`/`sin_table` hold `[tokens, rot_half]` F32, `x` holds `[tokens, heads, head_dim]` BF16.
     pub unsafe fn rope_table_bf16(&self, stream: &Stream, args: &RopeTableArgs) -> Result<()> {
         let func = self.diffusion.function(c"ion_rope_table_bf16")?;
         let (mut x, mut c, mut s) = (args.x.0, args.cos_table.0, args.sin_table.0);
@@ -420,8 +397,6 @@ All pointers must remain valid for the given rows and dimension until the stream
         Ok(())
     }
 
-    /// # Safety
-    /// `x` holds `[tokens, heads, head_dim]` BF16; `weight` (when `Some`) holds `[head_dim]` BF16.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn head_rmsnorm_bf16(
         &self,
@@ -459,12 +434,10 @@ All pointers must remain valid for the given rows and dimension until the stream
         Ok(())
     }
 
-    #[doc = "# Safety\nQ/K/V/O buffers must match `DenseSdpaArgs` shapes."]
     pub unsafe fn dense_sdpa_bf16(&self, stream: &Stream, args: &DenseSdpaArgs) -> Result<()> {
         unsafe { self.dense_sdpa(stream, args, None) }
     }
 
-    #[doc = "# Safety\nQ/K/V/O buffers and the workspace must remain live until the stream finishes."]
     pub unsafe fn dense_sdpa_with_workspace_bf16(
         &self,
         stream: &Stream,
@@ -591,8 +564,6 @@ All pointers must remain valid for the given rows and dimension until the stream
         Ok(())
     }
 
-    /// Runs Blackwell/Ada FP8 Tensor-Core FlashAttention (SageAttention2-style) for `head_dim = 128`.
-    /// Returns `Ok(false)` if transient scratch cannot be allocated (falling back cleanly to BF16 FA2).
     unsafe fn try_dense_sdpa_fp8_d128(
         &self,
         stream: &Stream,
@@ -716,7 +687,6 @@ All pointers must remain valid for the given rows and dimension until the stream
             )?;
         }
 
-        // Pass 2a: V per-channel amax
         let f_vam = self.diffusion.function(c"ion_sage_v_amax_d128")?;
         let mut p_vam = [
             (&raw mut v).cast::<c_void>(),
@@ -736,7 +706,6 @@ All pointers must remain valid for the given rows and dimension until the stream
             )?;
         }
 
-        // Pass 2b: V per-channel FP8 quantize + tile transpose
         let f_vq = self
             .diffusion
             .function(c"ion_sage_quantize_v_trans_fp8_d128")?;
@@ -760,7 +729,6 @@ All pointers must remain valid for the given rows and dimension until the stream
             )?;
         }
 
-        // Pass 3: FP8 Tensor-Core FlashAttention
         let mut p_fa = [
             (&raw mut q).cast::<c_void>(),
             (&raw mut k_fp8_p).cast::<c_void>(),
@@ -790,8 +758,6 @@ All pointers must remain valid for the given rows and dimension until the stream
         Ok(())
     }
 
-    /// # Safety
-    /// `out` must hold at least `n` F32 values.
     pub unsafe fn philox_randn_f32(
         &self,
         stream: &Stream,
@@ -816,8 +782,6 @@ All pointers must remain valid for the given rows and dimension until the stream
         Ok(())
     }
 
-    /// # Safety
-    /// `sample`, `v_cond`, and optional `v_uncond` must hold `n` F32 values.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn flow_euler_step_f32(
         &self,
@@ -849,7 +813,6 @@ All pointers must remain valid for the given rows and dimension until the stream
         Ok(())
     }
 
-    #[doc = "# Safety\nEach device pointer must remain valid for n elements until the stream completes."]
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn dit_euler_step(
         &self,
@@ -889,10 +852,6 @@ All pointers must remain valid for the given rows and dimension until the stream
         Ok(())
     }
 
-    /// Computes `out[i] = a[i] - b[i]` in BF16.
-    ///
-    /// # Safety
-    /// Buffers must hold at least `n` BF16 elements until `stream` completes.
     pub unsafe fn sub_bf16(
         &self,
         stream: &Stream,
@@ -921,10 +880,6 @@ All pointers must remain valid for the given rows and dimension until the stream
         Ok(())
     }
 
-    /// Reduces `sum(|a - b|)` into `sums_f32[0]` and `sum(|b|)` into `sums_f32[1]` on GPU.
-    ///
-    /// # Safety
-    /// `a`/`b` must hold `n` BF16 elements and `sums_f32` must hold 2 F32 floats.
     pub unsafe fn l1_diff_bf16(
         &self,
         stream: &Stream,
@@ -957,10 +912,6 @@ All pointers must remain valid for the given rows and dimension until the stream
         Ok(())
     }
 
-    /// In-place row softmax on `x[rows, cols]` BF16 with pre-scale `scale`.
-    ///
-    /// # Safety
-    /// `x` must hold `rows * cols` BF16 elements until `stream` completes.
     pub unsafe fn softmax_rows_bf16(
         &self,
         stream: &Stream,
@@ -989,10 +940,6 @@ All pointers must remain valid for the given rows and dimension until the stream
         Ok(())
     }
 
-    /// Elementwise SiLU `out[i] = silu(x[i])` in BF16 (`out` may alias `x`).
-    ///
-    /// # Safety
-    /// `x` and `out` must hold at least `n` BF16 elements until `stream` completes.
     pub unsafe fn silu_bf16(
         &self,
         stream: &Stream,
@@ -1019,11 +966,6 @@ All pointers must remain valid for the given rows and dimension until the stream
         Ok(())
     }
 
-    /// Concatenates `a[rows, cols_a]` and `b[rows, cols_b]` along columns into
-    /// `out[rows, cols_a + cols_b]` in BF16.
-    ///
-    /// # Safety
-    /// Buffers must hold the specified BF16 shapes until `stream` completes.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn concat_cols_bf16(
         &self,

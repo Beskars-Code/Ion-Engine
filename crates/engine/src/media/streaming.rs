@@ -1,10 +1,3 @@
-//! GPU weight staging and pinned-host layer streaming for 16 GB VRAM budgets.
-//!
-//! Large encoders (`Qwen3-VL-32B`, 15.69 GB) and video DiTs (`MiniMax-H3`,
-//! 12.83 GB) exceed desktop free VRAM (~13.6 GiB) when combined with activation
-//! buffers. [`LayerStreamer`] keeps layer weights in `PinnedHost` or mmap and
-//! double-buffers one layer at a time into a fixed VRAM slot over PCIe 5.0.
-
 use ion_hal::{
     DevicePtr, DiscreteVramArena, Event, MemoryBackend, Region, Stream, TieredHostOffload,
 };
@@ -13,8 +6,6 @@ use ion_model::{Dtype, QuantScheme, WeightIndex, tensor_quant_scheme};
 
 use crate::error::{EngineError, Result};
 
-/// Internal target for uploading validated weight tensors into either standalone
-/// resident [`GpuBuffer`]s or a pre-allocated pinned/VRAM [`StagingSlot`].
 pub(super) trait WeightSink {
     fn upload(&mut self, bytes: &[u8]) -> Result<DevicePtr>;
 }
@@ -28,7 +19,6 @@ impl WeightSink for Vec<GpuBuffer> {
     }
 }
 
-/// One pre-allocated pinned-host + VRAM staging slab for zero-alloc async layer streaming.
 pub struct StagingSlot {
     _pinned_arena: TieredHostOffload,
     pinned: Region,
@@ -71,8 +61,6 @@ impl StagingSlot {
         Ok(())
     }
 
-    /// Copies `bytes` into the pinned staging slab at a 256-byte-aligned offset and
-    /// returns the matching destination VRAM pointer once committed.
     pub fn stage_bytes(&mut self, bytes: &[u8]) -> Result<DevicePtr> {
         let offset = self.used.next_multiple_of(256);
         let end = offset
@@ -91,7 +79,6 @@ impl StagingSlot {
         }
         if !bytes.is_empty() {
             let sub = self.pinned.subregion(offset, bytes.len())?;
-            // SAFETY: `begin_pack` synchronized `copy_done`, so no DMA reads `self.pinned`.
             unsafe { sub.write_host_mapped(bytes)? };
         }
         self.used = end;
@@ -151,8 +138,6 @@ impl WeightSink for StagingSlot {
     }
 }
 
-/// Double-buffered pinned-host -> VRAM streamer with a dedicated copy stream so
-/// PCIe HtoD transfers of layer `i + 1` overlap with GPU compute of layer `i`.
 pub struct DoubleBufferedStaging {
     copy_stream: Stream,
     slots: [StagingSlot; 2],
@@ -179,22 +164,18 @@ impl DoubleBufferedStaging {
         Ok(packed)
     }
 
-    /// Waits for any prior DMA from `slot`'s pinned buffer and returns it ready for packing.
     pub fn begin_pack(&mut self, slot: usize) -> Result<&mut StagingSlot> {
         let s = &mut self.slots[slot & 1];
         s.begin_pack()?;
         Ok(s)
     }
 
-    /// Enqueues one contiguous pinned-host -> VRAM DMA transfer for `slot` on `copy_stream`.
     pub fn commit_copy(&mut self, slot: usize) -> Result<()> {
         let s = &mut self.slots[slot & 1];
         if s.has_compute {
             self.copy_stream.wait_event(&s.compute_done)?;
         }
         if s.used > 0 {
-            // SAFETY: `s.pinned` is untouched until `s.copy_done` completes on the next
-            // `begin_pack`, and `s.vram` is gated on `s.compute_done` above.
             unsafe {
                 s.vram
                     .copy_from_region_async(&s.pinned, s.used, &self.copy_stream)?;
@@ -205,7 +186,6 @@ impl DoubleBufferedStaging {
         Ok(())
     }
 
-    /// Makes `compute_stream` wait on the GPU until `slot`'s HtoD transfer completes.
     pub fn begin_compute(&self, slot: usize, compute_stream: &Stream) -> Result<()> {
         let s = &self.slots[slot & 1];
         if s.has_copy {
@@ -214,7 +194,6 @@ impl DoubleBufferedStaging {
         Ok(())
     }
 
-    /// Records completion of compute kernels reading `slot` so future DMAs can reuse it.
     pub fn end_compute(&mut self, slot: usize, compute_stream: &Stream) -> Result<()> {
         let s = &mut self.slots[slot & 1];
         s.compute_done.record(compute_stream)?;
@@ -222,7 +201,6 @@ impl DoubleBufferedStaging {
         Ok(())
     }
 
-    /// Synchronizes both copy and compute streams before releasing staging memory.
     pub fn finish(&mut self, compute_stream: &Stream) -> Result<()> {
         self.copy_stream.synchronize()?;
         compute_stream.synchronize()?;
@@ -241,8 +219,6 @@ impl Drop for DoubleBufferedStaging {
     }
 }
 
-/// Computes an aligned byte upper bound for staging a list of tensor keys (including
-/// scale, bias, smooth/pre-quant scale, and SVDQuant companion tensors for linear prefixes).
 pub fn estimate_staged_bytes(
     weights: &WeightIndex,
     linear_prefixes: &[String],
@@ -269,7 +245,6 @@ pub fn estimate_staged_bytes(
         ] {
             let key = format!("{p}.{suffix}");
             if let Some((info, bytes)) = weights.tensor(&key) {
-                // F16 bias expands to F32 (2x bytes) on upload.
                 let factor = if suffix == "bias" && info.dtype == Dtype::F16 {
                     2
                 } else {
@@ -282,7 +257,6 @@ pub fn estimate_staged_bytes(
     total.saturating_add(total / 8).max(4 << 20)
 }
 
-/// Owned GPU tensor backed by a single [`DiscreteVramArena`] allocation.
 pub struct GpuBuffer {
     _arena: DiscreteVramArena,
     region: Region,
@@ -308,7 +282,6 @@ impl GpuBuffer {
     }
 
     pub fn from_f32(vals: &[f32]) -> Result<Self> {
-        // SAFETY: `f32` has no padding bytes and aligns cleanly for byte copies.
         let raw = unsafe {
             std::slice::from_raw_parts(vals.as_ptr().cast::<u8>(), std::mem::size_of_val(vals))
         };
@@ -330,8 +303,6 @@ impl GpuBuffer {
         self.region.bytes()
     }
 
-    /// Stream-ordered copy from pageable host memory into the start of this buffer,
-    /// synchronizing `stream` before returning so temporary host slices drop safely.
     pub fn write_from_host_on_stream(&self, stream: &Stream, src: &[u8]) -> Result<()> {
         if src.len() > self.region.bytes() {
             return Err(EngineError::DoesNotFit {
@@ -362,7 +333,6 @@ impl GpuBuffer {
     }
 }
 
-/// GPU-resident linear projection plus all its auxiliary scale/SVDQuant/bias buffers.
 pub struct LoadedLinear {
     pub weight: MediaLinearWeight,
     _buffers: Vec<GpuBuffer>,
@@ -380,8 +350,6 @@ impl LoadedLinear {
         self._buffers.iter().map(|b| b.bytes() as u64).sum()
     }
 
-    /// Loads one linear projection from `weights` and checks that its logical
-    /// `[out_features, in_features]` shape matches the caller's activation buffers.
     pub fn load_checked(
         weights: &WeightIndex,
         prefix: &str,
@@ -401,9 +369,6 @@ impl LoadedLinear {
         Ok(loaded)
     }
 
-    /// Loads one linear projection from `weights` using its detected [`QuantScheme`].
-    /// Handles BF16, FP16, F32, FP8-tensorwise, INT8+convrot, NVFP4-AWQ, and
-    /// Sfumato NVFP4 + SmoothQuant + Rank-32 BF16 SVDQuant.
     pub fn load(weights: &WeightIndex, prefix: &str) -> Result<Self> {
         let mut buffers = Vec::new();
         let weight = load_linear_into_sink(weights, prefix, &mut buffers)?;
@@ -451,7 +416,6 @@ fn load_linear_into_sink<S: WeightSink>(
 
     validate_weight_tensor(&w_key, w_info, w_bytes, &scheme, out_features, in_features)?;
 
-    // Upload raw bytes directly; ComfyUI NVFP4-AWQ nibble-swapping happens in-register on GPU.
     let w_ptr = sink.upload(w_bytes)?;
     let (bias_bf16, bias_f32) = load_optional_bias(weights, prefix, out_features, sink)?;
     let encoding = build_encoding(
@@ -624,7 +588,6 @@ fn load_optional_bias<S: WeightSink>(
                 });
             }
             let f32_vals = fp16_bytes_to_f32(bytes);
-            // SAFETY: `f32` has no padding bytes and aligns cleanly for byte copies.
             let raw = unsafe {
                 std::slice::from_raw_parts(
                     f32_vals.as_ptr().cast::<u8>(),
@@ -736,8 +699,6 @@ fn load_nvfp4_encoding<S: WeightSink>(
 
     let tensor_scale = read_scalar_f32(weights, &format!("{prefix}.weight_scale_2")).unwrap_or(1.0);
 
-    // Sfumato NVFP4 `smooth_scale` divides input (`x / smooth_scale`, `invert = true`);
-    // ComfyUI AWQ `pre_quant_scale` multiplies input (`x * pre_quant_scale`, `invert = false`).
     let input_scale = if let Some((info, bytes)) = weights.tensor(&format!("{prefix}.smooth_scale"))
     {
         validate_bf16_vec(&format!("{prefix}.smooth_scale"), info, bytes, in_features)?;
@@ -846,8 +807,6 @@ fn load_svd_branch<S: WeightSink>(
     }))
 }
 
-/// Unswizzles ComfyUI CUTLASS 128x4 NVFP4 `weight_scale` tiles (`[row_blocks, k64, 512]`)
-/// into linear row-major `[out_features, in_features / 16]` FP8 E4M3 scales.
 fn unswizzle_comfy_nvfp4_scales(
     key: &str,
     src: &[u8],
@@ -893,7 +852,6 @@ fn unswizzle_comfy_nvfp4_scales(
     Ok(dst)
 }
 
-/// Reads a scalar F32 tensor (shape `[]` or `[1]`) from `weights`.
 pub fn read_scalar_f32(weights: &WeightIndex, key: &str) -> Option<f32> {
     let (info, bytes) = weights.tensor(key)?;
     match info.dtype {
@@ -910,7 +868,6 @@ pub fn read_scalar_f32(weights: &WeightIndex, key: &str) -> Option<f32> {
     }
 }
 
-/// Converts IEEE-754 half-precision bits to F32 on the host.
 pub fn f16_bits_to_f32(bits: u16) -> f32 {
     let sign = ((bits >> 15) as u32) << 31;
     let exp = ((bits >> 10) & 0x1F) as u32;
@@ -987,8 +944,6 @@ fn validate_bf16_vec_tensor<'a>(
     Ok(bytes)
 }
 
-/// Validates and uploads a 1D BF16 vector (e.g. norm weight or bias) with exact
-/// length `expected_len`.
 pub fn load_bf16_vec_checked(
     weights: &WeightIndex,
     key: &str,

@@ -1,8 +1,3 @@
-//! The `DecodeStrategy` seam: how one engine step turns a scheduled batch into
-//! tokens. Standard decode emits one token per sequence per step; speculative
-//! MTP decode (M5) drafts several and verifies them in one pass, plugging in
-//! through [`strategy_for`] without touching the scheduler or server.
-
 use std::collections::HashMap;
 
 use crate::cache::{KvBlockId, PrefixHit, StateSnapshotId};
@@ -14,8 +9,6 @@ use crate::speculative::{
     HybridDraftSource, SmallDraftModelSource, SpeculativeMtpDecode, SpeculativeStats,
 };
 
-/// Tokens accepted this step, per sequence. Speculative strategies may accept
-/// several per sequence.
 #[derive(Clone, Debug, Default)]
 pub struct StepOutput {
     pub tokens: Vec<(SequenceId, Vec<u32>)>,
@@ -23,11 +16,8 @@ pub struct StepOutput {
 
 pub trait DecodeStrategy {
     fn name(&self) -> &'static str;
-    /// Most tokens one sequence can gain in a single step.
     fn max_tokens_per_step(&self) -> u32;
     fn register_sequence(&mut self, request: GenerationRequest) -> Result<()>;
-    /// Registers a sequence and restores its GPU hybrid state from a cached
-    /// prefix snapshot when `prefix` is `Some`.
     fn register_sequence_with_prefix(
         &mut self,
         request: GenerationRequest,
@@ -36,18 +26,14 @@ pub trait DecodeStrategy {
         let _ = prefix;
         self.register_sequence(request)
     }
-    /// Captures the current hybrid GPU state of `id` into `snapshot` so later
-    /// requests sharing the same prefix skip prefill.
     fn save_prefix_snapshot(&mut self, id: SequenceId, snapshot: StateSnapshotId) -> Result<()> {
         let _ = (id, snapshot);
         Ok(())
     }
-    /// Uploads the physical paged KV block table for `id` into GPU memory (F21).
     fn set_sequence_kv_blocks(&mut self, id: SequenceId, blocks: &[KvBlockId]) -> Result<()> {
         let _ = (id, blocks);
         Ok(())
     }
-    /// Copies the partial tail KV page for an exact end-of-turn prefix hit.
     fn copy_kv_tail_page(
         &mut self,
         src: KvBlockId,
@@ -57,7 +43,6 @@ pub trait DecodeStrategy {
         let _ = (src, dst, rem_tokens);
         Ok(())
     }
-    /// Exact token history currently committed in GPU state for `id`.
     fn committed_tokens(&self, id: SequenceId) -> Option<&[u32]> {
         let _ = id;
         None
@@ -102,9 +87,6 @@ struct ActiveSequence {
     last_token: Option<u32>,
 }
 
-/// One token per sequence per step, replaying a captured CUDA Graph for
-/// batch-1 steady-state decode and running batched multi-sequence decode when
-/// multiple sequences are active concurrently.
 pub struct StandardGraphDecode {
     buckets: Vec<u32>,
     runtime: Qwen4Runtime,
@@ -120,7 +102,6 @@ impl StandardGraphDecode {
         }
     }
 
-    /// The captured graph size a batch of `sequences` pads up to.
     pub fn bucket_for(&self, sequences: usize) -> Option<u32> {
         self.buckets
             .iter()
@@ -292,8 +273,6 @@ impl DecodeStrategy for StandardGraphDecode {
     }
 }
 
-/// Picks the strategy the plan calls for (`SpeculativeMtpDecode` when
-/// `plan.speculation_depth > 0`, otherwise `StandardGraphDecode`).
 pub fn strategy_for(plan: &ExecutionPlan, runtime: Qwen4Runtime) -> Box<dyn DecodeStrategy> {
     if plan.speculation_depth > 0 {
         Box::new(SpeculativeMtpDecode::with_default_source(plan, runtime))
@@ -302,8 +281,6 @@ pub fn strategy_for(plan: &ExecutionPlan, runtime: Qwen4Runtime) -> Box<dyn Deco
     }
 }
 
-/// Picks the strategy with an optional auxiliary smaller draft model for
-/// speculative decoding (M5).
 pub fn strategy_for_with_draft(
     plan: &ExecutionPlan,
     runtime: Qwen4Runtime,

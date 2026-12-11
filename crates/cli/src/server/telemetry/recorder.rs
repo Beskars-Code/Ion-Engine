@@ -1,8 +1,3 @@
-//! Server-lifetime record of model loads and finished requests.
-//!
-//! It outlives every worker, so per-model stats and the request log survive
-//! model switches. Recording never fails and never blocks beyond a short lock.
-
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -18,7 +13,6 @@ use crate::server::types::JobStatusResponse;
 
 const MAX_LOGGED_REQUESTS: usize = 50;
 
-/// How a recorded request ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
@@ -27,7 +21,6 @@ pub enum Outcome {
     Cancelled,
 }
 
-/// What one finished request reports; text fields are `None` for media and the reverse.
 #[derive(Clone, Debug, Serialize)]
 pub struct RequestRecord {
     pub kind: ModelKind,
@@ -45,7 +38,6 @@ pub struct RequestRecord {
 }
 
 impl RequestRecord {
-    /// A text completion that ran to its finish reason.
     pub fn text_ok(
         started_at: Instant,
         prompt_tokens: u64,
@@ -60,7 +52,6 @@ impl RequestRecord {
         }
     }
 
-    /// A text completion that failed or was cancelled after `output_tokens` tokens.
     pub fn text_aborted(
         started_at: Instant,
         prompt_tokens: u64,
@@ -84,8 +75,6 @@ impl RequestRecord {
         }
     }
 
-    /// A media job moving from `previous` to its terminal status, or `None` if
-    /// `previous` was already terminal and so already recorded.
     pub fn media(
         kind: ModelKind,
         previous: &JobStatusResponse,
@@ -132,7 +121,6 @@ impl RequestRecord {
     }
 }
 
-/// One row of the recent-requests log.
 #[derive(Clone, Debug, Serialize)]
 pub struct RequestEntry {
     pub seq: u64,
@@ -142,7 +130,6 @@ pub struct RequestEntry {
     pub record: RequestRecord,
 }
 
-/// Everything recorded about one model since the server started.
 #[derive(Clone, Debug, Default)]
 pub struct ModelStats {
     pub loads_total: u64,
@@ -180,14 +167,12 @@ impl ModelStats {
     }
 }
 
-/// Server-lifetime token counters that advance while requests are in flight.
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct LiveCounters {
     pub decoded_tokens_total: u64,
     pub prefill_tokens_total: u64,
 }
 
-/// A consistent copy of the recorder's state for one snapshot.
 pub struct RecorderView {
     pub loading: Option<String>,
     pub models: HashMap<String, ModelStats>,
@@ -210,28 +195,24 @@ struct RecorderShared {
     prefill_tokens: AtomicU64,
 }
 
-/// Cheap cloneable handle to the server's load and request record.
 #[derive(Clone, Default)]
 pub struct Recorder {
     shared: Arc<RecorderShared>,
 }
 
 impl Recorder {
-    /// Counts tokens as the decoder emits them.
     pub fn tokens_decoded(&self, tokens: u64) {
         self.shared
             .decoded_tokens
             .fetch_add(tokens, Ordering::Relaxed);
     }
 
-    /// Counts uncached prompt tokens as prefill processes them.
     pub fn tokens_prefilled(&self, tokens: u64) {
         self.shared
             .prefill_tokens
             .fetch_add(tokens, Ordering::Relaxed);
     }
 
-    /// Marks `model_id` as loading, with device VRAM in use just before the load.
     pub fn load_started(&self, model_id: &str, vram_before_load_bytes: Option<u64>) {
         self.update(|state| {
             state.loading = Some(model_id.to_owned());
@@ -239,8 +220,6 @@ impl Recorder {
         });
     }
 
-    /// Records a successful load: how long its weights took when the load read them,
-    /// and the engine weight format it reported, if any.
     pub fn load_finished(
         &self,
         model_id: &str,
@@ -259,12 +238,10 @@ impl Recorder {
         });
     }
 
-    /// Clears the loading mark after a failed load.
     pub fn load_failed(&self, model_id: &str) {
         self.update(|state| state.clear_loading(model_id));
     }
 
-    /// Appends a finished request to the log and folds it into its model's stats.
     pub fn record(&self, model_id: &str, record: RequestRecord) {
         let finished_unix_ms = unix_ms_now();
         self.update(|state| {
@@ -280,7 +257,6 @@ impl Recorder {
         });
     }
 
-    /// Copies the current state, newest request first.
     pub fn view(&self) -> RecorderView {
         let live = LiveCounters {
             decoded_tokens_total: self.shared.decoded_tokens.load(Ordering::Relaxed),

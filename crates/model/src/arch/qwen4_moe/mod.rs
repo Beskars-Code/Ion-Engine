@@ -1,7 +1,3 @@
-//! Qwen4 MoE (`Qwen4MoeForConditionalGeneration`): 3:1 Gated DeltaNet to
-//! Qwen Sparse Attention hybrid with 256-expert MoE, HyperConnections, a
-//! layer-2 PLE table, and a native MTP head.
-
 mod config;
 
 pub use config::Qwen4MoeConfig;
@@ -91,9 +87,6 @@ impl Architecture for Qwen4Moe {
         &self.config
     }
 
-    /// Tensor-name patterns are provisional until checked against the
-    /// published checkpoint; anything unmatched counts as dense, which is the
-    /// conservative choice for placement.
     fn classify_tensor(&self, name: &str) -> WeightClass {
         if name.contains("visual") || name.contains("vision") {
             WeightClass::Unused

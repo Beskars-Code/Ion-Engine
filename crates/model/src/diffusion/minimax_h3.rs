@@ -1,11 +1,8 @@
-//! `MiniMax-H3` DiT, 3D ViT/CNN Video VAE, and DAC/BigVGAN Audio VAE configs.
-
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::error::{ModelError, Result};
 
-/// `MiniMaxH3DiTModel` (50 Omni-Transformer blocks + 2 BF16 token refiner blocks).
 #[derive(Clone, Debug, Deserialize)]
 pub struct MiniMaxH3DiTConfig {
     pub hidden_size: usize,
@@ -63,7 +60,6 @@ impl MiniMaxH3DiTConfig {
     }
 }
 
-/// `MiniMaxH3VideoVAE` (3D Causal CNN encoder + 36-layer ViT3D decoder).
 #[derive(Clone, Debug, Deserialize)]
 pub struct MiniMaxH3VideoVaeConfig {
     pub latent_channels: usize,
@@ -108,7 +104,6 @@ impl MiniMaxH3VideoVaeConfig {
     }
 }
 
-/// `MiniMaxH3AudioVAE` (32-channel 40 Hz latent -> 32 kHz stereo BigVGAN decoder).
 #[derive(Clone, Debug, Deserialize)]
 pub struct MiniMaxH3AudioVaeConfig {
     pub output_channel: usize,

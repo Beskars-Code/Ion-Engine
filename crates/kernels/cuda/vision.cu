@@ -1,4 +1,3 @@
-// Vision, 2D/3D Causal VAE, and Audio VAE (Conv1d / BigVGAN SnakeBeta) kernels.
 
 #include <cuda_bf16.h>
 #include <math.h>
@@ -28,9 +27,6 @@ __device__ __forceinline__ float groupnorm_sum(float value, float* partials) {
     return partials[0];
 }
 
-// GroupNorm on `[C, T, H, W]` with optional per-frame temporal isolation
-// (`t_isolated != 0` matches MiniMax-H3 `use_t_isolated_gn`) and optional fused SiLU.
-// One CTA per `(group, t_slice)` when `t_isolated != 0`, or per `group` when `t_isolated == 0`.
 extern "C" __global__ void ion_groupnorm_3d_f32(
     const float* x,
     const float* weight,
@@ -108,7 +104,6 @@ extern "C" __global__ void ion_groupnorm_3d_f32(
     }
 }
 
-
 extern "C" __global__ void ion_spatial_groupnorm_moments_f32(
     const float* x,
     float2* partials,
@@ -185,8 +180,6 @@ extern "C" __global__ void ion_spatial_groupnorm_apply_f32(
     out[index] = value;
 }
 
-// Channel-axis RMSNorm (`AutoencoderKLQwenImage21` `RMS_norm`: `x / rms(x, dim=C) * gamma`).
-// Layout `[C, T, H, W]`, one thread per `(t, h, w)` voxel.
 extern "C" __global__ void ion_channel_rmsnorm_3d_f32(
     const float* x,
     const float* gamma,
@@ -213,10 +206,6 @@ extern "C" __global__ void ion_channel_rmsnorm_3d_f32(
     }
 }
 
-// General 3D Convolution (covers 2D with kt=1 and causal 3D with causal_t=1).
-// Input `[cin, tin, hin, win]`, Weight `[cout, cin, kt, kh, kw]`, Bias `[cout]` (nullable),
-// Output `[cout, tout, hout, wout]`.
-// `pad_mode`: 0 = zero padding, 1 = spatial reflect padding.
 extern "C" __global__ void ion_conv3d_f32(
     const float* x,
     const float* weight,
@@ -288,7 +277,6 @@ extern "C" __global__ void ion_conv3d_f32(
     out[idx] = acc;
 }
 
-// Nearest-neighbor 3D upsample `[C, T, H, W]` -> `[C, T*ft, H*fh, W*fw]`.
 extern "C" __global__ void ion_upsample_nearest_3d_f32(
     const float* x,
     float* out,
@@ -317,7 +305,6 @@ extern "C" __global__ void ion_upsample_nearest_3d_f32(
     out[idx] = x[src];
 }
 
-// General 1D convolution `[Cin, Lin]` -> `[Cout, Lout]` with dilation (for Audio VAE BigVGAN).
 extern "C" __global__ void ion_conv1d_f32(
     const float* x,
     const float* weight,
@@ -355,8 +342,6 @@ extern "C" __global__ void ion_conv1d_f32(
     out[idx] = acc;
 }
 
-// General 1D transposed convolution `[Cin, Lin]` -> `[Cout, Lout]` (BigVGAN upsampler).
-// Weight layout `[Cin, Cout, K]`.
 extern "C" __global__ void ion_conv_transpose1d_f32(
     const float* x,
     const float* weight,
@@ -395,7 +380,6 @@ extern "C" __global__ void ion_conv_transpose1d_f32(
     }
     out[idx] = acc;
 }
-
 
 template<bool Transpose>
 __device__ void audio_conv1d_gemm(
@@ -520,7 +504,6 @@ extern "C" __global__ void ion_audio_conv1d_mma_f32(
     }
 }
 
-// BigVGAN SnakeBeta log-scale activation: `x + exp(-beta) * sin^2(exp(alpha) * x)`.
 extern "C" __global__ void ion_snake_beta_f32(
     const float* x,
     const float* alpha,
@@ -541,8 +524,6 @@ extern "C" __global__ void ion_snake_beta_f32(
     out[idx] = xv + inv_b * s * s;
 }
 
-// BigVGAN Activation1d stage 1: 2x Kaiser-windowed FIR upsample (12-tap `filter`)
-// followed by log-scale SnakeBeta on `[channels, length]` -> `[channels, 2 * length]`.
 extern "C" __global__ void ion_upsample_snake_beta_f32(
     const float* x,
     const float* filter,
@@ -584,8 +565,6 @@ extern "C" __global__ void ion_upsample_snake_beta_f32(
     up[idx + blockIdx.y * total] = val + inv_b * s * s;
 }
 
-// BigVGAN Activation1d stage 2: 2x Kaiser-windowed low-pass FIR downsample (12-tap `filter`)
-// on `[channels, 2 * length]` -> `[channels, length]`.
 extern "C" __global__ void ion_downsample_1d_f32(
     const float* up,
     const float* filter,
@@ -611,7 +590,6 @@ extern "C" __global__ void ion_downsample_1d_f32(
     out[idx + blockIdx.y * total] = sum;
 }
 
-// Elementwise FP32 vector add `out[i] = a[i] + b[i]` (eliminates host roundtrips in VAE).
 extern "C" __global__ void ion_add_f32(
     const float* a,
     const float* b,
@@ -624,8 +602,6 @@ extern "C" __global__ void ion_add_f32(
     }
 }
 
-// 2D im2col converting `[cin, hin, win]` F32 into row-major `[pix_count, cin * k * k]` BF16
-// for Tensor-Core cuBLASLt convolution over pixels `[pix_offset .. pix_offset + pix_count)`.
 extern "C" __global__ void ion_im2col_2d_f32_to_bf16(
     const float* x,
     __nv_bfloat16* col,
@@ -665,8 +641,6 @@ extern "C" __global__ void ion_im2col_2d_f32_to_bf16(
     col[idx] = __float2bfloat16(val);
 }
 
-// Scatters row-major `[pix_count, cout]` BF16 GEMM output into `[cout, total_hw]` F32
-// at pixel offset `pix_offset`.
 extern "C" __global__ void ion_bf16_hwc_to_chw_f32(
     const __nv_bfloat16* src,
     float* dst,
@@ -815,8 +789,6 @@ extern "C" __global__ void ion_scaled_residual_add_bf16(
     hidden[idx] = __float2bfloat16(__bfloat162float(hidden[idx]) + scaled);
 }
 
-// Single-head spatial self-attention on `[3 * ch, hw]` F32 -> `[ch, hw]` F32 (online softmax).
-// One CTA per query pixel `i`, blockDim.x = 256, supports `ch <= 1280`.
 extern "C" __global__ void ion_spatial_attn_f32(
     const float* qkv,
     float* out,
@@ -888,7 +860,6 @@ extern "C" __global__ void ion_spatial_attn_f32(
     }
 }
 
-// Elementwise FP32 scaled accumulate: `dst[i] += scale * src[i]`.
 extern "C" __global__ void ion_scale_add_f32(
     const float* src,
     float* dst,
@@ -901,8 +872,6 @@ extern "C" __global__ void ion_scale_add_f32(
     }
 }
 
-// GPU `QwenImage21DupUp3D(first_chunk = true)` shortcut for single-image decode.
-// Input `[in_c, h, w]`, Output `[out_c, h * factor_s, w * factor_s]`.
 extern "C" __global__ void ion_dup_up_3d_first_chunk_f32(
     const float* x,
     float* out,
@@ -938,7 +907,6 @@ extern "C" __global__ void ion_dup_up_3d_first_chunk_f32(
     out[idx] = x[(static_cast<uint64_t>(ic) * h + hy) * w + hx];
 }
 
-// Splits `[tokens, 3 * dim]` BF16 into `q`, `k`, `v` each `[tokens, dim]` BF16 on GPU.
 extern "C" __global__ void ion_split_qkv_rows_bf16(
     const __nv_bfloat16* qkv,
     __nv_bfloat16* q,
@@ -959,7 +927,6 @@ extern "C" __global__ void ion_split_qkv_rows_bf16(
     v[idx] = qkv[base + 2u * dim];
 }
 
-// Splits `[tokens, heads, 3, head_dim]` BF16 into `q`, `k`, `v` each `[tokens, heads * head_dim]` BF16.
 extern "C" __global__ void ion_split_qkv_per_head_bf16(
     const __nv_bfloat16* qkv,
     __nv_bfloat16* q,

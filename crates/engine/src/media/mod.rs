@@ -1,6 +1,3 @@
-//! Media generation seams (`MediaPipeline`, `NoiseScheduler`, `WorkflowStage`)
-//! for pure Rust + CUDA image and video models.
-
 pub mod codec;
 pub mod factory;
 pub mod flux2;
@@ -30,27 +27,18 @@ use crate::error::{EngineError, Result};
 pub use scheduler::{FlowMatchConfig, FlowMatchEulerScheduler, NoiseScheduler, SigmaSchedule};
 pub use workflow::{WorkflowArtifact, WorkflowGraph, WorkflowNode, WorkflowStage};
 
-/// Maximum decoded input image dimension on either axis.
 pub const MAX_INPUT_IMAGE_DIM: u32 = 4096;
-/// Maximum aggregate pixels across all input images on one request (32 MP).
 pub const MAX_AGGREGATE_INPUT_PIXELS: u64 = 33_554_432;
-/// Maximum prompt byte length accepted at the boundary.
 pub const MAX_PROMPT_BYTES: usize = 16_384;
-/// Maximum input reference images for image editing.
 pub const MAX_IMAGE_INPUTS: usize = 10;
-/// Maximum extra reference images for video generation.
 pub const MAX_VIDEO_REFERENCES: usize = 4;
-/// Maximum output image pixel area (`4096 x 4096`, 16.8 MP).
 pub const MAX_IMAGE_OUTPUT_PIXELS: u64 = 16_777_216;
-/// Maximum MiniMax-H3 latent patch tokens (`1280 x 768 x 97` = 24,000 tokens).
 pub const MAX_VIDEO_LATENT_TOKENS: u64 = 24_576;
 
-/// Uncompressed image pixels (8-bit RGBA, row-major).
 #[derive(Clone, Debug)]
 pub struct ImageBuffer {
     pub width: u32,
     pub height: u32,
-    /// Tightly packed `width * height * 4` RGBA bytes.
     pub rgba: Vec<u8>,
 }
 
@@ -74,7 +62,6 @@ impl ImageBuffer {
     }
 }
 
-/// Interleaved floating-point PCM audio (`[-1.0, 1.0]`).
 #[derive(Clone, Debug)]
 pub struct AudioBuffer {
     pub sample_rate: u32,
@@ -82,19 +69,16 @@ pub struct AudioBuffer {
     pub samples: Vec<f32>,
 }
 
-/// Validated image generation or editing request.
 #[derive(Clone, Debug)]
 pub struct ImageRequest {
     pub prompt: String,
     pub negative_prompt: Option<String>,
-    /// Optional reference / source images for editing (empty for pure T2I).
     pub input_images: Vec<ImageBuffer>,
     pub width: u32,
     pub height: u32,
     pub steps: u32,
     pub guidance_scale: f32,
     pub seed: u64,
-    /// Optional LoRA name or path (such as `"turbo-4step"`).
     pub lora: Option<String>,
     pub lora_strength: f32,
 }
@@ -170,7 +154,6 @@ impl ImageOutput {
     }
 }
 
-/// Validated video (+ optional stereo audio) generation request.
 #[derive(Clone, Debug)]
 pub struct VideoRequest {
     pub prompt: String,
@@ -282,9 +265,6 @@ fn tokenizer_path(manifest: &ModelManifest) -> Result<PathBuf> {
     Ok(manifest.resolve_path(path))
 }
 
-/// Resolves an optional LoRA selector exclusively against manifest-registered
-/// LoRAs (or explicit `"none"` / empty to disable). Rejects arbitrary paths or
-/// misspelled names at the boundary.
 pub fn resolve_registered_lora(
     manifest: &ModelManifest,
     requested: Option<&str>,
@@ -351,7 +331,6 @@ pub struct VideoOutput {
     pub elapsed_ms: u64,
 }
 
-/// Lifecycle phase emitted while a multi-stage media generation runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProgressStage {
@@ -367,7 +346,6 @@ pub enum ProgressStage {
     Saving,
 }
 
-/// Live telemetry event streamed over SSE to CLI and GPUI clients.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProgressEvent {
     pub stage: ProgressStage,
@@ -379,17 +357,12 @@ pub struct ProgressEvent {
     #[serde(default)]
     pub elapsed_ms: u64,
     pub message: String,
-    /// Optional base64-encoded PNG preview of the live `x0_hat` latent estimate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview_b64: Option<String>,
 }
 
 pub type ProgressCallback = Arc<dyn Fn(ProgressEvent) + Send + Sync>;
 
-/// Core execution seam for image and video pipelines.
-///
-/// Pipelines live on the dedicated CUDA worker thread (CUDA streams and contexts
-/// are thread-bound, matching `Qwen4Runtime`).
 pub trait MediaPipeline {
     fn manifest(&self) -> &ModelManifest;
 

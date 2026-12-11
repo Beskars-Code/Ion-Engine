@@ -1,9 +1,3 @@
-//! Media model family seam (`MediaFamily`) and registry.
-//!
-//! Adding a new image or video model family (for example FLUX.2 or Wan2.2)
-//! implements [`MediaFamily`] and adds one entry to [`MEDIA_FAMILIES`] without
-//! editing manifest discovery, HTTP validation, `ResidencyManager`, or `ion serve`.
-
 use std::sync::Arc;
 
 use ion_hal::Context;
@@ -20,27 +14,18 @@ use super::{
 use crate::error::{EngineError, Result};
 use crate::registry::MediaPipelineLoader;
 
-/// Maximum prefix K/V cache bytes admitted for Qwen-Image-2.1 image editing on a
-/// 16 GB discrete GPU (leaves room for block-streamed DiT, scratch, and activations).
 const MAX_QWEN_IMAGE_EDIT_PREFIX_KV_BYTES: u64 = 6_000_000_000;
 
-/// Maximum output pixel area for Qwen-Image-2.1 (`4096 x 4096`, 16.8 MP;
-/// spatial VAE tiling and 4096-token chunked DiT MLP keep VRAM bounded on 16 GB).
 const MAX_QWEN_IMAGE_OUTPUT_DIM: u64 = 4096;
 const MAX_QWEN_IMAGE_OUTPUT_PIXELS: u64 = MAX_QWEN_IMAGE_OUTPUT_DIM * MAX_QWEN_IMAGE_OUTPUT_DIM;
 
-/// Extension seam owning one media model family's manifest normalization,
-/// component requirements, request constraints, and GPU pipeline construction.
 pub trait MediaFamily: Send + Sync {
     fn family(&self) -> &'static str;
 
-    /// Optional Diffusers `model_index.json` `_class_name` handled by this family.
     fn diffusers_class_name(&self) -> Option<&'static str> {
         None
     }
 
-    /// Normalizes a raw Diffusers `model_index.json` manifest into canonical
-    /// family ID, [`ModelKind`], and capabilities when loaded without `ion_pipeline.json`.
     fn normalize_manifest(&self, _manifest: &mut ModelManifest) {}
 
     fn validate_manifest(&self, manifest: &ModelManifest) -> Result<()>;
@@ -351,9 +336,6 @@ pub fn validate_family_image_headers(
     find_media_family(&manifest.family)?.validate_image_input_headers(dims, guidance_scale)
 }
 
-/// Validates input image header dimensions against both global single-image /
-/// aggregate pixel ceilings and the active media family's cache budget (used by
-/// both HTTP admission and `ion-ui` pre-flight checks).
 pub fn validate_image_attachments_for_family(
     family: &str,
     dims: &[(u32, u32)],
@@ -387,7 +369,6 @@ pub fn validate_family_video_request(manifest: &ModelManifest, req: &VideoReques
     find_media_family(&manifest.family)?.validate_video_request(manifest, req)
 }
 
-/// Instantiates the concrete [`MediaPipeline`] for `manifest.family`.
 pub fn load_media_pipeline(
     manifest: &ModelManifest,
     ctx: &Arc<Context>,
@@ -397,7 +378,6 @@ pub fn load_media_pipeline(
     spec.load(manifest, ctx)
 }
 
-/// Returns the default [`MediaPipelineLoader`] for [`crate::ResidencyManager`].
 pub fn default_media_loader() -> MediaPipelineLoader {
     Arc::new(load_media_pipeline)
 }

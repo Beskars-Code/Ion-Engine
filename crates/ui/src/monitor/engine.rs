@@ -1,5 +1,3 @@
-//! What the resident model's engine is doing: cache pressure, batching, speculation, the running job.
-
 use gpui::{Div, ParentElement, Styled, div, px};
 use ion_model::ModelKind;
 
@@ -10,12 +8,10 @@ use crate::theme;
 use crate::ui::{self, Severity, gauge};
 use crate::viz;
 
-/// Gauges and readings sit in cells of one width, so they line up as the panel wraps them.
 const CELL_WIDTH: f32 = 240.0;
 
 type Readings = Vec<(&'static str, String)>;
 
-/// `None` when no model is resident: there is no engine to describe.
 pub fn panel(snapshot: &TelemetrySnapshot) -> Option<Div> {
     let engine = &snapshot.engine;
     let kind = engine.model_kind?;
@@ -46,7 +42,6 @@ pub fn panel(snapshot: &TelemetrySnapshot) -> Option<Div> {
     Some(panel.child(readings(pairs)))
 }
 
-/// A wrapping row of equal cells.
 fn cells() -> Div {
     div().flex().flex_wrap().gap_x_6().gap_y_3()
 }
@@ -59,7 +54,6 @@ fn percent(part: u64, whole: u64) -> String {
     format!("{:.1} %", 100.0 * share(part, whole))
 }
 
-/// `1234567` as `1,234,567`.
 fn grouped(value: u64) -> String {
     let digits = value.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
@@ -72,7 +66,6 @@ fn grouped(value: u64) -> String {
     out
 }
 
-/// Gauges that have nothing to measure on this model are left out.
 fn text_gauges(engine: &ServedStatus) -> Vec<Div> {
     let kv_used = engine.total_kv_blocks.saturating_sub(engine.free_kv_blocks);
     let kv = share(kv_used, engine.total_kv_blocks);
@@ -175,7 +168,6 @@ fn text_readings(engine: &ServedStatus) -> Readings {
     ]
 }
 
-/// The running job's progress through its current stage.
 fn job_gauge(job: Option<&ActiveJob>) -> Vec<Div> {
     let Some(job) = job else {
         return Vec::new();
@@ -196,7 +188,6 @@ fn media_readings(engine: &ServedStatus) -> Readings {
     ]
 }
 
-/// Label and value pairs, one per cell.
 fn readings(pairs: Readings) -> Div {
     cells()
         .pt_3()

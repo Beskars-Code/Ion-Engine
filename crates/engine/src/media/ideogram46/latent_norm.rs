@@ -1,9 +1,5 @@
-//! Official `Ideogram-4.6-dev` per-slot latent normalization constants and
-//! `(2x2 output / 4x4 reference)` patch packing/unpacking (`ideogram4/latent_norm.py`).
-
 #![allow(clippy::excessive_precision)]
 
-/// Per-(py, px, ch) shift across `2 x 2 x 32 = 128` output patch channels.
 pub const LATENT_SHIFT: [f32; 128] = [
     0.01984364,
     0.10149707,
@@ -135,7 +131,6 @@ pub const LATENT_SHIFT: [f32; 128] = [
     -0.01760592,
 ];
 
-/// Per-(py, px, ch) scale across `2 x 2 x 32 = 128` output patch channels.
 pub const LATENT_SCALE: [f32; 128] = [
     1.63933691, 1.70204478, 1.73642566, 1.90004803, 1.6675316, 1.69059584, 1.56853198, 1.62314944,
     1.89106626, 1.58086668, 1.60822129, 1.60962993, 1.63322129, 1.56074359, 1.73419528, 1.7919265,
@@ -155,8 +150,6 @@ pub const LATENT_SCALE: [f32; 128] = [
     1.63939668, 1.53075757, 1.65371318, 1.66801185, 1.80029087, 1.67591476, 1.65655173, 1.68533454,
 ];
 
-/// Denormalizes `[grid_h * grid_w, 128]` Ideogram-4.6 output latents and unpatches
-/// `(grid_h, grid_w, py=2, px=2, ch=32)` into `[32, grid_h * 2, grid_w * 2]` CHW for `Flux2Vae::decode_raw_32ch`.
 pub fn denormalize_and_unpatch_2x2(z_hwc: &[f32], grid_h: usize, grid_w: usize) -> Vec<f32> {
     const AE_CH: usize = 32;
     let lat_h = grid_h * 2;
@@ -182,9 +175,6 @@ pub fn denormalize_and_unpatch_2x2(z_hwc: &[f32], grid_h: usize, grid_w: usize) 
     out
 }
 
-/// Normalizes raw `[32, lat_h, lat_w]` VAE latents using tiled `(2, 2, 32)` shift/scale
-/// and packs into `4x4` reference tokens `[ref_h * ref_w, 512]` (`(py, px, ch)` fastest-last),
-/// matching `Ideogram4_6Pipeline._encode_reference_image`.
 pub fn normalize_and_patch_ref_4x4(
     z_chw: &[f32],
     lat_h: usize,

@@ -1,5 +1,3 @@
-//! Word-sized trend line for stat tiles: neutral ink, with the live value marked in the accent.
-
 use gpui::{
     BorderStyle, Bounds, Hsla, IntoElement, PathBuilder, Pixels, Point, Styled, Window, canvas,
     point, px, quad, size,
@@ -10,10 +8,8 @@ use crate::theme;
 
 const LINE_WIDTH: f32 = 1.5;
 const DOT_DIAMETER: f32 = 5.0;
-/// Room left around the plot so the end dot is never clipped.
 const INSET: f32 = 3.0;
 
-/// Draws `points` over `span_secs` on a zero-based scale that ends at `ceiling`.
 pub fn sparkline(points: Vec<Sample>, span_secs: f32, ceiling: f32) -> impl IntoElement {
     canvas(
         |_, _, _| (),

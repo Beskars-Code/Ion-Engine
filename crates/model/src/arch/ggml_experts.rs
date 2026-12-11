@@ -1,4 +1,3 @@
-//! Native routed projections declared by the packed checkpoint manifest.
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -61,9 +60,6 @@ impl IqFormat {
     }
 
     pub fn row_bytes(self, width: u32) -> Result<u64> {
-        // GGML groups have 256 values. A 16x64 W3 tile stores three 128-byte planes + 16 scale
-        // bytes (25 B/row/group); a 16x64 W2 tile stores two 128-byte planes + 16 scale bytes (17 B/row/group).
-        // Neuron-split layers use the worst-case W3 row size for tiered slot sizing.
         let (group, bytes) = match self {
             Self::W3E2m1G64
             | Self::W3E2m1G64V2
@@ -117,7 +113,6 @@ impl IqProjections {
         let experts = u64::from(experts);
         let inter_rows = u64::from(inter);
         let gate_row = self.gate_up.row_bytes(hidden)?;
-        // A split-format expert stores all gate rows followed by all up rows.
         let gate_up = if let Some(up) = self.up {
             vec![experts, inter_rows * (gate_row + up.row_bytes(hidden)?)]
         } else {
@@ -133,7 +128,6 @@ impl IqProjections {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RoutedLayerFormat {
     Packed(IqProjections),
-    /// Official per-expert gate, up and down weights with block-128 scales.
     SplitFp8,
 }
 
@@ -145,7 +139,6 @@ impl RoutedLayerFormat {
         }
     }
 
-    /// Gate/up data and scales, then down data and scales, per expert.
     pub fn expert_region_bytes(self, hidden: u32, inter: u32) -> Result<[u64; 4]> {
         match self {
             Self::Packed(formats) => {
@@ -165,8 +158,6 @@ pub fn fp8_scale_shape(rows: u64, cols: u64) -> [u64; 2] {
     [rows.div_ceil(FP8_BLOCK_SIZE), cols.div_ceil(FP8_BLOCK_SIZE)]
 }
 
-/// Byte length of one projection bank (`gate`, `up`, or `down`, 512 neurons = 8 chunks of 64)
-/// with `w3_chunks` in `0..=8` encoded as W3 v2 and `8 - w3_chunks` encoded as W2.
 pub const NEURON_SPLIT_W2_BANK_BYTES: u64 = 278_528;
 pub const NEURON_SPLIT_CHUNK_DELTA_BYTES: u64 = 16_384;
 pub const NEURON_SPLIT_MAX_CHUNKS: u8 = 8;

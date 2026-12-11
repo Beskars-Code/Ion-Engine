@@ -1,10 +1,3 @@
-//! `MiniMaxH3AudioVAE` BigVGAN 32 kHz stereo decoder (`minimax_h3_audio_vae_fp32.safetensors`).
-//!
-//! Decodes each of the two 32-channel 40 Hz latent streams through:
-//! `dec_in_proj (32->2048)` -> `conv_pre (2048->1024)` -> 7 `ConvTranspose1d`
-//! upsample stages (`[5, 5, 2, 2, 2, 2, 2]`, total 800x) with 3 SnakeBeta
-//! residual blocks each -> `activation_post` -> `conv_post (8->1)`.
-
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -61,8 +54,6 @@ impl MiniMaxH3AudioVae {
         Ok(Some(self.get_f32(key, expected_elems)?))
     }
 
-    /// Decodes left and right `[steps, 32]` normalized audio latents into an
-    /// interleaved stereo 32 kHz [`AudioBuffer`].
     pub fn decode_stereo(
         &self,
         ops: &KernelOps,
@@ -110,13 +101,11 @@ impl MiniMaxH3AudioVae {
         let mut len = steps;
         let mut retired = Vec::new();
 
-        // dec_in_proj: 32 -> 2048 (k=1)
         let next = self.conv1d(ops, stream, &x, "dec_in_proj", ch, 2048, len, 1, 1, 0, 1)?;
         retired.push(x);
         x = next;
         ch = 2048;
 
-        // decoder.conv_pre: 2048 -> 1024 (k=7, pad=3)
         let next = self.conv1d(
             ops,
             stream,
@@ -158,7 +147,6 @@ impl MiniMaxH3AudioVae {
             ch = out_ch;
             len = new_len;
 
-            // Average across the 3 parallel residual blocks entirely on GPU.
             let elems = STEREO_CHANNELS * ch * len;
             let sum_gpu = GpuBuffer::alloc(elems * 4)?;
             unsafe {
@@ -182,12 +170,10 @@ impl MiniMaxH3AudioVae {
             retired.push(x);
             x = sum_gpu;
 
-            // One sync per upsample stage releases retired stage temporaries safely.
             stream.synchronize()?;
             retired.clear();
         }
 
-        // decoder.activation_post + decoder.conv_post (8 -> 1, k=7, pad=3)
         let post = self.snake_beta(ops, stream, &x, "decoder.activation_post", ch, len)?;
         retired.push(x);
         let out = self.conv1d(

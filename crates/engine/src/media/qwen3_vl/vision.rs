@@ -1,6 +1,3 @@
-//! 27-layer `Qwen3-VL` Vision Transformer (BF16) with 2D RoPE, 2x2 spatial
-//! patch merging, and DeepStack multi-level visual features (`[8, 16, 24]`).
-
 use std::io::ErrorKind;
 use std::path::Path;
 
@@ -60,11 +57,8 @@ impl ImageNormalization {
     }
 }
 
-/// Visual embeddings produced for one input image.
 pub struct EncodedImage {
-    /// Merged visual tokens `[merged_tokens, out_hidden_size]` in BF16 bytes.
     pub merged_bf16: Vec<u8>,
-    /// DeepStack features at `[8, 16, 24]`, each `[merged_tokens, out_hidden_size]` BF16.
     pub deepstack_bf16: Vec<Vec<u8>>,
     pub grid_t: usize,
     pub merged_h: usize,
@@ -77,7 +71,6 @@ impl EncodedImage {
     }
 }
 
-/// Encodes one input image through the 27-layer Qwen3-VL ViT on GPU.
 pub fn encode_image_vit(
     cfg: &Qwen3VlVisionConfig,
     weights: &WeightIndex,
@@ -128,7 +121,6 @@ pub(super) fn encode_image_vit_with_normalization(
     let patch_dim = cfg.in_channels * cfg.temporal_patch_size * cfg.patch_size * cfg.patch_size;
     let d = cfg.hidden_size;
 
-    // 1. Patch projection `[num_patches, patch_dim] -> [num_patches, d]`.
     let patch_in = GpuBuffer::from_bytes(&patches_bf16)?;
     let mut hidden = GpuBuffer::alloc(num_patches * d * 2)?;
     let proj_w = load_patch_proj(weights, prefix, d, patch_dim)?;
@@ -147,7 +139,6 @@ pub(super) fn encode_image_vit_with_normalization(
     drop(proj_w);
     drop(patch_in);
 
-    // 2. Add bilinearly interpolated 2D `pos_embed.weight`.
     let pos_bf16 = interpolate_pos_embed(weights, prefix, cfg, grid_h, grid_w, merge)?;
     let pos_gpu = GpuBuffer::from_bytes(&pos_bf16)?;
     unsafe {
@@ -161,13 +152,11 @@ pub(super) fn encode_image_vit_with_normalization(
     stream.synchronize()?;
     drop(pos_gpu);
 
-    // 3. Build 2D vision RoPE tables.
     let head_dim = d / cfg.num_heads;
     let (cos_host, sin_host) = build_vision_2d_rope(grid_h, grid_w, merge, head_dim);
     let cos_gpu = GpuBuffer::from_f32(&cos_host)?;
     let sin_gpu = GpuBuffer::from_f32(&sin_host)?;
 
-    // Reusable block scratch buffers.
     let norm_buf = GpuBuffer::alloc(num_patches * d * 2)?;
     let qkv_buf = GpuBuffer::alloc(num_patches * 3 * d * 2)?;
     let attention_dim = if head_dim == 72 {
@@ -644,7 +633,6 @@ fn smart_resize_dims(w: u32, h: u32, unit: u32, min_px: u64, max_px: u64) -> (u3
     (nw, nh)
 }
 
-/// Extracts `[num_patches, C * T * P * P]` patches in 2x2 spatial-merge block order.
 fn extract_patches_bf16(
     img: &ImageBuffer,
     patch: usize,

@@ -1,10 +1,3 @@
-//! Parameterized `Qwen3-VL` multimodal text/vision encoder shared by
-//! `Qwen-Image-2.1` (8B, 36 layers, INT8 ConvRot) and `MiniMax-H3` (32B,
-//! 50 layers, NVFP4-AWQ).
-//!
-//! Streams one transformer layer at a time into GPU VRAM so even the 15.69 GB
-//! `Qwen3-VL-32B` encoder runs in under ~1.2 GB peak VRAM on an RTX 5080.
-
 pub mod mrope;
 pub mod vision;
 
@@ -24,27 +17,19 @@ use crate::media::streaming::GpuBuffer;
 use self::mrope::{build_mrope_tables, build_qwen3vl_positions};
 use self::vision::{EncodedImage, ImageNormalization, encode_image_vit_with_normalization};
 
-/// Prompt formatting mode for Qwen3-VL conditioning.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Qwen3VlPromptStyle {
-    /// `Qwen-Image-2.1`: system prompt dropped from output, pre-final-norm hidden states.
     QwenImage21,
-    /// `MiniMax-H3`: raw prompt + optional vision tags, final-layer hidden states.
     MiniMaxH3,
-    /// `Ideogram-4.6-dev` text-to-image: 13-layer interleaved hidden states with assistant header.
     Ideogram46T2i,
-    /// `Ideogram-4.6-dev` image-to-image: 13-layer interleaved hidden states without assistant header.
     Ideogram46I2i,
 }
 
-/// Output of one Qwen3-VL encoding pass.
 #[derive(Clone, Debug)]
 pub struct Qwen3VlOutput {
-    /// Row-major `[seq_len, hidden_size]` BF16 hidden states.
     pub hidden_bf16: Vec<u8>,
     pub seq_len: usize,
     pub hidden_size: usize,
-    /// True at `<|image_pad|>` positions in `hidden_bf16` (used by Qwen-Image-2.1).
     pub image_pad_mask: Vec<bool>,
 }
 
@@ -70,7 +55,6 @@ impl PromptCacheKey {
 }
 
 fn hash_images_128(images: &[ImageBuffer]) -> u128 {
-    // Two independent 64-bit FNV-1a lanes with distinct offsets/primes over all RGBA bytes.
     let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
     let mut h2: u64 = 0xaf63_dc4c_8601_ec8c;
     for img in images {
@@ -83,7 +67,6 @@ fn hash_images_128(images: &[ImageBuffer]) -> u128 {
             h1 = (h1 ^ (b as u64)).wrapping_mul(0x0000_0100_0000_01b3);
             h2 = (h2 ^ (b as u64)).wrapping_mul(0x0000_0100_0000_01e5);
         }
-        // Hash 8 bytes at a time for fast hashing of multi-megapixel reference images.
         let mut chunks = img.rgba.chunks_exact(8);
         for chunk in chunks.by_ref() {
             let word = u64::from_le_bytes(chunk.try_into().unwrap());
@@ -98,7 +81,6 @@ fn hash_images_128(images: &[ImageBuffer]) -> u128 {
     ((h1 as u128) << 64) | (h2 as u128)
 }
 
-/// Bounded host-RAM LRU cache for Qwen3-VL prompt (+ conditioning image) embeddings.
 pub struct PromptCache {
     capacity: usize,
     entries: std::collections::VecDeque<(PromptCacheKey, Qwen3VlOutput)>,
@@ -204,7 +186,6 @@ pub(super) struct PendingPromptPair {
     negative: Option<(PromptCacheKey, Option<Qwen3VlOutput>)>,
 }
 
-/// Layer-streamed Qwen3-VL encoder runtime.
 pub struct Qwen3VlEncoder {
     cfg: Qwen3VlConfig,
     tokenizer: Tokenizer,
@@ -252,8 +233,6 @@ impl Qwen3VlEncoder {
         &self.cfg
     }
 
-    /// Encodes `prompt` and optional `images` on GPU via `ops` and `linear`,
-    /// releasing all temporary GPU buffers before returning.
     pub fn encode(
         &self,
         ops: &KernelOps,
@@ -281,10 +260,8 @@ impl Qwen3VlEncoder {
         let seq_len = token_ids.len();
         let h_dim = self.cfg.text_config.hidden_size;
 
-        // 1. Gather token embeddings (supports BF16 and INT8 per-row quantized tables).
         let mut hidden = self.text().embed(Some(ops), stream, &token_ids)?;
 
-        // 2. Replace `<|image_pad|>` slots with ViT merged features.
         let image_positions =
             self.inject_visual_tokens(stream, &mut hidden, &token_ids, &encoded_imgs)?;
 
@@ -315,8 +292,6 @@ impl Qwen3VlEncoder {
             },
         )?;
 
-        // Apply final RMSNorm only for MiniMax-H3 when `model.norm.weight` is present;
-        // Qwen-Image-2.1 specifically bypasses `text_model.norm` (diffusers hook).
         let final_norm_key = format!("{}norm.weight", self.text_prefix);
         if style == Qwen3VlPromptStyle::MiniMaxH3 {
             if let Some(nw) = load_optional_bf16_vec(&self.weights, &final_norm_key, h_dim)? {
@@ -356,9 +331,6 @@ impl Qwen3VlEncoder {
         ))
     }
 
-    /// Encodes a prompt for `Ideogram-4.6-dev`: taps 13 intermediate layers
-    /// (`(0, 3, 6, ..., 33, 35)`) and packs them in exact `(seq_len, hidden_size, num_taps)`
-    /// order (`permute(1, 2, 3, 0)` from `(num_taps, B, L, H)` -> `[seq_len, 53248]` BF16).
     pub fn encode_ideogram46_taps(
         &self,
         ops: &KernelOps,
@@ -414,8 +386,6 @@ impl Qwen3VlEncoder {
             },
         )?;
 
-        // Pack in exact `(seq_len, hidden_size, num_taps)` BF16 order matching
-        // `torch.stack(selected, dim=0).permute(1, 2, 3, 0).reshape(B, L, -1)`.
         let num_taps = tap_layers.len();
         let ordered_taps: Vec<&[u8]> = tap_layers
             .iter()

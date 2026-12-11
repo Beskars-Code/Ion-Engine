@@ -1,12 +1,3 @@
-//! `Ideogram4_6Transformer` (9.3B single-stream DiT, 34 layers, `emb_dim = 4608`,
-//! `num_heads = 18`, `head_dim = 256`, QK-RMSNorm, 3D interleaved MRoPE, SwiGLU MLP,
-//! AdaLN scale + tanh-gate).
-//!
-//! Supports BF16, FP8-tensorwise, and INT8-ConvRot-256 checkpoints seamlessly via
-//! [`LoadedLinear`] and [`DoubleBufferedStaging`], automatically choosing 100% VRAM
-//! residency when all 34 blocks fit (FP8/INT8 on 16 GB) or hybrid VRAM + async PCIe 5.0
-//! streaming when full BF16 exceeds 16 GB.
-
 use std::path::{Path, PathBuf};
 
 use ion_hal::{DevicePtr, Stream};
@@ -29,17 +20,13 @@ use crate::media::streaming::{
     estimate_staged_bytes, f32_to_bf16_bytes, load_bf16_vec_checked,
 };
 
-/// Constant coordinate offset separating output image tokens from text/reference positions.
 pub const IMAGE_POSITION_OFFSET: i32 = 65_536;
-/// Token chunk size for FFN and QKV projections so 2K/4K peak scratch stays bounded.
 const TOKEN_CHUNK: usize = 4096;
 
-/// GPU-resident or hybrid VRAM + PCIe-streamed `Ideogram4_6Transformer`.
 pub struct Ideogram46DiT {
     cfg: Ideogram46Config,
     weights: WeightIndex,
     lora: DiTLora,
-    // Global weights (always VRAM-resident, ~580 MB in BF16).
     input_proj: LoadedLinear,
     ref_latent_proj: LoadedLinear,
     llm_cond_norm: GpuBuffer,
@@ -47,13 +34,11 @@ pub struct Ideogram46DiT {
     t_mlp_in: LoadedLinear,
     t_mlp_out: LoadedLinear,
     adaln_proj: LoadedLinear,
-    // Pre-summed `[emb_dim]` BF16 indicator vectors for text, ref, and output image tokens.
     ind_txt: GpuBuffer,
     ind_ref: GpuBuffer,
     ind_img: GpuBuffer,
     final_adaln: LoadedLinear,
     final_linear: LoadedLinear,
-    // Blocks `0..resident_blocks.len()` live in VRAM; remaining blocks stream over PCIe.
     resident_blocks: Vec<ResidentBlock>,
     staging: Option<DoubleBufferedStaging>,
 }
@@ -172,7 +157,6 @@ impl Ideogram46DiT {
         let final_linear =
             LoadedLinear::load_checked(&weights, "final_layer.linear", cfg.in_channels, dim)?;
 
-        // Pre-sum `(embed_image_indicator[0/1] + reference_latent_indicator[0/1])` for each role.
         let (img_ind_0, img_ind_1) =
             load_indicator_pair(&weights, "embed_image_indicator.weight", dim)?;
         let (ref_ind_0, ref_ind_1) =
@@ -260,9 +244,6 @@ impl Ideogram46DiT {
         self.resident_blocks.len()
     }
 
-    /// Pre-projects static text features (`[txt_len, 53248]` BF16) and optional reference
-    /// latents (`[ref_len, 512]` BF16) once before the 12-step denoising loop so every step
-    /// skips `llm_cond_norm` and `llm_cond_proj` (`490 MB` weight read saved per step!).
     #[allow(clippy::too_many_arguments)]
     pub fn encode_static_cond(
         &self,
@@ -477,7 +458,6 @@ impl Ideogram46DiT {
                 self.lora.branches("adaln_proj"),
             )?;
             ops.silu_bf16(stream, ws.adaln_input, ws.adaln_input, adaln_dim as u64)?;
-            // `Ideogram4_6FinalLayer` applies `F.silu(c)` again before `adaln_modulation`.
             ops.silu_bf16(stream, ws.adaln_input, ws.final_c_silu, adaln_dim as u64)?;
             linear.forward(
                 ops,
@@ -512,7 +492,6 @@ impl Ideogram46DiT {
             )?;
         }
 
-        // 3. Run resident blocks, then async PCIe-streamed tail blocks if any.
         let res_count = self.resident_blocks.len();
         for (idx, blk) in self.resident_blocks.iter().enumerate() {
             dispatch_block(
@@ -561,7 +540,6 @@ impl Ideogram46DiT {
             }
         }
 
-        // 4. Final LayerNorm(no affine, eps=1e-6) * (1 + scale) -> linear on output image tokens.
         unsafe {
             ops.layernorm_adaln_bf16(
                 stream,
@@ -638,7 +616,6 @@ fn dispatch_block(
     let gate_mlp = ws.mod_ptr.offset(3 * mod_bytes);
 
     unsafe {
-        // 1. Per-block AdaLN `(scale_msa, gate_msa, scale_mlp, gate_mlp)`.
         linear.forward(
             ops,
             stream,
@@ -649,7 +626,6 @@ fn dispatch_block(
             lora.branches("adaln_modulation"),
         )?;
 
-        // 2. Attention branch: `attention_norm1(x) * (1 + scale_msa) -> QKV -> QK-RMSNorm -> 3D MRoPE -> SDPA -> o -> attention_norm2 -> x + tanh(gate_msa) * ...`
         ops.rmsnorm_adaln_bf16(
             stream,
             RmsNormArgs {
@@ -782,7 +758,6 @@ fn dispatch_block(
             },
         )?;
 
-        // 3. FFN branch (chunked): `ffn_norm1(x) * (1 + scale_mlp) -> w2(silu(w1) * w3) -> ffn_norm2 -> x + tanh(gate_mlp) * ...`
         ops.rmsnorm_adaln_bf16(
             stream,
             RmsNormArgs {
@@ -996,8 +971,6 @@ fn stage_block(
     })
 }
 
-/// Exact sinusoidal timestep embedding matching `modeling_ideogram4_6._sinusoidal_embedding`:
-/// `freq[i] = exp(-ln(1e4) * i / (half - 1))`, layout `[sin; cos]`.
 fn ideogram_sinusoidal_embedding(scaled_t: f32, dim: usize) -> Vec<f32> {
     let half = dim / 2;
     let denom = (half.saturating_sub(1)).max(1) as f64;
@@ -1012,9 +985,6 @@ fn ideogram_sinusoidal_embedding(scaled_t: f32, dim: usize) -> Vec<f32> {
     out
 }
 
-/// Builds 3D interleaved MRoPE `(cos, sin)` tables `[total_tokens, head_dim / 2]` matching
-/// `Ideogram4_6MRoPE` + `Ideogram4_6Pipeline._build_inputs` in FP64 (required because output
-/// image positions start at `65536`).
 pub fn build_ideogram46_mrope_tables(
     head_dim: usize,
     rope_theta: f64,
@@ -1027,13 +997,11 @@ pub fn build_ideogram46_mrope_tables(
     let out_tokens = out_grid.0 * out_grid.1;
     let mut pos: Vec<[i32; 3]> = Vec::with_capacity(txt_len + ref_tokens + out_tokens);
 
-    // 1. Text tokens: `(i, i, i)` for `i in 0..txt_len`.
     for i in 0..txt_len {
         let p = i as i32;
         pos.push([p, p, p]);
     }
 
-    // 2. Reference tokens anchored at `txt_len`, reproducing Qwen3-VL vision_start offsets.
     if !ref_grids.is_empty() {
         let mut raw_refs: Vec<[i32; 3]> = Vec::with_capacity(ref_tokens);
         let mut next_start = 0i32;
@@ -1057,7 +1025,6 @@ pub fn build_ideogram46_mrope_tables(
         }
     }
 
-    // 3. Output image tokens: `(65536, 65536 + y, 65536 + x)`.
     for y in 0..out_grid.0 {
         for x in 0..out_grid.1 {
             pos.push([
@@ -1073,9 +1040,6 @@ pub fn build_ideogram46_mrope_tables(
         .map(|i| 1.0 / rope_theta.powf((2 * i) as f64 / (head_dim as f64)))
         .collect();
 
-    // Axis assignment per half-dim index matching `Ideogram4_6MRoPE.forward`:
-    // H occupies `1, 4, 7, ... < mrope_section[1] * 3`; W occupies `2, 5, 8, ... < mrope_section[2] * 3`;
-    // all remaining indices use T (axis 0).
     let h_limit = (mrope_section[1] * 3).min(half);
     let w_limit = (mrope_section[2] * 3).min(half);
     let axis_map: Vec<usize> = (0..half)

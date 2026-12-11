@@ -5,6 +5,7 @@
 //! families (norms and gated residuals, Gated DeltaNet and QSA mixing, fused
 //! MoE routing, PLE gather, sampling) are catalogued in `docs/kernels.md` and
 //! land as their milestones do.
+#![allow(clippy::missing_safety_doc)]
 
 pub mod autotune;
 mod error;

@@ -1,37 +1,27 @@
-//! Quantization scheme detection for HuggingFace, ComfyUI, and Sfumato safetensors.
-
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
 use super::index::WeightIndex;
 
-/// Quantization scheme carried by a tensor or checkpoint shard.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QuantScheme {
     Bf16,
     Fp16,
     Fp32,
-    /// Per-tensor FP8 E4M3 with scalar `weight_scale` (ComfyUI `float8_e4m3fn`).
     Fp8Tensorwise,
-    /// Blockwise FP8 E4M3 (128x128 blocks, Ion LLM format).
     Fp8Block128,
-    /// Native Blackwell NVFP4 (`E2M1` + `UE4M3` block-16 + `weight_scale_2`) with
-    /// optional SmoothQuant `smooth_scale` and rank-R BF16 SVDQuant `lora_down`/`lora_up`.
     Nvfp4SvdQuant {
         block_size: usize,
         svd_rank: usize,
     },
-    /// ComfyUI NVFP4-AWQ (`E2M1` + `UE4M3` block-16 + `weight_scale_2` + optional `pre_quant_scale`).
     Nvfp4Awq {
         block_size: usize,
     },
-    /// Per-channel INT8 with optional Walsh-Hadamard `convrot` input rotation.
     Int8Tensorwise {
         convrot_group_size: Option<usize>,
     },
-    /// Hybrid asymmetric W4A8 (`comfy_quant` `asym_w4a8_int8`).
     AsymW4A8 {
         group_size: usize,
         convrot_group_size: Option<usize>,
@@ -49,7 +39,6 @@ struct ComfyQuantJson {
     convrot_groupsize: Option<usize>,
 }
 
-/// Parses a `*.comfy_quant` raw U8 JSON tensor into a [`QuantScheme`].
 pub fn parse_comfy_quant(bytes: &[u8]) -> Option<QuantScheme> {
     let parsed: ComfyQuantJson = serde_json::from_slice(bytes).ok()?;
     let convrot = parsed
@@ -72,7 +61,6 @@ pub fn parse_comfy_quant(bytes: &[u8]) -> Option<QuantScheme> {
     }
 }
 
-/// Inspects a shard's `__metadata__` map for Sfumato or ComfyUI quantization tags.
 pub fn scheme_from_metadata(meta: &BTreeMap<String, String>) -> Option<QuantScheme> {
     if meta.get("format").map(String::as_str) == Some("nvfp4") {
         let block_size = meta
@@ -94,9 +82,6 @@ pub fn scheme_from_metadata(meta: &BTreeMap<String, String>) -> Option<QuantSche
     None
 }
 
-/// Resolves the quantization scheme of a named linear weight prefix (such as
-/// `transformer_blocks.0.attn.to_q`), checking its `.comfy_quant` tensor first
-/// and falling back to shard metadata.
 pub fn tensor_quant_scheme(weights: &WeightIndex, prefix: &str) -> QuantScheme {
     let comfy_key = format!("{prefix}.comfy_quant");
     if let Some((_, bytes)) = weights.tensor(&comfy_key) {

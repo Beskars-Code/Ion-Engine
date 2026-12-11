@@ -1,5 +1,3 @@
-//! The small caret that marks a control as opening something: down when closed, up when open.
-
 use gpui::{Bounds, Hsla, IntoElement, PathBuilder, Pixels, Styled, Window, canvas, point, px};
 
 use crate::theme;
@@ -11,7 +9,6 @@ pub fn caret() -> impl IntoElement {
     drawn(false)
 }
 
-/// The caret of a control whose content is open.
 pub fn caret_up() -> impl IntoElement {
     drawn(true)
 }

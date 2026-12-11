@@ -1,5 +1,3 @@
-//! The app's buttons: one red primary action per screen, quiet buttons for everything else.
-
 use gpui::{
     Div, ElementId, FontWeight, InteractiveElement, ParentElement, SharedString, Stateful, Styled,
     div, px,
@@ -12,11 +10,8 @@ const INERT_OPACITY: f32 = 0.45;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ButtonKind {
-    /// The screen's main action, in brand red.
     Primary,
-    /// Any other action.
     Secondary,
-    /// A low-emphasis action inside dense rows.
     Ghost,
 }
 
@@ -49,7 +44,6 @@ fn dressed(kind: ButtonKind) -> Div {
     }
 }
 
-/// A clickable button. Attach `on_click` at the call site.
 pub fn button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -71,7 +65,6 @@ pub fn button(
     }
 }
 
-/// The same button when its action is not available right now.
 pub fn inert_button(label: impl Into<SharedString>, kind: ButtonKind) -> Div {
     dressed(kind).opacity(INERT_OPACITY).child(label.into())
 }

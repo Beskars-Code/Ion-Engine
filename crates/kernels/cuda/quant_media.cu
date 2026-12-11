@@ -1,5 +1,3 @@
-// Quantized linear dequantization, format conversion, SmoothQuant/AWQ channel
-// scaling, and Walsh-Hadamard convrot kernels for image, video, and VLM models.
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -18,9 +16,6 @@ __device__ __forceinline__ float decode_e2m1(uint8_t nibble) {
     return LUT[nibble & 0xFu];
 }
 
-// Decode a packed byte (low nibble = even, high nibble = odd) into float2.
-// Uses Blackwell hardware FP4 conversion intrinsics on `sm_120a`/`sm_121a`,
-// with portable LUT fallback on non-`a` targets in the same fatbin.
 __device__ __forceinline__ float2 fp4x2_to_float2(uint8_t packed) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200) && defined(__CUDA_ARCH_FAMILY_SPECIFIC__)
     __half2_raw h2 = __nv_cvt_fp4x2_to_halfraw2(
@@ -40,9 +35,6 @@ __device__ __forceinline__ float decode_fp8_e4m3(uint8_t bits) {
     return static_cast<float>(v);
 }
 
-// Dequantizes `rows` rows starting at `row_offset` of an FP8 E4M3 matrix into
-// BF16 (`out[r, c] = fp8(w[row_offset + r, c]) * scale`).
-// Processes 4 elements per thread using coalesced 32-bit loads / 64-bit stores when aligned.
 extern "C" __global__ void ion_fp8_tensorwise_dequant_rows_bf16(
     const uint8_t* __restrict__ w,
     float scale,
@@ -79,8 +71,6 @@ extern "C" __global__ void ion_fp8_tensorwise_dequant_rows_bf16(
     out[idx] = __float2bfloat16(decode_fp8_e4m3(src_base[idx]) * scale);
 }
 
-// Dequantizes `rows` rows starting at `row_offset` of an INT8 per-channel matrix
-// (`w[out, in]` I8, `scales[out]` F32) into BF16 (4 elements/thread when row-aligned).
 extern "C" __global__ void ion_int8_channelwise_dequant_rows_bf16(
     const int8_t* __restrict__ w,
     const float* __restrict__ scales,
@@ -122,11 +112,6 @@ extern "C" __global__ void ion_int8_channelwise_dequant_rows_bf16(
     out[idx] = __float2bfloat16(static_cast<float>(src_base[idx]) * s);
 }
 
-// Dequantizes `rows` rows starting at `row_offset` of a packed NVFP4 matrix
-// (`w[out, in/2]` U8, `scales[out, in/16]` FP8 E4M3) into BF16.
-// One thread decodes one full 16-element NVFP4 block (1 scale load, 64-bit weight load,
-// two 128-bit BF16 stores). When `nibble_swap != 0`, swaps high/low nibbles in-register
-// for ComfyUI NVFP4-AWQ layout without any CPU preprocessing.
 extern "C" __global__ void ion_nvfp4_dequant_rows_bf16(
     const uint8_t* __restrict__ w,
     const uint8_t* __restrict__ scales,
@@ -178,7 +163,6 @@ extern "C" __global__ void ion_nvfp4_dequant_rows_bf16(
     dst[1] = out1;
 }
 
-// Gathers rows from an INT8 per-row quantized embedding table into BF16.
 extern "C" __global__ void ion_int8_embed_gather_bf16(
     const int8_t* table,
     const float* scales,
@@ -198,7 +182,6 @@ extern "C" __global__ void ion_int8_embed_gather_bf16(
     out[idx] = __float2bfloat16(static_cast<float>(q) * s);
 }
 
-// Elementwise channel scale: `out[t, c] = x[t, c] * scale[c]` (or `/ scale[c]` if invert != 0).
 extern "C" __global__ void ion_channel_scale_bf16(
     const __nv_bfloat16* x,
     const __nv_bfloat16* scale,
@@ -217,11 +200,6 @@ extern "C" __global__ void ion_channel_scale_bf16(
     out[idx] = __float2bfloat16(yv);
 }
 
-// Normalized Regular Hadamard Transform (`ConvRot`) in blocks of 256 along the
-// last dim: `H_256 = (H_4 / 2)^{\otimes 4}` where
-// `H_4 = [[1,1,1,-1], [1,1,-1,1], [1,-1,1,1], [-1,1,1,1]]` (symmetric, self-inverse,
-// matching `comfy_kitchen/tensor/int8_utils.py::_build_hadamard(256)`).
-// Launch with blockDim.x = 256, grid.x = tokens * (cols / 256).
 extern "C" __global__ void ion_fwht_256_bf16(
     const __nv_bfloat16* x,
     __nv_bfloat16* out,
@@ -253,7 +231,6 @@ extern "C" __global__ void ion_fwht_256_bf16(
     out[base + tid] = __float2bfloat16(buf[tid] * 0.0625f);
 }
 
-// Type conversions between F32, FP16, and BF16.
 extern "C" __global__ void ion_f32_to_bf16(const float* src, __nv_bfloat16* dst, uint64_t n) {
     uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= n) return;
@@ -278,7 +255,6 @@ extern "C" __global__ void ion_fp16_to_f32(const __half* src, float* dst, uint64
     dst[idx] = __half2float(src[idx]);
 }
 
-// Dynamic tensorwise BF16 absolute-maximum reduction into a pre-zeroed device float.
 extern "C" __global__ void ion_bf16_amax_f32(
     const __nv_bfloat16* __restrict__ x,
     float* __restrict__ amax_out,
@@ -326,8 +302,6 @@ extern "C" __global__ void ion_bf16_amax_f32(
     }
 }
 
-// Quantizes BF16 activations into FP8 E4M3fn using device-side `amax_in`, writing
-// `scale_out = max(amax / 448.0, 1e-12)` for cuBLASLt FP8 GEMM without any host sync.
 extern "C" __global__ void ion_bf16_to_fp8_e4m3_tensorwise(
     const __nv_bfloat16* __restrict__ x,
     uint8_t* __restrict__ out_fp8,

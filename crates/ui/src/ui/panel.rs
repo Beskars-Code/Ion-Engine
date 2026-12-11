@@ -1,10 +1,7 @@
-//! Card surface and the two text roles used inside it.
-
 use gpui::{Div, FontWeight, IntoElement, ParentElement, SharedString, Styled, div, px};
 
 use crate::theme;
 
-/// A bordered card on the page background.
 pub fn panel() -> Div {
     div()
         .bg(theme::surface())
@@ -21,7 +18,6 @@ pub fn panel_title(title: impl Into<SharedString>) -> Div {
         .child(title.into())
 }
 
-/// The name of a reading.
 pub fn field_label(label: impl Into<SharedString>) -> Div {
     div()
         .text_size(px(11.0))
@@ -30,7 +26,6 @@ pub fn field_label(label: impl Into<SharedString>) -> Div {
         .child(label.into())
 }
 
-/// A reading, in the monospace face so digits line up down a column.
 pub fn value_text(value: impl IntoElement) -> Div {
     div()
         .font_family(theme::mono_font())

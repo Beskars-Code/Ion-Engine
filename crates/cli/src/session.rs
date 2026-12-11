@@ -1,6 +1,3 @@
-//! Shared setup for commands that run a model: resolve and map the
-//! checkpoint, probe the GPU, and plan the model onto it.
-
 use anyhow::Context as _;
 use ion_engine::{
     AcceptancePolicy, DecodeStrategy, ExecutionPlan, HardwarePlanner, PlannerInput, Qwen4Runtime,
@@ -115,8 +112,6 @@ impl Session {
         Self::open_inner(spec, ordinal, runtime, true)
     }
 
-    /// Opens an optional auxiliary smaller draft checkpoint on the active CUDA
-    /// context for speculative decoding (M5).
     fn open_draft(
         &self,
         spec: &str,
@@ -173,8 +168,6 @@ impl Session {
         Ok((self.context, strategy))
     }
 
-    /// Loads or populates per-GPU NVRTC BF16 GEMV autotune winners for every key
-    /// decode shape in the model (shared by `ion bench` and `ion serve`).
     pub fn ensure_autotune(&self) -> (AutotuneCache, Vec<(&'static str, AutotuneEntry)>) {
         let mut cache = AutotuneCache::load_or_new(&self.device);
         let Ok(tune_stream) = Stream::new() else {
@@ -240,8 +233,6 @@ impl Session {
             for (name, _) in model.weights.iter() {
                 if model.architecture.classify_tensor(name) == ion_model::WeightClass::Ple {
                     let (_, data) = model.weights.tensor(name).expect("indexed tensor");
-                    // PLE rows are selected by hash. Touching only the first byte of
-                    // each page keeps those random reads off the initial decode path.
                     for page in data.chunks(4096) {
                         std::hint::black_box(page[0]);
                     }

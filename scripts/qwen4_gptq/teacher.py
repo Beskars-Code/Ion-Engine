@@ -1,4 +1,3 @@
-"""Stream original BF16 expert tensors from the pinned Qwen checkpoint."""
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
@@ -16,12 +15,10 @@ from pack_qwen4_w3_experts import EXPERTS, HIDDEN, INTERMEDIATE
 from pack_qwen4_w3_v3_layers import bf16_matrix
 from qwen4_gptq.v3 import PREFIX
 
-
 REVISION = "849378c8db0d4537b7c6731738147378729d8920"
 ROOT = f"https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/{REVISION}/"
 SHAPE = {"gu": (EXPERTS, 2 * INTERMEDIATE, HIDDEN), "down": (EXPERTS, HIDDEN, INTERMEDIATE)}
 DOWNLOAD_CHUNK = 32 << 20
-
 
 def read_range(shard, start, length):
     end = start + length - 1
@@ -41,7 +38,6 @@ def read_range(shard, start, length):
             if attempt == 3:
                 raise
             sleep(2 ** attempt)
-
 
 class Teacher:
     def __init__(self, local, scratch):
@@ -96,7 +92,6 @@ class Teacher:
                     pending = submit(layers[index + 1])
                 with stage:
                     yield layer, files
-
 
 def load_layer(files):
     return tuple(bf16_matrix(path, shape) for path, shape in zip(files, SHAPE.values(), strict=True))

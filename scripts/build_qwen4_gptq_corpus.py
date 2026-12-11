@@ -1,6 +1,6 @@
-"""Build mixed GPTQ fit and held-out corpora with Basalt token overlap screening."""
 
 import argparse
+import sys
 from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
@@ -9,7 +9,6 @@ from urllib.parse import urlencode
 from urllib.request import urlopen
 
 from tokenizers import Tokenizer
-
 
 SOURCES = [
     ("multi", "wikimedia/wikipedia", f"20231101.{language}", "train")
@@ -22,7 +21,6 @@ SOURCES = [
 ]
 SPAN = 48
 
-
 def load_rows(source):
     domain, dataset, config, split = source
     request = dict(dataset=dataset, config=config, split=split)
@@ -34,10 +32,8 @@ def load_rows(source):
         rows = json.load(response)["rows"]
     return [(f"{dataset}/{config}/{split}/{item['row_idx']}", item["row"]) for item in rows]
 
-
 def turn(role, content):
     return f"<|im_start|>{role}\n{content}<|im_end|>\n"
-
 
 def passages(domain, config, row):
     if domain == "multi":
@@ -60,10 +56,8 @@ def passages(domain, config, row):
         return [(domain, turn("user", row["question"]) + turn("assistant", row["answer"]))]
     return [(domain, turn("system", row["system"]) + row["chat"])]
 
-
 def spans(ids):
     return (tuple(ids[i:i + SPAN]) for i in range(len(ids) - SPAN + 1))
-
 
 def assemble(inputs, tokenizer, seen):
     fit, heldout = [], []
@@ -85,7 +79,6 @@ def assemble(inputs, tokenizer, seen):
                 destination.append({"domain": label, "text": passage, "source": source_id})
     return fit, heldout, rejected
 
-
 def balance(rows, per_domain):
     groups = {}
     for row in rows:
@@ -96,9 +89,12 @@ def balance(rows, per_domain):
             raise ValueError(f"Only {len(group)} distinct calibration passages for {domain}")
     return [group[i] for i in range(per_domain) for group in groups.values()]
 
-
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=(
+            'Build mixed GPTQ fit and held-out corpora with Basalt token overlap screening.'
+        ) if sys.flags.optimize < 2 else None,
+    )
     parser.add_argument("tokenizer", type=Path)
     parser.add_argument("basalt_corpus", type=Path)
     parser.add_argument("output", type=Path)
@@ -119,7 +115,6 @@ def main():
         )
         print(f"{name}: {len(result)} passages, {count} in each domain")
     print(f"Rejected {rejected} passages with a shared {SPAN}-token span")
-
 
 if __name__ == "__main__":
     main()

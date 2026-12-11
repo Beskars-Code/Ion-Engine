@@ -1,15 +1,3 @@
-"""Build a per-layer mixed W2/W3 Qwen4-35B-A3B checkpoint from FP8 + an existing W3-v2 checkpoint.
-
-Manual layer split:
-  uv run --with numpy python scripts/pack_qwen4_mixed_experts.py \
-      <fp8_dir> <w3_dir> Z:/models/qwen4-35b-a3b/ion-w2fast-1m \
-      --w3-layers 0,1,2,3,36,37,38,39 --workers 12
-
-RCO sensitivity-guided budget allocation + analytic activation-weighted W2 fitting:
-  uv run --with numpy python scripts/pack_qwen4_mixed_experts.py \
-      <fp8_dir> <w3_dir> Z:/models/qwen4-35b-a3b/ion-w2rco-1m \
-      --rco-budget-gib 9.25 --weighted --workers 12
-"""
 import argparse
 import ctypes
 import hashlib
@@ -45,8 +33,6 @@ W2_FORMAT = "ION_W2_E2M1_G64"
 W3_FORMAT = "ION_W3_E2M1_G64_V2"
 MIXED_SHARD = "ion-w2-w3-mixed-experts.safetensors"
 
-# Default Qwen4-35B-A3B RCO sensitivity profile derived from ISTA-DASLab GSQ-RCO IQ3_XXS
-# (effective bits per weight assigned by Riemannian Constrained Optimization per projection).
 IQ_BPW = {
     "IQ1_S": 1.5625,
     "IQ1_M": 1.75,
@@ -72,7 +58,6 @@ W2_BASE_LAYER_BYTES = EXPERTS * (2 * INTERMEDIATE * 544 + HIDDEN * 136)
 DELTA_GU_BYTES = EXPERTS * 2 * INTERMEDIATE * (800 - 544)
 DELTA_DN_BYTES = EXPERTS * HIDDEN * (200 - 136)
 
-
 def load_rco_profile(ref_path):
     if ref_path is None:
         return list(DEFAULT_QWEN4_RCO_PROFILE)
@@ -84,14 +69,7 @@ def load_rco_profile(ref_path):
     lf = cfg["ion_routed_experts"]["layer_formats"]
     return [(entry["gate_up"], entry["down"]) for entry in lf]
 
-
 def allocate_rco_layers(budget_gib, ref_path=None):
-    """Allocate W3 upgrades across all 40x2 projections by RCO target bpw and value-per-byte.
-
-    Upgrading `down` costs 32 MiB (+0.031 GiB) vs 64 MiB (+0.063 GiB) for `gate_up`.
-    Using squared excess target bits `(bpw - 2.125)^2` with a mild depth tie-breaker
-    matches RCO sensitivity while prioritizing higher-impact late/deep layers.
-    """
     profile = load_rco_profile(ref_path)
     if len(profile) != LAYERS:
         raise ValueError(f"Expected {LAYERS} RCO profile layers, got {len(profile)}")
@@ -105,10 +83,6 @@ def allocate_rco_layers(budget_gib, ref_path=None):
     for l, (gu_t, dn_t) in enumerate(profile):
         gu_bpw = IQ_BPW.get(gu_t, 2.5)
         dn_bpw = IQ_BPW.get(dn_t, 2.5)
-        # Depth factor (1.0 .. 1.35) breaks ties toward sensitive deeper/output layers.
-        # `gate_up` has 2x parameters and 2x upgrade byte cost vs `down`, so per-byte
-        # gain is directly proportional to per-weight squared excess bpw (N cancels out).
-        # Give `down` a mild 1.05x tie-break since it writes straight to the residual stream.
         depth_w = 1.0 + 0.35 * (l / max(LAYERS - 1, 1))
         gu_gain_per_byte = max(0.0, gu_bpw - 2.125) ** 2 * depth_w
         dn_gain_per_byte = max(0.0, dn_bpw - 2.125) ** 2 * depth_w * 1.05
@@ -123,9 +97,7 @@ def allocate_rco_layers(budget_gib, ref_path=None):
             used += cost
     return layer_formats, profile
 
-
 def load_layer_hc_channel_weights(w3_dir):
-    """Extract analytic per-input-channel importance h[k] = mean_b((1 + hc_norm[b, k])^2) for gate_up."""
     idx = json.loads((w3_dir / INDEX).read_bytes())["weight_map"]
     files = {}
     out = {}
@@ -158,7 +130,6 @@ def load_layer_hc_channel_weights(w3_dir):
             f.close()
     return out
 
-
 def pack_w2_fragments(codes, metadata):
     rows, width = codes.shape
     tiles = codes.reshape(rows // 16, 16, width // 64, 64).transpose(0, 2, 1, 3)
@@ -173,7 +144,6 @@ def pack_w2_fragments(codes, metadata):
     packed = np.stack([p0, p1], axis=1).astype("<u4", copy=False).tobytes()
     flags = metadata.reshape(rows // 16, 16, width // 64).transpose(0, 2, 1).tobytes()
     return packed + flags
-
 
 class W2Encoder:
     def __init__(self, library, workers=1):
@@ -208,14 +178,12 @@ class W2Encoder:
             raise ValueError(f"Unexpected W2 projection size: {len(encoded)}")
         return encoded
 
-
 def init_worker(fp8_dir, library, hc_weights, weighted, workers):
     global worker_fp8, worker_enc, worker_hc, worker_weighted
     worker_fp8 = Fp8Source(fp8_dir)
     worker_enc = W2Encoder(library, workers)
     worker_hc = hc_weights
     worker_weighted = weighted
-
 
 def encode_w2_expert(item):
     layer, expert, parts = item
@@ -232,7 +200,6 @@ def encode_w2_expert(item):
         down_w = worker_fp8.projection(layer, expert, "down")
         dn_h = None
         if worker_weighted:
-            # Analytic channel importance for down_proj: E[(SiLU(gate_c) * up_c)^2] ~ ||gate_c|| * ||up_c||.
             g_norm = np.linalg.norm(gate_w, axis=1)
             u_norm = np.linalg.norm(up_w, axis=1)
             raw_h = g_norm * u_norm
@@ -240,7 +207,6 @@ def encode_w2_expert(item):
             dn_h = np.clip(raw_h / med, 0.25, 4.0).astype(np.float32) if med > 0.0 else None
         out["down"] = worker_enc.encode(down_w, dn_h)
     return layer, expert, out
-
 
 class W3BankReader:
     def __init__(self, w3_dir):
@@ -265,7 +231,6 @@ class W3BankReader:
         for f, _, _, mm in self.files.values():
             mm.close()
             f.close()
-
 
 def convert(
     fp8_dir,
@@ -419,7 +384,6 @@ def convert(
         stage.rename(dest_dir)
     print(f"Saved mixed checkpoint to {dest_dir}", flush=True)
 
-
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("fp8", type=Path)
@@ -458,7 +422,6 @@ def main():
         rco_ref=a.rco_reference,
         weighted=a.weighted,
     )
-
 
 if __name__ == "__main__":
     main()

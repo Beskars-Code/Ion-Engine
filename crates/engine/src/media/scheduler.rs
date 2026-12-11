@@ -1,9 +1,3 @@
-//! Flow-matching noise scheduler seam (`FlowMatchEulerScheduler`).
-//!
-//! Covers both `Qwen-Image-2.1` (exponential dynamic shift based on latent
-//! sequence length, `shift_terminal = 0.02`) and `MiniMax-H3` (fixed shift
-//! schedules: `video = 12.0`, `audio = 3.0`).
-
 use ion_hal::Stream;
 use ion_kernels::KernelOps;
 use ion_kernels::ops::{MediaStep, MediaStepArgs};
@@ -12,7 +6,6 @@ use serde::{Deserialize, Serialize};
 use crate::error::Result;
 use crate::media::streaming::GpuBuffer;
 
-/// Configuration for a rectified-flow discrete Euler schedule.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FlowMatchConfig {
     pub num_train_timesteps: u32,
@@ -26,7 +19,6 @@ pub struct FlowMatchConfig {
 }
 
 impl FlowMatchConfig {
-    /// Matches `Qwen/Qwen-Image-2.1/scheduler/scheduler_config.json`.
     pub fn qwen_image_21() -> Self {
         Self {
             num_train_timesteps: 1000,
@@ -40,7 +32,6 @@ impl FlowMatchConfig {
         }
     }
 
-    /// Matches `MiniMaxAI/MiniMax-H3` fixed shift schedules (`12.0` video, `3.0` audio).
     pub fn fixed_shift(shift: f32) -> Self {
         Self {
             num_train_timesteps: 1000,
@@ -54,7 +45,6 @@ impl FlowMatchConfig {
         }
     }
 
-    /// Matches `black-forest-labs/FLUX.2-klein` `FlowMatchEulerDiscreteScheduler`.
     pub fn flux2_klein() -> Self {
         Self {
             num_train_timesteps: 1000,
@@ -69,7 +59,6 @@ impl FlowMatchConfig {
     }
 }
 
-/// Computed denoising trajectory: `steps + 1` sigmas ending at `0.0`.
 #[derive(Clone, Debug)]
 pub struct SigmaSchedule {
     pub sigmas: Vec<f32>,
@@ -86,7 +75,6 @@ impl SigmaSchedule {
     }
 }
 
-/// Extension seam for noise schedulers (FlowMatch Euler, DPM-Solver++, UniPC, ...).
 pub trait NoiseScheduler: Send + Sync {
     fn build_schedule(&self, steps: usize, seq_len: usize) -> SigmaSchedule;
     fn step_host(&self, sample: &mut [f32], model_output: &[f32], dt: f32);
@@ -106,8 +94,6 @@ impl FlowMatchEulerScheduler {
         let max_len = self.config.max_image_seq_len as f32;
         let m = (self.config.max_shift - self.config.base_shift) / (max_len - base_len);
         let b = self.config.base_shift - m * base_len;
-        // Cap mu at `max_shift * 1.35` (~1.215, e^mu = 3.37) so 2K/4K schedules keep
-        // sufficient low-noise detail steps (`sigma < 0.4`) for fine anatomy.
         (seq_len as f32 * m + b).clamp(self.config.base_shift, self.config.max_shift * 1.35)
     }
 
@@ -121,9 +107,6 @@ impl FlowMatchEulerScheduler {
         (s * raw_sigma) / (1.0 + (s - 1.0) * raw_sigma)
     }
 
-    /// Builds a partial rectified-flow refinement schedule descending smoothly from
-    /// `start_sigma` (e.g. `0.52` for coarse-to-4K refinement) to `0.0` in `steps` steps,
-    /// preserving the exact shifted curvature of [`Self::build_schedule`].
     pub fn build_refinement_schedule(
         &self,
         steps: usize,
@@ -156,8 +139,6 @@ impl FlowMatchEulerScheduler {
         SigmaSchedule { sigmas, timesteps }
     }
 
-    /// Builds the official `FLUX.2-klein` empirical-mu exponential time-shift schedule
-    /// (`compute_empirical_mu(seq_len, steps)` + `e^mu / (e^mu + (1/t - 1))`).
     pub fn build_flux2_schedule(&self, steps: usize, seq_len: usize) -> SigmaSchedule {
         let n = steps.max(1);
         let mu = flux2_empirical_mu(seq_len, n);
@@ -182,11 +163,6 @@ impl FlowMatchEulerScheduler {
         SigmaSchedule { sigmas, timesteps }
     }
 
-    /// Variable-step 2nd-order multistep rectified-flow update (`AB2` / FlowMatch-2M).
-    ///
-    /// Integrates the linear velocity interpolant through `(prev_dt, prev_v)` and `v`
-    /// with zero extra model evaluations; falls back to 1st-order Euler when `prev` is
-    /// absent or on the final terminal step (`sigma_next == 0`) to prevent overshoot.
     pub fn step_2m_host(
         &self,
         sample: &mut [f32],
@@ -246,7 +222,6 @@ impl NoiseScheduler for FlowMatchEulerScheduler {
     }
 }
 
-/// Matches Diffusers `FlowMatchEulerDiscreteScheduler._stretch_shift_to_terminal`.
 fn stretch_to_terminal(sigmas: &mut [f32], terminal: f32) {
     let Some(&last) = sigmas.last() else {
         return;
@@ -261,7 +236,6 @@ fn stretch_to_terminal(sigmas: &mut [f32], terminal: f32) {
     }
 }
 
-/// Official `FLUX.2-klein` empirical shift schedule (`compute_empirical_mu` in Diffusers).
 pub fn flux2_empirical_mu(image_seq_len: usize, num_steps: usize) -> f32 {
     const A1: f64 = 8.73809524e-5;
     const B1: f64 = 1.89833333;
@@ -278,11 +252,6 @@ pub fn flux2_empirical_mu(image_seq_len: usize, num_steps: usize) -> f32 {
     (a * (num_steps as f64) + b) as f32
 }
 
-/// Resolution-aware logit-normal schedule for `Ideogram-4.6-dev` (`V4_6_TURBO_12`:
-/// `mu = 1.25, std = 2.25, alpha = 0.25`).
-///
-/// Returns `steps + 1` time points advancing monotonically from `t_min` (pure noise, near 0)
-/// to `t_max` (clean image, near 1), matching `LogitNormalSchedule` in `ideogram4/scheduler.py`.
 pub fn build_ideogram46_schedule(
     steps: usize,
     height: usize,
@@ -307,7 +276,6 @@ pub fn build_ideogram46_schedule(
         } else {
             let z = acklam_ndtri(u);
             let y = mean + std64 * z;
-            // `1 - sigmoid(y) = 1 / (1 + exp(y))`
             if y >= 0.0 {
                 let ey = (-y).exp();
                 ey / (1.0 + ey)
@@ -318,8 +286,6 @@ pub fn build_ideogram46_schedule(
         t_val.clamp(t_min, t_max) as f32
     };
 
-    // Official loop iterates `i` from `n - 1` down to `0` stepping from `u_{i+1}` to `u_i`,
-    // so chronological times are `eval(u_n), eval(u_{n-1}), ..., eval(u_0)`.
     let mut times = Vec::with_capacity(n + 1);
     for k in 0..=n {
         let u = ((n - k) as f64) / (n as f64);
@@ -328,8 +294,6 @@ pub fn build_ideogram46_schedule(
     times
 }
 
-/// Inverse standard normal CDF (`torch.special.ndtri`), Acklam rational approximation
-/// with max relative error `< 1.15e-9` across `(0, 1)`.
 #[allow(clippy::excessive_precision)]
 fn acklam_ndtri(p: f64) -> f64 {
     const A: [f64; 6] = [
@@ -380,9 +344,6 @@ fn acklam_ndtri(p: f64) -> f64 {
     }
 }
 
-/// Official norm-rescaled True CFG across latent channels per token:
-/// `comb = v_neg + guidance * (v_pos - v_neg)`, then `comb * (norm(v_pos) / norm(comb))`.
-/// Prevents CFG velocity blow-up on high-frequency anatomy borders (toes, fingers, hair).
 pub fn blend_true_cfg(v_pos: &[f32], v_neg: &[f32], guidance: f32, channels: usize) -> Vec<f32> {
     let mut out = vec![0f32; v_pos.len()];
     let c = channels.max(1);

@@ -20,8 +20,10 @@ struct Args {
     max_tokens: usize,
     #[arg(long, default_value_t = 512)]
     max_passage_tokens: usize,
-    /// Optional output path to save `[hidden]` FP32 `final_norm` channel RMS for `lm_head` quantization.
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "Optional output path to save `[hidden]` FP32 `final_norm` channel RMS for `lm_head` quantization"
+    )]
     lm_head_rms: Option<PathBuf>,
 }
 
@@ -44,7 +46,6 @@ fn main() -> Result<()> {
     let FfnSpec::Moe { active_experts, .. } = config.layers[0].ffn;
     let topk = active_experts as usize;
 
-    // Tokenize passages into balanced chunks up to `max_tokens`.
     let mut chunks: Vec<Vec<u32>> = Vec::new();
     let mut total_tokens = 0usize;
     let mut domain_counts: std::collections::BTreeMap<String, usize> =
@@ -91,12 +92,6 @@ fn main() -> Result<()> {
     })?;
     let mut runtime = Qwen4Runtime::new(model, &plan, plan_ctx)?;
 
-    // Layer-major binary layout:
-    //   [32-byte header]
-    //   For each layer l in 0..num_layers:
-    //     x_norm[total_tokens, hidden]       (BF16 u16)
-    //     topk_ids[total_tokens, topk]       (u32)
-    //     topk_weights[total_tokens, topk]   (f32)
     let x_layer_bytes = (total_tokens * hidden * 2) as u64;
     let ids_layer_bytes = (total_tokens * topk * 4) as u64;
     let w_layer_bytes = (total_tokens * topk * 4) as u64;

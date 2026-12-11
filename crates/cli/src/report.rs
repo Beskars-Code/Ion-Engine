@@ -1,10 +1,7 @@
-//! Human-readable output shared by commands.
-
 use ion_engine::{ExecutionPlan, KvResidency};
 
 use crate::session::Session;
 
-/// Bytes in the largest binary unit that keeps the number readable.
 pub fn size(bytes: u64) -> String {
     const MIB: u64 = 1 << 20;
     const GIB: u64 = 1 << 30;

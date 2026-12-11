@@ -1,6 +1,6 @@
-"""Repack selected or all Qwen4 routed layers with byte-compatible GPTQ banks."""
 
 import argparse
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from functools import partial
@@ -20,7 +20,6 @@ from pack_qwen4_w3_experts import EXPERTS, HIDDEN, LAYERS, build_encoder
 from qwen4_gptq.quantize import Capture, Encoder, energy, gram
 from qwen4_gptq.teacher import Teacher, load_layer
 from qwen4_gptq.v3 import Checkpoint
-
 
 def encode_layer(layer, files, checkpoint, captures, args, encoder, pool, output):
     start = perf_counter()
@@ -70,7 +69,6 @@ def encode_layer(layer, files, checkpoint, captures, args, encoder, pool, output
     print(json.dumps(stats), flush=True)
     return stats
 
-
 def repack(args):
     start = perf_counter()
     source = Checkpoint(args.model.resolve())
@@ -106,9 +104,12 @@ def repack(args):
     for pack in layers.values():
         pack.unlink()
 
-
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=(
+            'Repack selected or all Qwen4 routed layers with byte-compatible GPTQ banks.'
+        ) if sys.flags.optimize < 2 else None,
+    )
     parser.add_argument("model", type=Path)
     parser.add_argument("fit", type=Path)
     parser.add_argument("heldout", type=Path)
@@ -127,7 +128,6 @@ def main():
     if not 0 < args.damping < float("inf") or not 0 < args.prior_rows < float("inf"):
         parser.error("damping and prior rows must be positive and finite")
     repack(args)
-
 
 if __name__ == "__main__":
     main()

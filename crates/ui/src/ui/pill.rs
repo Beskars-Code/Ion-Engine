@@ -1,5 +1,3 @@
-//! Status pills: a dot and a word, so state never rides on color alone.
-
 use gpui::{Div, ParentElement, Rgba, SharedString, Styled, div, px};
 
 use crate::theme;
@@ -7,7 +5,6 @@ use crate::theme;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tone {
     Neutral,
-    /// Work in progress.
     Info,
     Ok,
     Warn,

@@ -1,13 +1,9 @@
-//! LoRA adapter metadata and tensor indexing for runtime low-rank deltas
-//! (including 4-step Turbo LoRAs on quantized FP8/NVFP4 DiT weights).
-
 use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::error::{ModelError, Result};
 use crate::hf::{Dtype, SafetensorsFile, TensorInfo};
 
-/// One low-rank adapter pair `delta = (alpha / rank) * (lora_B @ lora_A)`.
 #[derive(Clone, Debug)]
 pub struct LoraLayer {
     pub target_prefix: String,
@@ -20,16 +16,12 @@ pub struct LoraLayer {
     pub dtype: Dtype,
 }
 
-/// Strategy for translating Diffusers/ComfyUI LoRA keys to a model's weight keys
-/// (for example split `gate_layer`/`proj` targeting fused `gate_up`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoraTargetMapping {
     Identity,
-    /// Strips leading `transformer.` / `diffusion_model.` prefixes.
     StripModelPrefix,
 }
 
-/// Memory-mapped LoRA safetensors file with indexed target layers.
 pub struct LoraAdapter {
     file: SafetensorsFile,
     layers: BTreeMap<String, LoraLayer>,

@@ -1,4 +1,3 @@
-"""Read and replace v3 expert banks at their original byte offsets."""
 
 from dataclasses import dataclass
 import json
@@ -13,7 +12,6 @@ from pack_qwen4_mixed_experts import pack_w2_fragments
 from pack_qwen4_w3_experts import E4M3, EXPERTS, HIDDEN, INTERMEDIATE, SOURCE_PREFIX, pack_fragments
 from pack_qwen4_w3_v3_layers import DOWN_SEED, INPUT_SEED, splitmix64
 
-
 SHARD = "ion-w2-w3-neuron-split-v3-experts.safetensors"
 PREFIX = SOURCE_PREFIX + "{}.mlp.experts."
 LEVELS = {
@@ -21,10 +19,8 @@ LEVELS = {
     3: np.array([[0.5, 1.5, 3, 6], [0.5, 4, 2, 6]], np.float32),
 }
 
-
 def bf16(words):
     return (words.astype(np.uint32) << 16).view(np.float32)
-
 
 def rotation_signs(width, seed):
     return np.array([
@@ -32,13 +28,10 @@ def rotation_signs(width, seed):
         for i in range(width)
     ], dtype=np.float32)
 
-
 SIGNS = {2048: rotation_signs(2048, INPUT_SEED), 64: rotation_signs(64, DOWN_SEED)}
-
 
 def bank_bytes(split):
     return 278528 + 16384 * int(split)
-
 
 def unpack_fragment(blob, rows, cols, bits, bank_scale):
     plane_bytes = bits * rows * cols // 8
@@ -55,7 +48,6 @@ def unpack_fragment(blob, rows, cols, bits, bank_scale):
     factor = E4M3[flags & 127] * bank_scale
     values = np.where(codes >> (bits - 1), -magnitude, magnitude) * factor[..., None]
     return values.reshape(rows // 16, cols // 64, 16, 64).transpose(0, 2, 1, 3).reshape(rows, cols)
-
 
 def unpack_bank(blob, split, scale, down):
     split = int(split)
@@ -74,7 +66,6 @@ def unpack_bank(blob, split, scale, down):
         parts.append(unpack_fragment(blob[w3_bytes:], *dims, 2, scale))
     return np.concatenate(parts, axis=axis)
 
-
 def pack_bank(codes, flags, split, down):
     pivot = split * 64
     if down:
@@ -86,7 +77,6 @@ def pack_bank(codes, flags, split, down):
     first = pack_fragments(w3, f3) if w3.size else b""
     second = pack_w2_fragments(w2, f2) if w2.size else b""
     return first + second
-
 
 @dataclass(frozen=True)
 class LayerBanks:
@@ -101,7 +91,6 @@ class LayerBanks:
         sizes = [bank_bytes(s) for s in self.splits[i]]
         return (self.gate_up[gate:gate + sizes[0]], self.gate_up[up:up + sizes[1]],
                 self.down[down:down + sizes[2]])
-
 
 class Checkpoint:
     def __init__(self, root):
