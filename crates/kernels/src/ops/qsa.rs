@@ -200,6 +200,12 @@ pub struct QsaIndexCompressedArgs {
     pub long_prefill: bool,
 }
 
+pub struct QsaColdCacheArgs {
+    pub tags: DevicePtr,
+    pub blocks: DevicePtr,
+    pub mask: u32,
+}
+
 pub struct QsaStageKvArgs {
     pub src_k: DevicePtr,
     pub src_v: DevicePtr,
@@ -210,6 +216,7 @@ pub struct QsaStageKvArgs {
     pub cold_src_k_scales: Option<DevicePtr>,
     pub cold_src_v_scales: Option<DevicePtr>,
     pub hot_vram_tokens: u32,
+    pub cold_cache: Option<QsaColdCacheArgs>,
     pub dst_k: DevicePtr,
     pub dst_v: DevicePtr,
     pub dst_k_scales: Option<DevicePtr>,
@@ -1611,6 +1618,10 @@ impl KernelOps {
             args.cold_src_v_scales.map_or(0u64, |p| p.0),
             args.hot_vram_tokens,
         );
+        let (mut cache_tags, mut cache_blocks, mut cache_mask) =
+            args.cold_cache.map_or((0, 0, 0), |cache| {
+                (cache.tags.0, cache.blocks.0, cache.mask)
+            });
         let mut gather_params = [
             (&raw mut src_k).cast::<c_void>(),
             (&raw mut src_v).cast::<c_void>(),
@@ -1635,6 +1646,9 @@ impl KernelOps {
             (&raw mut cold_sks).cast::<c_void>(),
             (&raw mut cold_svs).cast::<c_void>(),
             (&raw mut hot_vram_tokens).cast::<c_void>(),
+            (&raw mut cache_tags).cast::<c_void>(),
+            (&raw mut cache_blocks).cast::<c_void>(),
+            (&raw mut cache_mask).cast::<c_void>(),
         ];
         let gather_cfg = LaunchConfig {
             grid: [args.max_unique_blocks.div_ceil(4).clamp(1, 512), 1, 1],

@@ -548,6 +548,7 @@ impl Qwen4Runtime {
             cache.sync_all()?;
         }
         self.decode_inputs.in_flight = false;
+        self.scratch.invalidate_qsa_cold_cache();
         self.slots[0].reset(&self.stream)?;
         let default_blocks: Vec<u32> = (0..self.pages_per_seq).map(|b| b as u32).collect();
         self.slots[0].set_kv_blocks(
@@ -571,6 +572,7 @@ impl Qwen4Runtime {
             needed: (self.slot_map.len() + 1) as u64,
             available: self.slots.len() as u64,
         })?;
+        self.scratch.invalidate_qsa_cold_cache();
         self.slots[slot].reset(&self.stream)?;
         let start = slot * self.pages_per_seq;
         let default_blocks: Vec<u32> = (start..start + self.pages_per_seq)
@@ -592,6 +594,7 @@ impl Qwen4Runtime {
             return Err(EngineError::InvalidSequence(id.0));
         };
         let raw: Vec<u32> = blocks.iter().map(|b| b.0).collect();
+        self.scratch.invalidate_qsa_cold_cache();
         self.slots[slot].set_kv_blocks(
             &raw,
             self.kv_pool.total_blocks(),
@@ -606,6 +609,7 @@ impl Qwen4Runtime {
         dst: KvBlockId,
         rem_tokens: usize,
     ) -> Result<()> {
+        self.scratch.invalidate_qsa_cold_cache();
         self.kv_pool
             .copy_page_prefix(src.0 as usize, dst.0 as usize, rem_tokens, &self.stream)
     }
@@ -661,6 +665,7 @@ impl Qwen4Runtime {
                 available: self.snapshots.len() as u64,
             });
         }
+        self.scratch.invalidate_qsa_cold_cache();
         self.snapshots[s_idx].restore_into(&mut self.slots[slot], prefix_len, &self.stream)?;
         if let (Some(df), Some(context)) = (&self.dflash, &self.snapshots[s_idx].draft_context) {
             df.model.restore_context(slot, context, &self.stream)?;

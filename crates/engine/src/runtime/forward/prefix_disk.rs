@@ -88,11 +88,12 @@ impl PrefixSnapshotStorage for Qwen4Runtime {
         tokens: &[u32],
         input: &mut dyn Read,
     ) -> Result<()> {
-        let snapshot = self.disk_snapshot(hit)?;
         if tokens.len() != hit.tokens || tokens.iter().any(|&token| token >= self.config.vocab_size)
         {
             return Err(EngineError::InvalidPrefixSnapshot);
         }
+        self.scratch.invalidate_qsa_cold_cache();
+        let snapshot = self.disk_snapshot(hit)?;
         self.transfer_snapshot(snapshot, hit, |region, buffer| {
             input.read_exact(buffer)?;
             region.write_from_host(buffer)?;

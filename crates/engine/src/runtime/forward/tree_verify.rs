@@ -188,6 +188,10 @@ impl Qwen4Runtime {
             }
         }
 
+        let all_hot = self.slots[slot].all_kv_hot(base_pos);
+        if !all_hot && let Some(stage) = &mut self.scratch.qsa_kv_stage {
+            stage.prepare_cold_cache(&self.stream)?;
+        }
         let df = self.dflash.as_ref().expect("DFlash2 attached");
         let ple_split = if let Some(ple) = &df.tree_ple {
             unsafe {
@@ -209,7 +213,6 @@ impl Qwen4Runtime {
         } else {
             self.tree_ple_split()
         };
-        let all_hot = self.slots[slot].all_kv_hot(base_pos);
         let tail_key = self.tree_tail_key(ple_split, greedy, all_hot, sampling);
         let capture = slot == 0 && self.graphs.verify_tree_warmed;
         let tree = if let Some(split_at) = ple_split {
@@ -385,6 +388,9 @@ impl Qwen4Runtime {
 
         let ple_split = self.tree_ple_split();
         let all_hot = self.slots[slot].all_kv_hot(base_pos);
+        if !all_hot && let Some(stage) = &mut self.scratch.qsa_kv_stage {
+            stage.prepare_cold_cache(&self.stream)?;
+        }
         let tail_key = self.tree_tail_key(ple_split, greedy, all_hot, sampling);
         let full_tree_graph = slot == 0 && n == MAX_TREE_NODES;
         let capture = full_tree_graph && self.graphs.verify_tree_warmed;
@@ -1122,6 +1128,7 @@ impl Qwen4Runtime {
                                     cold_src_k_scales: cold_ks,
                                     cold_src_v_scales: cold_vs,
                                     hot_vram_tokens,
+                                    cold_cache: stage.cold_cache_for_layer(layer_idx),
                                     dst_k: stage.k.device_ptr(),
                                     dst_v: stage.v.device_ptr(),
                                     dst_k_scales: stage.k_scales.as_ref().map(Region::device_ptr),

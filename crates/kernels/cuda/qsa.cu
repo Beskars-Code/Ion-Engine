@@ -1542,6 +1542,29 @@ __device__ __forceinline__ uint32_t qsa_block_start(
     return (stage_orig_blocks ? stage_orig_blocks->blocks()[block] : block) * block_size;
 }
 
+struct QsaNvfp4ColdBlock {
+    uint4 k[64];
+    uint4 v[64];
+    uint4 k_scale[8];
+    uint4 v_scale[8];
+};
+
+static_assert(sizeof(QsaNvfp4ColdBlock) == 2304);
+
+template <uint32_t Vectors>
+__device__ __forceinline__ void qsa_copy_cold_plane(
+    const uint8_t* source, uint8_t* dest, uint4 (&cache)[Vectors], uint32_t lane, bool hit
+) {
+    const auto* src = reinterpret_cast<const uint4*>(source);
+    auto* dst = reinterpret_cast<uint4*>(dest);
+    #pragma unroll
+    for (uint32_t i = lane; i < Vectors; i += 32u) {
+        uint4 value = hit ? __ldcg(cache + i) : src[i];
+        dst[i] = value;
+        if (!hit) cache[i] = value;
+    }
+}
+
 extern "C" __global__ void ion_qsa_gather_sparse_kv(
     const void* src_k,
     const void* src_v,
@@ -1565,7 +1588,10 @@ extern "C" __global__ void ion_qsa_gather_sparse_kv(
     const void* cold_src_v,
     const void* cold_src_k_scales,
     const void* cold_src_v_scales,
-    uint32_t hot_vram_tokens
+    uint32_t hot_vram_tokens,
+    uint32_t* cache_tags,
+    QsaNvfp4ColdBlock* cache_blocks,
+    uint32_t cache_mask
 ) {
     const bool direct_hot = prefix_only && cold_src_k != nullptr;
     if (blockIdx.x == 0u && threadIdx.x == 0u) {
@@ -1602,6 +1628,8 @@ extern "C" __global__ void ion_qsa_gather_sparse_kv(
     uint32_t kv_u4 = kv_row_bytes >> 4;
     uint32_t sc_u4 = scale_row_bytes >> 4;
     const bool in_one_page = (64u % block_size) == 0u;
+    const bool cache_cold = cache_tags && direct_hot && block_size == 4u && kv_row_bytes == 256u
+        && scale_row_bytes == 32u && csks && csvs;
 
     for (uint32_t u = g_warp; u < num_unique; u += total_warps) {
         uint32_t orig_blk = unique_blocks[u];
@@ -1624,6 +1652,43 @@ extern "C" __global__ void ion_qsa_gather_sparse_kv(
             uint32_t dst_phys = dst_base + j;
             uint64_t src_off = static_cast<uint64_t>(src_phys) * kv_row_bytes;
             uint64_t dst_off = static_cast<uint64_t>(dst_phys) * kv_row_bytes;
+            if (cache_cold && cold && valid == 4u && (src_phys & 3u) == 0u) {
+                constexpr uint32_t busy = 0xFFFFFFFFu;
+                const uint32_t key = src_phys / 4u + 1u;
+                const uint32_t slot = (key ^ (key >> 11u)) & cache_mask;
+                uint32_t* tag = cache_tags + slot;
+                uint32_t prior = busy;
+                if (lane == 0u) {
+                    uint32_t current;
+                    asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];"
+                                 : "=r"(current) : "l"(tag) : "memory");
+                    if (current != busy) {
+                        uint32_t observed;
+                        asm volatile("atom.acquire.gpu.global.cas.b32 %0, [%1], %2, %3;"
+                                     : "=r"(observed) : "l"(tag), "r"(current), "r"(busy)
+                                     : "memory");
+                        if (observed == current) prior = observed;
+                    }
+                }
+                prior = __shfl_sync(0xFFFFFFFFu, prior, 0);
+                if (prior != busy) {
+                    __syncwarp();
+                    const bool hit = prior == key;
+                    auto& block = cache_blocks[slot];
+                    const uint64_t src_scale = static_cast<uint64_t>(src_phys) * 32u;
+                    const uint64_t dst_scale = static_cast<uint64_t>(dst_phys) * 32u;
+                    qsa_copy_cold_plane(bk + src_off, dk + dst_off, block.k, lane, hit);
+                    qsa_copy_cold_plane(bv + src_off, dv + dst_off, block.v, lane, hit);
+                    qsa_copy_cold_plane(bks + src_scale, dks + dst_scale, block.k_scale, lane, hit);
+                    qsa_copy_cold_plane(bvs + src_scale, dvs + dst_scale, block.v_scale, lane, hit);
+                    __syncwarp();
+                    if (lane == 0u) {
+                        asm volatile("st.release.gpu.global.u32 [%0], %1;"
+                                     :: "l"(tag), "r"(key) : "memory");
+                    }
+                    continue;
+                }
+            }
             if (vec_kv) {
                 const uint4* sk4 = reinterpret_cast<const uint4*>(bk + src_off);
                 const uint4* sv4 = reinterpret_cast<const uint4*>(bv + src_off);

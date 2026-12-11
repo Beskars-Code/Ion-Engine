@@ -626,6 +626,7 @@ impl Qwen4Runtime {
                                     cold_src_k_scales: cold_ks,
                                     cold_src_v_scales: cold_vs,
                                     hot_vram_tokens,
+                                    cold_cache: None,
                                     dst_k: stage.k.device_ptr(),
                                     dst_v: stage.v.device_ptr(),
                                     dst_k_scales: stage.k_scales.as_ref().map(Region::device_ptr),

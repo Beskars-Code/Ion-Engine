@@ -1,4 +1,5 @@
-use ion_hal::{DiscreteVramArena, MemoryBackend, Region};
+use ion_hal::{DiscreteVramArena, MemoryBackend, Region, Stream};
+use ion_kernels::ops::QsaColdCacheArgs;
 use ion_model::{FfnSpec, MixerSpec, ModelConfig};
 
 use crate::error::Result;
@@ -9,9 +10,32 @@ pub const QSA_DECODE_SPLITS: usize = 16;
 pub const QSA_INDEX_CHUNK: usize = 32;
 pub const QSA_STAGE_ROWS: usize = 16;
 pub const LM_ARGMAX_BLOCKS: usize = 128;
+const QSA_COLD_CACHE_SLOTS: usize = 2048;
+const QSA_COLD_BLOCK_BYTES: usize = 4 * 2 * (256 + 32);
+
+struct QsaColdCache {
+    tags: Region,
+    blocks: Region,
+}
+
+impl QsaColdCache {
+    fn new(layers: usize) -> Result<Self> {
+        let slots = layers * QSA_COLD_CACHE_SLOTS;
+        let tag_bytes = slots * size_of::<u32>();
+        let block_bytes = slots * QSA_COLD_BLOCK_BYTES;
+        let mut arena = DiscreteVramArena::new(tag_bytes + block_bytes)?;
+        Ok(Self {
+            tags: arena.reserve(tag_bytes, ALIGN)?,
+            blocks: arena.reserve(block_bytes, ALIGN)?,
+        })
+    }
+}
 
 pub struct QsaKvStage {
     arena: DiscreteVramArena,
+    cold_cache_layers: Vec<Option<usize>>,
+    cold_cache: Option<QsaColdCache>,
+    cold_cache_dirty: bool,
     pub k: Region,
     pub v: Region,
     pub k_scales: Option<Region>,
@@ -123,8 +147,32 @@ impl QsaKvStage {
         let unique_blocks = take(block_map_bytes)?;
         let sel_blocks = take(blk_bytes)?;
         let stage_count = take(4)?;
+        let mut cache_layers = 0;
+        let cold_cache_layers = config
+            .layers
+            .iter()
+            .map(|layer| {
+                let MixerSpec::SparseAttention {
+                    kv_heads: 2,
+                    head_dim: 256,
+                    indexer,
+                    ..
+                } = &layer.mixer
+                else {
+                    return None;
+                };
+                (kv_precision == KvPrecision::Nvfp4 && indexer.block_tokens == 4).then(|| {
+                    let index = cache_layers;
+                    cache_layers += 1;
+                    index
+                })
+            })
+            .collect();
         Ok(Some(Self {
             arena,
+            cold_cache_layers,
+            cold_cache: None,
+            cold_cache_dirty: true,
             k,
             v,
             k_scales,
@@ -141,6 +189,43 @@ impl QsaKvStage {
 
     pub fn used_bytes(&self) -> usize {
         self.arena.used_bytes()
+            + self
+                .cold_cache
+                .as_ref()
+                .map_or(0, |cache| cache.tags.bytes() + cache.blocks.bytes())
+    }
+
+    pub fn prepare_cold_cache(&mut self, stream: &Stream) -> Result<()> {
+        if !self.cold_cache_dirty {
+            return Ok(());
+        }
+        if self.cold_cache.is_none() {
+            let layers = self.cold_cache_layers.iter().flatten().count();
+            if layers > 0 {
+                self.cold_cache = QsaColdCache::new(layers).ok();
+                if self.cold_cache.is_none() {
+                    self.cold_cache_layers.clear();
+                }
+            }
+        }
+        if let Some(cache) = &self.cold_cache {
+            cache.tags.zero_async(stream)?;
+        }
+        self.cold_cache_dirty = false;
+        Ok(())
+    }
+
+    pub fn cold_cache_for_layer(&self, layer: usize) -> Option<QsaColdCacheArgs> {
+        let cache = self.cold_cache.as_ref()?;
+        let slots = self.cold_cache_layers[layer]? * QSA_COLD_CACHE_SLOTS;
+        Some(QsaColdCacheArgs {
+            tags: cache.tags.device_ptr().offset(slots * size_of::<u32>()),
+            blocks: cache
+                .blocks
+                .device_ptr()
+                .offset(slots * QSA_COLD_BLOCK_BYTES),
+            mask: QSA_COLD_CACHE_SLOTS as u32 - 1,
+        })
     }
 }
 
@@ -534,5 +619,11 @@ impl ForwardScratch {
 
     pub fn used_bytes(&self) -> usize {
         self.arena.used_bytes() + self.qsa_kv_stage.as_ref().map_or(0, QsaKvStage::used_bytes)
+    }
+
+    pub fn invalidate_qsa_cold_cache(&mut self) {
+        if let Some(stage) = &mut self.qsa_kv_stage {
+            stage.cold_cache_dirty = true;
+        }
     }
 }
