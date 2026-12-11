@@ -41,15 +41,16 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use ion_hal::{Context, Stream};
 use ion_kernels::KernelOps;
 use ion_kernels::linear::MediaLinearRunner;
+use ion_kernels::ops::MediaStep;
 use ion_model::{ModelManifest, Qwen3VlConfig, QwenImage21Config, QwenImage21VaeConfig};
 
 use self::dit::{FirstBlockCache, QwenImage21DiT};
 use self::vae::QwenImage21Vae;
 use crate::error::{EngineError, Result};
 use crate::media::codec::{encode_latent_preview_png, resize_image};
-use crate::media::qwen3_vl::{PromptCache, Qwen3VlEncoder, Qwen3VlPromptStyle};
+use crate::media::qwen3_vl::{PromptCache, Qwen3VlEncoder, Qwen3VlOutput, Qwen3VlPromptStyle};
 use crate::media::scheduler::{
-    FlowMatchConfig, FlowMatchEulerScheduler, NoiseScheduler, blend_true_cfg,
+    FlowMatchConfig, FlowMatchEulerScheduler, GpuFlowSampler, NoiseScheduler, SigmaSchedule,
 };
 use crate::media::streaming::GpuBuffer;
 use crate::media::{
@@ -406,7 +407,7 @@ impl QwenImage21Pipeline {
             .saturating_add(dit_activation_bytes)
             .saturating_add(512_000_000);
 
-        let (dit, stream_blocks) = if self.cached_dit.is_some()
+        let (mut dit, stream_blocks) = if self.cached_dit.is_some()
             && self.free_vram_bytes() >= working_vram_required
         {
             self.emit(
@@ -434,7 +435,7 @@ impl QwenImage21Pipeline {
                 None,
             );
             let free_vram = self.free_vram_bytes();
-            let dit_stream_overhead = 768_000_000u64; // single active FP8 block (~220 MiB) + fixed heads + safety margin
+            let dit_stream_overhead = 1_024_000_000u64;
             let dit_resident_weights = 7_900_000_000u64; // 32 FP8 blocks + Turbo LoRA + fixed heads
             let min_stream_vram = prefix_kv_bytes
                 .saturating_add(dit_activation_bytes)
@@ -467,6 +468,7 @@ impl QwenImage21Pipeline {
             && (req.width as u64).saturating_mul(req.height as u64) > HIRES_PIXEL_THRESHOLD
             && !disable_hires();
 
+        let sampler_kernels = MediaStep::load()?;
         let (latents_hwc, dit) = if use_hires {
             // Stage 3a: Generate global layout & anatomy at half linear resolution (16x cheaper attention).
             // Align coarse dims to 32 px (`latent % 2 == 0`) so `coarse_lh * coarse_lw` is
@@ -477,19 +479,17 @@ impl QwenImage21Pipeline {
             let coarse_lh = (coarse_h as usize) / vae_cfg.scale_factor_spatial;
             let coarse_tokens = coarse_lh * coarse_lw;
             let total_steps = req.steps as usize;
-            let coarse_steps = (total_steps * 55 / 100).clamp(12, total_steps.saturating_sub(8));
+            let coarse_steps = (total_steps * 55 / 100).max(12).min(total_steps - 8);
             let refine_steps = total_steps - coarse_steps;
             let coarse_sched = scheduler.build_schedule(coarse_steps, coarse_tokens);
             let use_2m = lora_path.is_none() && coarse_sched.steps() >= 10;
 
-            let mut coarse_latents = sample_noise_f32(
+            let coarse_noise = sample_noise_gpu(
                 &self.ops,
                 &self.stream,
                 coarse_tokens * vae_cfg.z_dim,
                 req.seed,
             )?;
-            let mut pos_cache = None;
-            let mut neg_cache = None;
             let tc_needed = (coarse_tokens as u64)
                 .saturating_mul(hidden)
                 .saturating_mul(if neg_cond.is_some() { 8 } else { 4 })
@@ -498,103 +498,36 @@ impl QwenImage21Pipeline {
                 && lora_path.is_none()
                 && coarse_sched.steps() >= 12
                 && self.free_vram_bytes() >= tc_needed;
-            let mut pos_fb = teacache_ok.then(|| FirstBlockCache::new(TEACACHE_THRESHOLD));
-            let mut neg_fb = (teacache_ok && neg_cond.is_some())
-                .then(|| FirstBlockCache::new(TEACACHE_THRESHOLD));
-            let mut prev_step: Option<(Vec<f32>, f32)> = None;
-            self.emit(
-                on_progress,
-                started,
-                ProgressStage::Denoising,
+            let coarse_latents = self.denoise(
+                &mut dit,
+                &sampler_kernels,
+                coarse_noise,
+                &coarse_sched,
+                use_2m,
+                teacache_ok,
+                4,
+                4,
+                coarse_lh,
+                coarse_lw,
+                vae_cfg.z_dim,
+                &cond_latents,
+                &pos_cond,
+                neg_cond.as_ref(),
+                req.guidance_scale,
                 0,
                 req.steps,
-                format!("Qwen-Image-2.1 (Stage 1 {coarse_w}x{coarse_h})"),
-                None,
-            );
-            for step_idx in 0..coarse_sched.steps() {
-                check_cancelled(cancel)?;
-                let step_t0 = Instant::now();
-                let t = coarse_sched.timesteps[step_idx];
-                let sigma = coarse_sched.sigmas[step_idx];
-                let dt = coarse_sched.dt(step_idx);
-                let allow_skip = step_idx >= 4 && step_idx + 4 < coarse_sched.steps();
-                let v_pos = dit.forward_step(
-                    &self.ops,
-                    &self.linear,
-                    &self.stream,
-                    &coarse_latents,
-                    &cond_latents,
-                    &pos_cond.hidden_bf16,
-                    pos_cond.seq_len,
-                    &pos_cond.image_pad_mask,
-                    coarse_lh,
-                    coarse_lw,
-                    t,
-                    &mut pos_cache,
-                    pos_fb.as_mut(),
-                    allow_skip,
-                )?;
-                let velocity = if let Some(neg) = &neg_cond {
-                    let v_neg = dit.forward_step(
-                        &self.ops,
-                        &self.linear,
-                        &self.stream,
-                        &coarse_latents,
-                        &cond_latents,
-                        &neg.hidden_bf16,
-                        neg.seq_len,
-                        &neg.image_pad_mask,
-                        coarse_lh,
-                        coarse_lw,
-                        t,
-                        &mut neg_cache,
-                        neg_fb.as_mut(),
-                        allow_skip,
-                    )?;
-                    blend_true_cfg(&v_pos, &v_neg, req.guidance_scale, vae_cfg.z_dim)
-                } else {
-                    v_pos
-                };
-                let preview_b64 = if on_progress.is_some() {
-                    let x0_hat: Vec<f32> = coarse_latents
-                        .iter()
-                        .zip(velocity.iter())
-                        .map(|(&x, &v)| x - sigma * v)
-                        .collect();
-                    encode_latent_preview_png(&x0_hat, coarse_lh, coarse_lw, vae_cfg.z_dim, 256)
-                        .map(|png| BASE64.encode(png))
-                } else {
-                    None
-                };
-                let is_final = step_idx + 1 == coarse_sched.steps();
-                if use_2m {
-                    let prev_ref = prev_step.as_ref().map(|(v, d)| (v.as_slice(), *d));
-                    scheduler.step_2m_host(&mut coarse_latents, &velocity, dt, prev_ref, is_final);
-                    prev_step = Some((velocity, dt));
-                } else {
-                    scheduler.step_host(&mut coarse_latents, &velocity, dt);
-                }
-                let step_ms = step_t0.elapsed().as_millis() as u64;
-                self.emit(
-                    on_progress,
-                    started,
-                    ProgressStage::Denoising,
-                    (step_idx + 1) as u32,
-                    req.steps,
-                    format!("Qwen-Image-2.1 Stage 1 ({step_ms} ms/step)"),
-                    preview_b64,
-                );
-            }
-            drop(pos_cache);
-            drop(neg_cache);
-            drop(pos_fb);
-            drop(neg_fb);
+                &format!("Qwen-Image-2.1 Stage 1 {coarse_w}x{coarse_h}"),
+                started,
+                cancel,
+                on_progress,
+            )?;
             self.ops.release_scratch(&self.stream)?;
             self.ctx.synchronize()?;
 
             // Pixel-space bicubic upscale -> tiled VAE re-encode keeps resident DiT warm.
-            let bridge_vae = QwenImage21Vae::open(vae_cfg.clone(), &vae_weights)?;
             let bridge_free = self.free_vram_bytes();
+            require_hires_vram(bridge_free, 2_800_000_000, "tiled VAE bridge")?;
+            let bridge_vae = QwenImage21Vae::open(vae_cfg.clone(), &vae_weights)?;
             let coarse_chw = hwc_to_chw(&coarse_latents, vae_cfg.z_dim, coarse_lh, coarse_lw);
             let coarse_img = bridge_vae.decode(
                 &self.ops,
@@ -611,6 +544,11 @@ impl QwenImage21Pipeline {
                 bridge_vae.encode(&self.ops, &self.linear, &self.stream, &upscaled_img)?;
             drop(bridge_vae);
             self.ctx.synchronize()?;
+            require_hires_vram(
+                self.free_vram_bytes(),
+                working_vram_required,
+                "detail refinement",
+            )?;
 
             // Stage 3b: Full-resolution 4K detail refinement from `sigma = HIRES_REFINE_START_SIGMA`.
             let refine_sched = scheduler.build_refinement_schedule(
@@ -620,21 +558,21 @@ impl QwenImage21Pipeline {
             );
             let use_2m_refine = lora_path.is_none() && refine_sched.steps() >= 8;
             let clean_hwc = chw_to_hwc(&upscaled_chw, vae_cfg.z_dim, lh, lw);
-            let eps_hwc = sample_noise_f32(
+            let eps_gpu = sample_noise_gpu(
                 &self.ops,
                 &self.stream,
                 target_tokens * vae_cfg.z_dim,
                 req.seed.wrapping_add(1),
             )?;
+            let eps_hwc = eps_gpu.read_f32(target_tokens * vae_cfg.z_dim)?;
+            drop(eps_gpu);
             let sigma0 = refine_sched.sigmas[0];
-            let mut latents_hwc: Vec<f32> = clean_hwc
+            let latents_hwc: Vec<f32> = clean_hwc
                 .iter()
                 .zip(eps_hwc.iter())
                 .map(|(&x0, &e)| (1.0 - sigma0) * x0 + sigma0 * e)
                 .collect();
 
-            let mut pos_cache = None;
-            let mut neg_cache = None;
             let tc_refine_needed = (target_tokens as u64)
                 .saturating_mul(hidden)
                 .saturating_mul(if neg_cond.is_some() { 8 } else { 4 })
@@ -643,103 +581,42 @@ impl QwenImage21Pipeline {
                 && lora_path.is_none()
                 && refine_sched.steps() >= 8
                 && self.free_vram_bytes() >= tc_refine_needed;
-            let mut pos_fb = tc_refine_ok.then(|| FirstBlockCache::new(TEACACHE_THRESHOLD));
-            let mut neg_fb = (tc_refine_ok && neg_cond.is_some())
-                .then(|| FirstBlockCache::new(TEACACHE_THRESHOLD));
-            let mut prev_refine: Option<(Vec<f32>, f32)> = None;
-            for step_idx in 0..refine_sched.steps() {
-                check_cancelled(cancel)?;
-                let step_t0 = Instant::now();
-                let t = refine_sched.timesteps[step_idx];
-                let sigma = refine_sched.sigmas[step_idx];
-                let dt = refine_sched.dt(step_idx);
-                let allow_skip = step_idx >= 2 && step_idx + 4 < refine_sched.steps();
-                let v_pos = dit.forward_step(
-                    &self.ops,
-                    &self.linear,
-                    &self.stream,
-                    &latents_hwc,
-                    &cond_latents,
-                    &pos_cond.hidden_bf16,
-                    pos_cond.seq_len,
-                    &pos_cond.image_pad_mask,
-                    lh,
-                    lw,
-                    t,
-                    &mut pos_cache,
-                    pos_fb.as_mut(),
-                    allow_skip,
-                )?;
-                let velocity = if let Some(neg) = &neg_cond {
-                    let v_neg = dit.forward_step(
-                        &self.ops,
-                        &self.linear,
-                        &self.stream,
-                        &latents_hwc,
-                        &cond_latents,
-                        &neg.hidden_bf16,
-                        neg.seq_len,
-                        &neg.image_pad_mask,
-                        lh,
-                        lw,
-                        t,
-                        &mut neg_cache,
-                        neg_fb.as_mut(),
-                        allow_skip,
-                    )?;
-                    blend_true_cfg(&v_pos, &v_neg, req.guidance_scale, vae_cfg.z_dim)
-                } else {
-                    v_pos
-                };
-                let preview_b64 = if on_progress.is_some() {
-                    let x0_hat: Vec<f32> = latents_hwc
-                        .iter()
-                        .zip(velocity.iter())
-                        .map(|(&x, &v)| x - sigma * v)
-                        .collect();
-                    encode_latent_preview_png(&x0_hat, lh, lw, vae_cfg.z_dim, 256)
-                        .map(|png| BASE64.encode(png))
-                } else {
-                    None
-                };
-                let is_final = step_idx + 1 == refine_sched.steps();
-                if use_2m_refine {
-                    let prev_ref = prev_refine.as_ref().map(|(v, d)| (v.as_slice(), *d));
-                    scheduler.step_2m_host(&mut latents_hwc, &velocity, dt, prev_ref, is_final);
-                    prev_refine = Some((velocity, dt));
-                } else {
-                    scheduler.step_host(&mut latents_hwc, &velocity, dt);
-                }
-                let step_ms = step_t0.elapsed().as_millis() as u64;
-                self.emit(
-                    on_progress,
-                    started,
-                    ProgressStage::Denoising,
-                    (coarse_steps + step_idx + 1) as u32,
-                    req.steps,
-                    format!("Qwen-Image-2.1 4K Refine ({step_ms} ms/step)"),
-                    preview_b64,
-                );
-            }
-            drop(pos_cache);
-            drop(neg_cache);
-            drop(pos_fb);
-            drop(neg_fb);
+            let latents_hwc = self.denoise(
+                &mut dit,
+                &sampler_kernels,
+                GpuBuffer::from_f32(&latents_hwc)?,
+                &refine_sched,
+                use_2m_refine,
+                tc_refine_ok,
+                2,
+                4,
+                lh,
+                lw,
+                vae_cfg.z_dim,
+                &cond_latents,
+                &pos_cond,
+                neg_cond.as_ref(),
+                req.guidance_scale,
+                coarse_steps,
+                req.steps,
+                "Qwen-Image-2.1 4K Refine",
+                started,
+                cancel,
+                on_progress,
+            )?;
             self.ops.release_scratch(&self.stream)?;
             self.ctx.synchronize()?;
             (latents_hwc, dit)
         } else {
             let schedule = scheduler.build_schedule(req.steps as usize, target_tokens);
             let use_2m = lora_path.is_none() && schedule.steps() >= 10;
-            let mut latents_hwc = sample_noise_f32(
+            let noise = sample_noise_gpu(
                 &self.ops,
                 &self.stream,
                 target_tokens * vae_cfg.z_dim,
                 req.seed,
             )?;
 
-            let mut pos_cache = None;
-            let mut neg_cache = None;
             let tc_needed = (target_tokens as u64)
                 .saturating_mul(hidden)
                 .saturating_mul(if neg_cond.is_some() { 8 } else { 4 })
@@ -748,97 +625,29 @@ impl QwenImage21Pipeline {
                 && lora_path.is_none()
                 && schedule.steps() >= 16
                 && self.free_vram_bytes() >= tc_needed;
-            let mut pos_fb = teacache_ok.then(|| FirstBlockCache::new(TEACACHE_THRESHOLD));
-            let mut neg_fb = (teacache_ok && neg_cond.is_some())
-                .then(|| FirstBlockCache::new(TEACACHE_THRESHOLD));
-            let mut prev_step: Option<(Vec<f32>, f32)> = None;
-            self.emit(
-                on_progress,
-                started,
-                ProgressStage::Denoising,
+            let latents_hwc = self.denoise(
+                &mut dit,
+                &sampler_kernels,
+                noise,
+                &schedule,
+                use_2m,
+                teacache_ok,
+                5,
+                6,
+                lh,
+                lw,
+                vae_cfg.z_dim,
+                &cond_latents,
+                &pos_cond,
+                neg_cond.as_ref(),
+                req.guidance_scale,
                 0,
                 req.steps,
                 "Qwen-Image-2.1",
-                None,
-            );
-            for step_idx in 0..schedule.steps() {
-                check_cancelled(cancel)?;
-                let step_t0 = Instant::now();
-                let t = schedule.timesteps[step_idx];
-                let sigma = schedule.sigmas[step_idx];
-                let dt = schedule.dt(step_idx);
-                let allow_skip = step_idx >= 5 && step_idx + 6 < schedule.steps();
-                let v_pos = dit.forward_step(
-                    &self.ops,
-                    &self.linear,
-                    &self.stream,
-                    &latents_hwc,
-                    &cond_latents,
-                    &pos_cond.hidden_bf16,
-                    pos_cond.seq_len,
-                    &pos_cond.image_pad_mask,
-                    lh,
-                    lw,
-                    t,
-                    &mut pos_cache,
-                    pos_fb.as_mut(),
-                    allow_skip,
-                )?;
-                let velocity = if let Some(neg) = &neg_cond {
-                    let v_neg = dit.forward_step(
-                        &self.ops,
-                        &self.linear,
-                        &self.stream,
-                        &latents_hwc,
-                        &cond_latents,
-                        &neg.hidden_bf16,
-                        neg.seq_len,
-                        &neg.image_pad_mask,
-                        lh,
-                        lw,
-                        t,
-                        &mut neg_cache,
-                        neg_fb.as_mut(),
-                        allow_skip,
-                    )?;
-                    blend_true_cfg(&v_pos, &v_neg, req.guidance_scale, vae_cfg.z_dim)
-                } else {
-                    v_pos
-                };
-                let preview_b64 = if on_progress.is_some() {
-                    let x0_hat: Vec<f32> = latents_hwc
-                        .iter()
-                        .zip(velocity.iter())
-                        .map(|(&x, &v)| x - sigma * v)
-                        .collect();
-                    encode_latent_preview_png(&x0_hat, lh, lw, vae_cfg.z_dim, 256)
-                        .map(|png| BASE64.encode(png))
-                } else {
-                    None
-                };
-                let is_final = step_idx + 1 == schedule.steps();
-                if use_2m {
-                    let prev_ref = prev_step.as_ref().map(|(v, d)| (v.as_slice(), *d));
-                    scheduler.step_2m_host(&mut latents_hwc, &velocity, dt, prev_ref, is_final);
-                    prev_step = Some((velocity, dt));
-                } else {
-                    scheduler.step_host(&mut latents_hwc, &velocity, dt);
-                }
-                let step_ms = step_t0.elapsed().as_millis() as u64;
-                self.emit(
-                    on_progress,
-                    started,
-                    ProgressStage::Denoising,
-                    (step_idx + 1) as u32,
-                    req.steps,
-                    format!("Qwen-Image-2.1 ({step_ms} ms/step)"),
-                    preview_b64,
-                );
-            }
-            drop(pos_cache);
-            drop(neg_cache);
-            drop(pos_fb);
-            drop(neg_fb);
+                started,
+                cancel,
+                on_progress,
+            )?;
             self.ops.release_scratch(&self.stream)?;
             self.ctx.synchronize()?;
             (latents_hwc, dit)
@@ -888,6 +697,139 @@ impl QwenImage21Pipeline {
             steps: req.steps,
             elapsed_ms: started.elapsed().as_millis() as u64,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn denoise(
+        &mut self,
+        dit: &mut QwenImage21DiT,
+        kernels: &MediaStep,
+        noise: GpuBuffer,
+        schedule: &SigmaSchedule,
+        use_2m: bool,
+        teacache: bool,
+        skip_start: usize,
+        skip_end: usize,
+        lh: usize,
+        lw: usize,
+        channels: usize,
+        cond_latents: &[(Vec<f32>, usize, usize)],
+        positive: &Qwen3VlOutput,
+        negative: Option<&Qwen3VlOutput>,
+        guidance: f32,
+        offset: usize,
+        total_steps: u32,
+        label: &str,
+        started: Instant,
+        cancel: Option<&AtomicBool>,
+        on_progress: Option<&ProgressCallback>,
+    ) -> Result<Vec<f32>> {
+        let tokens = lh * lw;
+        let cond_tokens = cond_latents.iter().map(|(_, h, w)| h * w).sum::<usize>();
+        let text_tokens = |cond: &Qwen3VlOutput| {
+            if cond_latents.is_empty() {
+                cond.seq_len
+            } else {
+                cond.seq_len - cond.image_pad_mask.iter().filter(|&&pad| pad).count()
+            }
+        };
+        let max_text = text_tokens(positive).max(negative.map_or(0, text_tokens));
+        let workspace = dit.workspace(tokens + cond_tokens + max_text, tokens)?;
+        let timestep_inputs = QwenImage21DiT::timestep_inputs(&schedule.timesteps)?;
+        let mut sampler = GpuFlowSampler::new(
+            noise,
+            tokens,
+            channels,
+            negative.is_some(),
+            use_2m,
+            on_progress.is_some(),
+        )?;
+        let mut pos_cache = None;
+        let mut neg_cache = None;
+        let mut pos_fb = teacache
+            .then(|| dit.first_block_cache(tokens, TEACACHE_THRESHOLD))
+            .transpose()?;
+        let mut neg_fb = (teacache && negative.is_some())
+            .then(|| dit.first_block_cache(tokens, TEACACHE_THRESHOLD))
+            .transpose()?;
+        self.emit(
+            on_progress,
+            started,
+            ProgressStage::Denoising,
+            offset as u32,
+            total_steps,
+            label,
+            None,
+        );
+        for step in 0..schedule.steps() {
+            check_cancelled(cancel)?;
+            let step_t0 = Instant::now();
+            let timestep = timestep_inputs.ptr().offset(step * 1024);
+            let allow_skip = step >= skip_start && step + skip_end < schedule.steps();
+            dit.forward_step(
+                &self.ops,
+                &self.linear,
+                &self.stream,
+                sampler.sample.ptr(),
+                cond_latents,
+                &positive.hidden_bf16,
+                positive.seq_len,
+                &positive.image_pad_mask,
+                lh,
+                lw,
+                timestep,
+                &mut pos_cache,
+                pos_fb.as_mut(),
+                allow_skip,
+                None,
+                &workspace,
+                sampler.positive.ptr(),
+            )?;
+            if let Some((neg, out)) = negative.zip(sampler.negative.as_ref()) {
+                let skip = pos_fb.as_ref().map(FirstBlockCache::skipped_last_step);
+                dit.forward_step(
+                    &self.ops,
+                    &self.linear,
+                    &self.stream,
+                    sampler.sample.ptr(),
+                    cond_latents,
+                    &neg.hidden_bf16,
+                    neg.seq_len,
+                    &neg.image_pad_mask,
+                    lh,
+                    lw,
+                    timestep,
+                    &mut neg_cache,
+                    neg_fb.as_mut(),
+                    allow_skip,
+                    skip,
+                    &workspace,
+                    out.ptr(),
+                )?;
+            }
+            let preview = sampler
+                .update(
+                    kernels,
+                    &self.stream,
+                    guidance,
+                    schedule.dt(step),
+                    -schedule.sigmas[step],
+                    step + 1 == schedule.steps(),
+                )?
+                .and_then(|preview| encode_latent_preview_png(&preview, lh, lw, channels, 256))
+                .map(|png| BASE64.encode(png));
+            let step_ms = step_t0.elapsed().as_millis();
+            self.emit(
+                on_progress,
+                started,
+                ProgressStage::Denoising,
+                (offset + step + 1) as u32,
+                total_steps,
+                format!("{label} ({step_ms} ms/step)"),
+                preview,
+            );
+        }
+        sampler.read_sample()
     }
 }
 
@@ -945,11 +887,22 @@ fn hwc_to_chw(hwc: &[f32], c: usize, h: usize, w: usize) -> Vec<f32> {
     out
 }
 
-fn sample_noise_f32(ops: &KernelOps, stream: &Stream, n: usize, seed: u64) -> Result<Vec<f32>> {
+fn sample_noise_gpu(ops: &KernelOps, stream: &Stream, n: usize, seed: u64) -> Result<GpuBuffer> {
     let noise_gpu = GpuBuffer::alloc(n * 4)?;
     unsafe {
         ops.philox_randn_f32(stream, noise_gpu.ptr(), n as u64, seed)?;
     }
     stream.synchronize()?;
-    noise_gpu.read_f32(n)
+    Ok(noise_gpu)
+}
+
+fn require_hires_vram(free: u64, needed: u64, stage: &str) -> Result<()> {
+    if free < needed {
+        return Err(EngineError::InvalidMediaRequest(format!(
+            "Qwen-Image-2.1 HiRes {stage} needs {:.2} GiB of free VRAM, but {:.2} GiB is available. Reduce the image resolution.",
+            needed as f64 / (1u64 << 30) as f64,
+            free as f64 / (1u64 << 30) as f64,
+        )));
+    }
+    Ok(())
 }

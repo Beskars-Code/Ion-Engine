@@ -12,9 +12,9 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use ion_hal::Stream;
+use ion_hal::{DevicePtr, Stream};
 use ion_kernels::KernelOps;
-use ion_kernels::linear::{LoraBranch, MediaLinearRunner};
+use ion_kernels::linear::{LoraBranch, MediaLinearRunner, MediaLinearWeight};
 use ion_kernels::ops::{
     AdalnGateAddArgs, AdalnModulateArgs, AttentionMaskMode, DenseSdpaArgs, LayerNormArgs,
     RmsNormArgs, RopeTableArgs,
@@ -23,43 +23,42 @@ use ion_model::{Dtype, LoraAdapter, LoraTargetMapping, QwenImage21Config, Weight
 
 use crate::error::{EngineError, Result};
 use crate::media::streaming::{
-    GpuBuffer, LoadedLinear, bf16_bytes_to_f32, f32_to_bf16_bytes, load_bf16_vec_checked,
+    DoubleBufferedStaging, GpuBuffer, LoadedLinear, StagingSlot, WeightSink, bf16_bytes_to_f32,
+    estimate_staged_bytes, f32_to_bf16_bytes, load_bf16_vec_checked,
 };
 
 /// Cached prefix K/V per block across denoising steps (`kv_cache_mode = cached`).
 pub struct PrefixKvCache {
     pub prefix_len: usize,
-    pub target_frame_pos: i32,
+    cos: GpuBuffer,
+    sin: GpuBuffer,
     pub k_layers: Vec<GpuBuffer>,
     pub v_layers: Vec<GpuBuffer>,
 }
 
-/// First-Block Residual Delta Cache (TeaCache / FBCache) for undistilled multi-step sampling.
-///
-/// Compares block-0 output against the previous full step via a GPU L1 reduction (8-byte readback).
-/// When the accumulated relative change stays below `threshold` on non-consecutive interior steps,
-/// blocks `1..num_layers` are skipped by adding the cached residual `h_final - h_blk0`.
-pub struct FirstBlockCache {
-    prev_blk0: Option<GpuBuffer>,
-    prev_residual: Option<GpuBuffer>,
-    sums_gpu: Option<GpuBuffer>,
-    accum_rel_l1: f32,
+pub(super) struct FirstBlockCache {
+    prev_blk0: GpuBuffer,
+    residual: GpuBuffer,
+    sums: GpuBuffer,
     threshold: f32,
-    consecutive_skips: u32,
-    pub skipped_steps: u32,
+    ready: bool,
+    skipped: bool,
 }
 
 impl FirstBlockCache {
-    pub fn new(threshold: f32) -> Self {
-        Self {
-            prev_blk0: None,
-            prev_residual: None,
-            sums_gpu: None,
-            accum_rel_l1: 0.0,
+    pub fn new(bytes: usize, threshold: f32) -> Result<Self> {
+        Ok(Self {
+            prev_blk0: GpuBuffer::alloc(bytes)?,
+            residual: GpuBuffer::alloc(bytes)?,
+            sums: GpuBuffer::alloc(8)?,
             threshold,
-            consecutive_skips: 0,
-            skipped_steps: 0,
-        }
+            ready: false,
+            skipped: false,
+        })
+    }
+
+    pub fn skipped_last_step(&self) -> bool {
+        self.skipped
     }
 }
 
@@ -80,22 +79,11 @@ enum LoraStore {
     Streamed(LoraAdapter),
 }
 
-struct BlockLora {
-    branches: BTreeMap<String, Vec<LoraBranch>>,
-    _buffers: Vec<GpuBuffer>,
-}
-
-impl BlockLora {
-    fn for_target(&self, target: &str) -> &[LoraBranch] {
-        self.branches.get(target).map_or(&[], Vec::as_slice)
-    }
-}
-
 fn load_lora_layer_into(
     adapter: &LoraAdapter,
     layer: &ion_model::LoraLayer,
     branches: &mut BTreeMap<String, Vec<LoraBranch>>,
-    buffers: &mut Vec<GpuBuffer>,
+    sink: &mut impl WeightSink,
 ) -> Result<()> {
     let (_, a_raw) = adapter
         .tensor_bytes(&layer.lora_a_key)
@@ -105,8 +93,8 @@ fn load_lora_layer_into(
         .ok_or_else(|| EngineError::MissingWeight(layer.lora_b_key.clone()))?;
     let a_bf16 = to_bf16_bytes(&layer.dtype, a_raw);
     let b_bf16 = to_bf16_bytes(&layer.dtype, b_raw);
-    let a_gpu = GpuBuffer::from_bytes(&a_bf16)?;
-    let b_gpu = GpuBuffer::from_bytes(&b_bf16)?;
+    let a = sink.upload(&a_bf16)?;
+    let b = sink.upload(&b_bf16)?;
 
     // Map split Diffusers `img_mlp.gate_layer` / `img_mlp.proj` onto ComfyUI's
     // fused `img_mlp.gate_up` (`[gate; up]` along output columns).
@@ -120,16 +108,14 @@ fn load_lora_layer_into(
         };
 
     branches.entry(mapped_target).or_default().push(LoraBranch {
-        a: a_gpu.ptr(),
-        b: b_gpu.ptr(),
+        a,
+        b,
         rank: layer.rank,
         in_features: layer.in_features,
         out_features: layer.out_features,
         col_offset,
         scale: layer.scale * adapter.strength(),
     });
-    buffers.push(a_gpu);
-    buffers.push(b_gpu);
     Ok(())
 }
 
@@ -148,24 +134,6 @@ impl LoraStore {
             branches,
             _buffers: buffers,
         })
-    }
-
-    fn load_for_block(&self, block_prefix: &str) -> Result<Option<BlockLora>> {
-        let Self::Streamed(adapter) = self else {
-            return Ok(None);
-        };
-        let mut branches = BTreeMap::new();
-        let mut buffers = Vec::new();
-        let match_prefix = format!("{block_prefix}.");
-        for layer in adapter.layers().values() {
-            if layer.target_prefix.starts_with(&match_prefix) {
-                load_lora_layer_into(adapter, layer, &mut branches, &mut buffers)?;
-            }
-        }
-        Ok(Some(BlockLora {
-            branches,
-            _buffers: buffers,
-        }))
     }
 
     fn resident_for(&self, target: &str) -> &[LoraBranch] {
@@ -223,9 +191,153 @@ impl DiTBlock {
     }
 }
 
+struct DiTBlockView {
+    norm_q: DevicePtr,
+    norm_k: DevicePtr,
+    to_q: MediaLinearWeight,
+    to_k: MediaLinearWeight,
+    to_v: MediaLinearWeight,
+    to_out: MediaLinearWeight,
+    mlp_gate_up: MediaLinearWeight,
+    mlp_out: MediaLinearWeight,
+}
+
+impl DiTBlockView {
+    fn resident(block: &DiTBlock) -> Self {
+        Self {
+            norm_q: block.norm_q.ptr(),
+            norm_k: block.norm_k.ptr(),
+            to_q: block.to_q.weight,
+            to_k: block.to_k.weight,
+            to_v: block.to_v.weight,
+            to_out: block.to_out.weight,
+            mlp_gate_up: block.mlp_gate_up.weight,
+            mlp_out: block.mlp_out.weight,
+        }
+    }
+
+    fn stage(
+        slot: &mut StagingSlot,
+        weights: &WeightIndex,
+        cfg: &QwenImage21Config,
+        p: &str,
+    ) -> Result<Self> {
+        let d = cfg.hidden_dim();
+        let mlp = cfg.mlp_hidden_dim();
+        let hd = cfg.attention_head_dim;
+        Ok(Self {
+            norm_q: slot.stage_bf16_vec_checked(weights, &format!("{p}.attn.norm_q.weight"), hd)?,
+            norm_k: slot.stage_bf16_vec_checked(weights, &format!("{p}.attn.norm_k.weight"), hd)?,
+            to_q: slot.stage_linear_checked(weights, &format!("{p}.attn.to_q"), d, d)?,
+            to_k: slot.stage_linear_checked(weights, &format!("{p}.attn.to_k"), d, d)?,
+            to_v: slot.stage_linear_checked(weights, &format!("{p}.attn.to_v"), d, d)?,
+            to_out: slot.stage_linear_checked(weights, &format!("{p}.attn.to_out.0"), d, d)?,
+            mlp_gate_up: slot.stage_linear_checked(
+                weights,
+                &format!("{p}.img_mlp.gate_up"),
+                2 * mlp,
+                d,
+            )?,
+            mlp_out: slot.stage_linear_checked(weights, &format!("{p}.img_mlp.out"), d, mlp)?,
+        })
+    }
+}
+
+struct StreamedBlocks {
+    weights: WeightIndex,
+    staging: DoubleBufferedStaging,
+    bytes: u64,
+}
+
+impl StreamedBlocks {
+    fn new(weights: WeightIndex, layers: usize, lora: Option<&LoraStore>) -> Result<Self> {
+        let lora = match lora {
+            Some(LoraStore::Streamed(adapter)) => Some(adapter),
+            _ => None,
+        };
+        let bytes = (0..layers)
+            .map(|i| {
+                let p = format!("transformer_blocks.{i}.");
+                let linears = [
+                    format!("{p}attn.to_q"),
+                    format!("{p}attn.to_k"),
+                    format!("{p}attn.to_v"),
+                    format!("{p}attn.to_out.0"),
+                    format!("{p}img_mlp.gate_up"),
+                    format!("{p}img_mlp.out"),
+                ];
+                let norms = [
+                    format!("{p}attn.norm_q.weight"),
+                    format!("{p}attn.norm_k.weight"),
+                ];
+                let lora_bytes = lora
+                    .into_iter()
+                    .flat_map(|adapter| adapter.layers().values())
+                    .filter(|layer| layer.target_prefix.starts_with(&p))
+                    .map(|layer| {
+                        (layer.rank * layer.in_features * 2).next_multiple_of(256)
+                            + (layer.out_features * layer.rank * 2).next_multiple_of(256)
+                    })
+                    .sum::<usize>();
+                estimate_staged_bytes(&weights, &linears, &norms) + lora_bytes
+            })
+            .max()
+            .unwrap_or(0);
+        Ok(Self {
+            weights,
+            staging: DoubleBufferedStaging::new(bytes)?,
+            bytes: 2 * bytes as u64,
+        })
+    }
+
+    fn prefetch(
+        &mut self,
+        idx: usize,
+        cfg: &QwenImage21Config,
+        lora: Option<&LoraStore>,
+    ) -> Result<(DiTBlockView, BTreeMap<String, Vec<LoraBranch>>)> {
+        let p = format!("transformer_blocks.{idx}");
+        self.staging.prefetch(idx, |slot| {
+            let view = DiTBlockView::stage(slot, &self.weights, cfg, &p)?;
+            let mut branches = BTreeMap::new();
+            if let Some(LoraStore::Streamed(adapter)) = lora {
+                let prefix = format!("{p}.");
+                for layer in adapter
+                    .layers()
+                    .values()
+                    .filter(|layer| layer.target_prefix.starts_with(&prefix))
+                {
+                    load_lora_layer_into(adapter, layer, &mut branches, slot)?;
+                }
+            }
+            Ok((view, branches))
+        })
+    }
+}
+
 enum BlockStore {
     Resident(Vec<DiTBlock>),
-    Streamed(WeightIndex),
+    Streamed(Box<StreamedBlocks>),
+}
+
+pub(super) struct DitWorkspace {
+    hidden: GpuBuffer,
+    norm_buf: GpuBuffer,
+    mod_buf: GpuBuffer,
+    q_buf: GpuBuffer,
+    k_buf: GpuBuffer,
+    v_buf: GpuBuffer,
+    attn_buf: GpuBuffer,
+    k_full: GpuBuffer,
+    v_full: GpuBuffer,
+    mlp_gu: GpuBuffer,
+    mlp_act: GpuBuffer,
+    img_in_buf: GpuBuffer,
+    t_mid: GpuBuffer,
+    t_emb: GpuBuffer,
+    mod_gpu: GpuBuffer,
+    final_scale_gpu: GpuBuffer,
+    out_bf16: GpuBuffer,
 }
 
 /// Adaptive `Qwen-Image-2.1` DiT: GPU-resident (~7.12 GB FP8) when free VRAM allows,
@@ -314,19 +426,23 @@ impl QwenImage21DiT {
         let norm_out_lin = LoadedLinear::load_checked(&weights, "norm_out.linear", d, d)?;
         let proj_out = LoadedLinear::load_checked(&weights, "proj_out", cfg.out_channels, d)?;
 
+        let lora = match lora_path {
+            Some((path, strength)) => Some(LoraStore::open(path, strength, stream_blocks)?),
+            None => None,
+        };
+
         let blocks = if stream_blocks {
-            BlockStore::Streamed(weights)
+            BlockStore::Streamed(Box::new(StreamedBlocks::new(
+                weights,
+                cfg.num_layers,
+                lora.as_ref(),
+            )?))
         } else {
             let mut vec = Vec::with_capacity(cfg.num_layers);
             for i in 0..cfg.num_layers {
                 vec.push(DiTBlock::load(&weights, &cfg, i)?);
             }
             BlockStore::Resident(vec)
-        };
-
-        let lora = match lora_path {
-            Some((path, strength)) => Some(LoraStore::open(path, strength, stream_blocks)?),
-            None => None,
         };
 
         Ok(Self {
@@ -357,9 +473,52 @@ impl QwenImage21DiT {
             + self.proj_out.vram_bytes();
         let blocks: u64 = match &self.blocks {
             BlockStore::Resident(v) => v.iter().map(DiTBlock::vram_bytes).sum(),
-            BlockStore::Streamed(_) => 230 * 1024 * 1024,
+            BlockStore::Streamed(streamed) => streamed.bytes,
         };
         base + blocks
+    }
+
+    pub(super) fn first_block_cache(
+        &self,
+        target_tokens: usize,
+        threshold: f32,
+    ) -> Result<FirstBlockCache> {
+        FirstBlockCache::new(target_tokens * self.cfg.hidden_dim() * 2, threshold)
+    }
+
+    pub(super) fn timestep_inputs(timesteps: &[f32]) -> Result<GpuBuffer> {
+        let mut bytes = Vec::with_capacity(timesteps.len() * 1024);
+        for &timestep in timesteps {
+            bytes.extend(f32_to_bf16_bytes(&sinusoidal_timestep_embed(
+                &[timestep, 0.0],
+                256,
+            )));
+        }
+        GpuBuffer::from_bytes(&bytes)
+    }
+
+    pub(super) fn workspace(&self, tokens: usize, target_tokens: usize) -> Result<DitWorkspace> {
+        let d = self.cfg.hidden_dim();
+        let mlp_chunk = tokens.min(4096);
+        Ok(DitWorkspace {
+            hidden: GpuBuffer::alloc(tokens * d * 2)?,
+            norm_buf: GpuBuffer::alloc(tokens * d * 2)?,
+            mod_buf: GpuBuffer::alloc(tokens * d * 2)?,
+            q_buf: GpuBuffer::alloc(tokens * d * 2)?,
+            k_buf: GpuBuffer::alloc(tokens * d * 2)?,
+            v_buf: GpuBuffer::alloc(tokens * d * 2)?,
+            attn_buf: GpuBuffer::alloc(tokens * d * 2)?,
+            k_full: GpuBuffer::alloc(tokens * d * 2)?,
+            v_full: GpuBuffer::alloc(tokens * d * 2)?,
+            mlp_gu: GpuBuffer::alloc(mlp_chunk * self.cfg.mlp_hidden_dim() * 4)?,
+            mlp_act: GpuBuffer::alloc(mlp_chunk * self.cfg.mlp_hidden_dim() * 2)?,
+            img_in_buf: GpuBuffer::alloc(target_tokens * self.cfg.in_channels * 2)?,
+            t_mid: GpuBuffer::alloc(2 * d * 2)?,
+            t_emb: GpuBuffer::alloc(2 * d * 2)?,
+            mod_gpu: GpuBuffer::alloc(2 * 4 * d * 2)?,
+            final_scale_gpu: GpuBuffer::alloc(d * 2)?,
+            out_bf16: GpuBuffer::alloc(target_tokens * self.cfg.out_channels * 2)?,
+        })
     }
 
     /// Runs one denoising step predicting velocity `[target_tokens, 64]` in F32.
@@ -369,133 +528,161 @@ impl QwenImage21DiT {
     /// On steps 1..N (`cache.is_some()`), processes only `[target]` tokens
     /// attending against `[cached_prefix_kv; target_kv]`.
     #[allow(clippy::too_many_arguments)]
-    pub fn forward_step(
-        &self,
+    pub(super) fn forward_step(
+        &mut self,
         ops: &KernelOps,
         linear: &MediaLinearRunner,
         stream: &Stream,
-        target_latents_f32: &[f32],
+        target_latents: DevicePtr,
         cond_latents: &[(Vec<f32>, usize, usize)],
         txt_embeds_bf16: &[u8],
         txt_seq_len: usize,
         image_pad_mask: &[bool],
         lh: usize,
         lw: usize,
-        timestep: f32,
+        timestep_input: DevicePtr,
         cache: &mut Option<PrefixKvCache>,
         mut fb_cache: Option<&mut FirstBlockCache>,
         allow_fb_skip: bool,
-    ) -> Result<Vec<f32>> {
+        follow_skip: Option<bool>,
+        workspace: &DitWorkspace,
+        velocity: DevicePtr,
+    ) -> Result<()> {
         let d = self.cfg.hidden_dim();
         let target_tokens = lh * lw;
-        let expected_target_elems =
-            target_tokens
-                .checked_mul(self.cfg.in_channels)
-                .ok_or_else(|| {
-                    EngineError::InvalidMediaRequest("target latent size overflow".into())
-                })?;
-        if target_latents_f32.len() != expected_target_elems {
-            return Err(EngineError::InvalidMediaRequest(format!(
-                "target latent length {} != expected {expected_target_elems} ({lh}x{lw}x{})",
-                target_latents_f32.len(),
-                self.cfg.in_channels
-            )));
-        }
-
-        // 1. Timestep embedding -> shared modulation `[2, 16384]` (row 0 = t, row 1 = 0).
-        let (mod_gpu, final_scale_gpu) = self.compute_modulation(ops, linear, stream, timestep)?;
-
-        // 2. Build joint tokens (prefix on step 0, target-only when cached) + 3-axis RoPE.
-        let extract_cache = cache.is_none();
-        let (
+        self.compute_modulation(ops, linear, stream, timestep_input, workspace)?;
+        let DitWorkspace {
             hidden,
-            active_tokens,
-            prefix_len,
-            target_frame_pos,
-            prefix_segments,
-            cos_gpu,
-            sin_gpu,
-            mod_indices,
-        ) = if extract_cache {
-            self.build_full_sequence(
-                ops,
-                linear,
-                stream,
-                target_latents_f32,
-                cond_latents,
-                txt_embeds_bf16,
-                txt_seq_len,
-                image_pad_mask,
-                lh,
-                lw,
-            )?
-        } else {
-            let cached = cache.as_ref().unwrap();
-            self.build_target_only_sequence(
-                ops,
-                linear,
-                stream,
-                target_latents_f32,
-                cached.prefix_len,
-                cached.target_frame_pos,
-                lh,
-                lw,
-            )?
-        };
+            norm_buf,
+            mod_buf,
+            q_buf,
+            k_buf,
+            v_buf,
+            attn_buf,
+            k_full,
+            v_full,
+            mlp_gu,
+            mlp_act,
+            img_in_buf,
+            mod_gpu,
+            final_scale_gpu,
+            out_bf16,
+            ..
+        } = workspace;
+        let extract_cache = cache.is_none();
+        let full_sequence;
+        let mut target_rope = None;
+        let (active_tokens, prefix_len, prefix_segments, cos, sin, mod_indices) =
+            if let Some(cached) = cache.as_ref() {
+                unsafe {
+                    ops.f32_to_bf16(
+                        stream,
+                        target_latents,
+                        img_in_buf.ptr(),
+                        (target_tokens * self.cfg.in_channels) as u64,
+                    )?;
+                    linear.forward(
+                        ops,
+                        stream,
+                        &self.img_in.weight,
+                        img_in_buf.ptr(),
+                        hidden.ptr(),
+                        target_tokens,
+                        &[],
+                    )?;
+                }
+                (
+                    target_tokens,
+                    cached.prefix_len,
+                    &[][..],
+                    cached.cos.ptr(),
+                    cached.sin.ptr(),
+                    None,
+                )
+            } else {
+                full_sequence = self.build_full_sequence(
+                    ops,
+                    linear,
+                    stream,
+                    target_latents,
+                    cond_latents,
+                    txt_embeds_bf16,
+                    txt_seq_len,
+                    image_pad_mask,
+                    lh,
+                    lw,
+                    hidden,
+                )?;
+                let (active, prefix, frame_pos, segments, cos, sin, indices) = &full_sequence;
+                let (target_cos, target_sin) = build_qwen_image21_rope_target_only(
+                    &self.cfg.axes_dims_rope,
+                    *frame_pos,
+                    lh,
+                    lw,
+                );
+                target_rope = Some((
+                    GpuBuffer::from_f32(&target_cos)?,
+                    GpuBuffer::from_f32(&target_sin)?,
+                ));
+                (
+                    *active,
+                    *prefix,
+                    segments.as_slice(),
+                    cos.ptr(),
+                    sin.ptr(),
+                    Some(indices.ptr()),
+                )
+            };
 
-        let mut new_k_layers = if extract_cache {
-            Vec::with_capacity(self.cfg.num_layers)
+        let prefix_bytes = prefix_len * d * 2;
+        let new_kv = if extract_cache {
+            (0..self.cfg.num_layers)
+                .map(|_| {
+                    Ok((
+                        GpuBuffer::alloc(prefix_bytes)?,
+                        GpuBuffer::alloc(prefix_bytes)?,
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?
         } else {
             Vec::new()
         };
-        let mut new_v_layers = if extract_cache {
-            Vec::with_capacity(self.cfg.num_layers)
-        } else {
-            Vec::new()
-        };
 
-        // Chunk SwiGLU MLP workspace so 2K/4K generations stay bounded in VRAM (~288 MiB max).
         let mlp_chunk = active_tokens.min(4096);
-        let norm_buf = GpuBuffer::alloc(active_tokens * d * 2)?;
-        let mod_buf = GpuBuffer::alloc(active_tokens * d * 2)?;
-        let q_buf = GpuBuffer::alloc(active_tokens * d * 2)?;
-        let k_buf = GpuBuffer::alloc(active_tokens * d * 2)?;
-        let v_buf = GpuBuffer::alloc(active_tokens * d * 2)?;
-        let attn_buf = GpuBuffer::alloc(active_tokens * d * 2)?;
-        let mlp_gu = GpuBuffer::alloc(mlp_chunk * self.cfg.mlp_hidden_dim() * 2 * 2)?;
-        let mlp_act = GpuBuffer::alloc(mlp_chunk * self.cfg.mlp_hidden_dim() * 2)?;
-        // Reusable full K/V concat buffers hoisted outside the 32-layer loop so they remain
-        // live for the entire async stream without per-layer alloc/free or drop-before-sync.
-        let cached_kv_full = if !extract_cache {
-            let full_kv_bytes = (cache.as_ref().unwrap().prefix_len + active_tokens) * d * 2;
-            Some((
-                GpuBuffer::alloc(full_kv_bytes)?,
-                GpuBuffer::alloc(full_kv_bytes)?,
-            ))
-        } else {
-            None
-        };
 
+        let mut staged = match &mut self.blocks {
+            BlockStore::Streamed(blocks) => {
+                Some(blocks.prefetch(0, &self.cfg, self.lora.as_ref())?)
+            }
+            BlockStore::Resident(_) => None,
+        };
         for i in 0..self.cfg.num_layers {
+            let next = if i + 1 < self.cfg.num_layers
+                && let BlockStore::Streamed(blocks) = &mut self.blocks
+            {
+                Some(blocks.prefetch(i + 1, &self.cfg, self.lora.as_ref())?)
+            } else {
+                None
+            };
             let bp = format!("transformer_blocks.{i}");
-            let streamed_blk = match &self.blocks {
-                BlockStore::Streamed(weights) => Some(DiTBlock::load(weights, &self.cfg, i)?),
-                BlockStore::Resident(_) => None,
-            };
-            let blk: &DiTBlock = match (&self.blocks, &streamed_blk) {
-                (BlockStore::Resident(v), _) => &v[i],
-                (BlockStore::Streamed(_), Some(b)) => b,
-                _ => unreachable!(),
-            };
-            let streamed_lora = match &self.lora {
-                Some(l) => l.load_for_block(&bp)?,
-                None => None,
+            let resident;
+            let blk = match &self.blocks {
+                BlockStore::Resident(blocks) => {
+                    resident = DiTBlockView::resident(&blocks[i]);
+                    &resident
+                }
+                BlockStore::Streamed(blocks) => {
+                    blocks.staging.begin_compute(i, stream)?;
+                    &staged.as_ref().unwrap().0
+                }
             };
             let lora_for = |target: &str| -> &[LoraBranch] {
-                if let Some(sl) = &streamed_lora {
-                    sl.for_target(target)
+                if let Some((_, branches)) = &staged {
+                    branches.get(target).map_or(&[], Vec::as_slice)
                 } else {
-                    self.lora.as_ref().map_or(&[], |l| l.resident_for(target))
+                    self.lora
+                        .as_ref()
+                        .map_or(&[], |lora| lora.resident_for(target))
                 }
             };
             let scale1 = mod_gpu.ptr();
@@ -522,7 +709,7 @@ impl QwenImage21DiT {
                         x_norm: norm_buf.ptr(),
                         scale: scale1,
                         shift: None,
-                        mod_indices: mod_indices.as_ref().map(GpuBuffer::ptr),
+                        mod_indices,
                         out: mod_buf.ptr(),
                         tokens: active_tokens as u32,
                         dim: d as u32,
@@ -534,20 +721,20 @@ impl QwenImage21DiT {
                     stream,
                     mod_buf.ptr(),
                     active_tokens,
-                    &blk.to_q.weight,
+                    &blk.to_q,
                     q_buf.ptr(),
                     lora_for(&format!("{bp}.attn.to_q")),
-                    &blk.to_k.weight,
+                    &blk.to_k,
                     k_buf.ptr(),
                     lora_for(&format!("{bp}.attn.to_k")),
-                    &blk.to_v.weight,
+                    &blk.to_v,
                     v_buf.ptr(),
                     lora_for(&format!("{bp}.attn.to_v")),
                 )?;
                 ops.head_rmsnorm_bf16(
                     stream,
                     q_buf.ptr(),
-                    Some(blk.norm_q.ptr()),
+                    Some(blk.norm_q),
                     active_tokens as u32,
                     self.cfg.num_attention_heads as u32,
                     self.cfg.attention_head_dim as u32,
@@ -556,7 +743,7 @@ impl QwenImage21DiT {
                 ops.head_rmsnorm_bf16(
                     stream,
                     k_buf.ptr(),
-                    Some(blk.norm_k.ptr()),
+                    Some(blk.norm_k),
                     active_tokens as u32,
                     self.cfg.num_attention_heads as u32,
                     self.cfg.attention_head_dim as u32,
@@ -564,8 +751,8 @@ impl QwenImage21DiT {
                 )?;
                 let rope_q = RopeTableArgs {
                     x: q_buf.ptr(),
-                    cos_table: cos_gpu.ptr(),
-                    sin_table: sin_gpu.ptr(),
+                    cos_table: cos,
+                    sin_table: sin,
                     tokens: active_tokens as u32,
                     heads: self.cfg.num_attention_heads as u32,
                     head_dim: self.cfg.attention_head_dim as u32,
@@ -583,9 +770,7 @@ impl QwenImage21DiT {
             }
 
             if extract_cache {
-                let prefix_bytes = prefix_len * d * 2;
-                let pk = GpuBuffer::alloc(prefix_bytes)?;
-                let pv = GpuBuffer::alloc(prefix_bytes)?;
+                let (pk, pv) = &new_kv[i];
                 let attn_scale = 1.0 / (self.cfg.attention_head_dim as f32).sqrt();
                 unsafe {
                     pk.ptr()
@@ -595,7 +780,7 @@ impl QwenImage21DiT {
                     // Exact Qwen-Image-2.1 block-causal prefill attention:
                     // text segments are strictly causal over `[0..end)`; each image block
                     // (condition or target) attends bidirectionally over `[0..end)`.
-                    for seg in &prefix_segments {
+                    for seg in prefix_segments {
                         let seg_len = seg.end - seg.start;
                         let q_off = seg.start * d * 2;
                         let mask = if seg.is_image {
@@ -640,11 +825,8 @@ impl QwenImage21DiT {
                         },
                     )?;
                 }
-                new_k_layers.push(pk);
-                new_v_layers.push(pv);
             } else {
                 let cached = cache.as_ref().unwrap();
-                let (k_full, v_full) = cached_kv_full.as_ref().unwrap();
                 let full_kv_len = cached.prefix_len + active_tokens;
                 let kv_bytes_p = cached.prefix_len * d * 2;
                 let kv_bytes_t = active_tokens * d * 2;
@@ -693,7 +875,7 @@ impl QwenImage21DiT {
                 linear.forward(
                     ops,
                     stream,
-                    &blk.to_out.weight,
+                    &blk.to_out,
                     attn_buf.ptr(),
                     norm_buf.ptr(),
                     active_tokens,
@@ -705,7 +887,7 @@ impl QwenImage21DiT {
                         residual: hidden.ptr(),
                         sublayer: norm_buf.ptr(),
                         gate: gate1,
-                        mod_indices: mod_indices.as_ref().map(GpuBuffer::ptr),
+                        mod_indices,
                         tokens: active_tokens as u32,
                         dim: d as u32,
                         mod_stride: (4 * d) as u32,
@@ -731,7 +913,7 @@ impl QwenImage21DiT {
                         x_norm: norm_buf.ptr(),
                         scale: scale2,
                         shift: None,
-                        mod_indices: mod_indices.as_ref().map(GpuBuffer::ptr),
+                        mod_indices,
                         out: mod_buf.ptr(),
                         tokens: active_tokens as u32,
                         dim: d as u32,
@@ -745,7 +927,7 @@ impl QwenImage21DiT {
                     linear.forward(
                         ops,
                         stream,
-                        &blk.mlp_gate_up.weight,
+                        &blk.mlp_gate_up,
                         mod_buf.ptr().offset(byte_off),
                         mlp_gu.ptr(),
                         chunk,
@@ -762,7 +944,7 @@ impl QwenImage21DiT {
                     linear.forward(
                         ops,
                         stream,
-                        &blk.mlp_out.weight,
+                        &blk.mlp_out,
                         mlp_act.ptr(),
                         norm_buf.ptr().offset(byte_off),
                         chunk,
@@ -776,7 +958,7 @@ impl QwenImage21DiT {
                         residual: hidden.ptr(),
                         sublayer: norm_buf.ptr(),
                         gate: gate2,
-                        mod_indices: mod_indices.as_ref().map(GpuBuffer::ptr),
+                        mod_indices,
                         tokens: active_tokens as u32,
                         dim: d as u32,
                         mod_stride: (4 * d) as u32,
@@ -784,117 +966,83 @@ impl QwenImage21DiT {
                     },
                 )?;
             }
-            if streamed_blk.is_some() {
-                stream.synchronize()?;
+            if let BlockStore::Streamed(blocks) = &mut self.blocks {
+                blocks.staging.end_compute(i, stream)?;
             }
 
-            // First-Block Residual Delta Cache (TeaCache): check block-0 L1 delta after layer 0.
             if i == 0
                 && !extract_cache
                 && let Some(fbc) = fb_cache.as_deref_mut()
             {
-                let h_bytes = active_tokens * d * 2;
-                let h_elems = (active_tokens * d) as u64;
-                if fbc.sums_gpu.is_none() {
-                    fbc.sums_gpu = Some(GpuBuffer::alloc(8)?);
-                }
-                let can_probe = allow_fb_skip
-                    && fbc.consecutive_skips == 0
-                    && fbc.prev_blk0.as_ref().is_some_and(|b| b.bytes() == h_bytes)
-                    && fbc
-                        .prev_residual
-                        .as_ref()
-                        .is_some_and(|b| b.bytes() == h_bytes);
-                let mut skipped = false;
-                if can_probe {
-                    let prev_b0 = fbc.prev_blk0.as_ref().unwrap();
-                    let prev_res = fbc.prev_residual.as_ref().unwrap();
-                    let sums = fbc.sums_gpu.as_ref().unwrap();
+                let elems = (active_tokens * d) as u64;
+                fbc.skipped = if let Some(skip) = follow_skip {
+                    skip
+                } else if allow_fb_skip && fbc.ready && !fbc.skipped {
                     unsafe {
-                        ops.l1_diff_bf16(stream, hidden.ptr(), prev_b0.ptr(), sums.ptr(), h_elems)?;
+                        ops.l1_diff_bf16(
+                            stream,
+                            hidden.ptr(),
+                            fbc.prev_blk0.ptr(),
+                            fbc.sums.ptr(),
+                            elems,
+                        )?;
                     }
                     stream.synchronize()?;
-                    let sr = sums.read_f32(2)?;
-                    let rel = if sr[1] > 1e-6 { sr[0] / sr[1] } else { 1.0 };
-                    if fbc.accum_rel_l1 + rel < fbc.threshold {
-                        fbc.accum_rel_l1 += rel;
-                        fbc.consecutive_skips += 1;
-                        fbc.skipped_steps += 1;
-                        unsafe {
-                            ops.add_inplace(stream, hidden.ptr(), prev_res.ptr(), h_elems as u32)?;
-                        }
-                        skipped = true;
+                    let sums = fbc.sums.read_f32(2)?;
+                    let relative = if sums[1] > 1e-6 {
+                        sums[0] / sums[1]
                     } else {
-                        fbc.accum_rel_l1 = 0.0;
-                        fbc.consecutive_skips = 0;
-                    }
+                        1.0
+                    };
+                    relative < fbc.threshold
                 } else {
-                    fbc.accum_rel_l1 = 0.0;
-                    fbc.consecutive_skips = 0;
-                }
-                if skipped {
-                    // Prevent updating `prev_residual` after the loop since we reused it.
+                    false
+                };
+                if fbc.skipped {
+                    unsafe {
+                        ops.add_inplace(stream, hidden.ptr(), fbc.residual.ptr(), elems as u32)?;
+                    }
                     fb_cache = None;
                     break;
                 }
-                // Snapshot block-0 output so we can compute `prev_residual = h_final - h_blk0` after layer 31.
-                if fbc.prev_blk0.as_ref().is_none_or(|b| b.bytes() != h_bytes) {
-                    stream.synchronize()?;
-                    fbc.prev_blk0 = Some(GpuBuffer::alloc(h_bytes)?);
-                }
-                let prev_b0 = fbc.prev_blk0.as_ref().unwrap();
                 unsafe {
-                    prev_b0
-                        .ptr()
-                        .copy_from_device_async(hidden.ptr(), h_bytes, stream)?;
-                }
-            }
-        }
-
-        if !extract_cache
-            && let Some(fbc) = fb_cache
-            && let Some(prev_b0) = &fbc.prev_blk0
-        {
-            let h_bytes = active_tokens * d * 2;
-            if prev_b0.bytes() == h_bytes {
-                if fbc
-                    .prev_residual
-                    .as_ref()
-                    .is_none_or(|b| b.bytes() != h_bytes)
-                {
-                    stream.synchronize()?;
-                    fbc.prev_residual = Some(GpuBuffer::alloc(h_bytes)?);
-                }
-                let prev_res = fbc.prev_residual.as_ref().unwrap();
-                unsafe {
-                    ops.sub_bf16(
-                        stream,
+                    fbc.prev_blk0.ptr().copy_from_device_async(
                         hidden.ptr(),
-                        prev_b0.ptr(),
-                        prev_res.ptr(),
-                        (active_tokens * d) as u64,
+                        elems as usize * 2,
+                        stream,
                     )?;
                 }
             }
+            staged = next;
         }
 
-        if extract_cache {
+        if !extract_cache && let Some(fbc) = fb_cache {
+            unsafe {
+                ops.sub_bf16(
+                    stream,
+                    hidden.ptr(),
+                    fbc.prev_blk0.ptr(),
+                    fbc.residual.ptr(),
+                    (active_tokens * d) as u64,
+                )?;
+            }
+            fbc.ready = true;
+        }
+
+        if let Some((cos, sin)) = target_rope {
+            let (k_layers, v_layers) = new_kv.into_iter().unzip();
             *cache = Some(PrefixKvCache {
                 prefix_len,
-                target_frame_pos,
-                k_layers: new_k_layers,
-                v_layers: new_v_layers,
+                cos,
+                sin,
+                k_layers,
+                v_layers,
             });
         }
 
         // 3. Final norm + proj_out on target tokens only (`[active_tokens - target_tokens..]`).
         let target_offset = (active_tokens - target_tokens) * d * 2;
         let target_ptr = hidden.ptr().offset(target_offset);
-        let out_norm = GpuBuffer::alloc(target_tokens * d * 2)?;
-        let out_mod = GpuBuffer::alloc(target_tokens * d * 2)?;
-        let out_bf16 = GpuBuffer::alloc(target_tokens * self.cfg.out_channels * 2)?;
-        let out_f32 = GpuBuffer::alloc(target_tokens * self.cfg.out_channels * 4)?;
-
         unsafe {
             ops.layernorm_bf16(
                 stream,
@@ -902,7 +1050,7 @@ impl QwenImage21DiT {
                     x: target_ptr,
                     weight: None,
                     bias: None,
-                    out: out_norm.ptr(),
+                    out: norm_buf.ptr(),
                     rows: target_tokens as u32,
                     dim: d as u32,
                     eps: self.cfg.eps,
@@ -911,11 +1059,11 @@ impl QwenImage21DiT {
             ops.adaln_modulate_bf16(
                 stream,
                 &AdalnModulateArgs {
-                    x_norm: out_norm.ptr(),
+                    x_norm: norm_buf.ptr(),
                     scale: final_scale_gpu.ptr(),
                     shift: None,
                     mod_indices: None,
-                    out: out_mod.ptr(),
+                    out: mod_buf.ptr(),
                     tokens: target_tokens as u32,
                     dim: d as u32,
                     mod_stride: d as u32,
@@ -925,7 +1073,7 @@ impl QwenImage21DiT {
                 ops,
                 stream,
                 &self.proj_out.weight,
-                out_mod.ptr(),
+                mod_buf.ptr(),
                 out_bf16.ptr(),
                 target_tokens,
                 &[],
@@ -933,12 +1081,14 @@ impl QwenImage21DiT {
             ops.bf16_to_f32(
                 stream,
                 out_bf16.ptr(),
-                out_f32.ptr(),
+                velocity,
                 (target_tokens * self.cfg.out_channels) as u64,
             )?;
         }
-        stream.synchronize()?;
-        out_f32.read_f32(target_tokens * self.cfg.out_channels)
+        if extract_cache {
+            stream.synchronize()?;
+        }
+        Ok(())
     }
 
     fn compute_modulation(
@@ -946,22 +1096,24 @@ impl QwenImage21DiT {
         ops: &KernelOps,
         linear: &MediaLinearRunner,
         stream: &Stream,
-        timestep: f32,
-    ) -> Result<(GpuBuffer, GpuBuffer)> {
+        timestep_input: DevicePtr,
+        workspace: &DitWorkspace,
+    ) -> Result<()> {
         let d = self.cfg.hidden_dim();
-        let sin_t = sinusoidal_timestep_embed(&[timestep, 0.0], 256);
-        let t_in = GpuBuffer::from_bytes(&f32_to_bf16_bytes(&sin_t))?;
-        let t_mid = GpuBuffer::alloc(2 * d * 2)?;
-        let t_emb = GpuBuffer::alloc(2 * d * 2)?;
-        let mod_out = GpuBuffer::alloc(2 * 4 * d * 2)?;
-        let final_scale = GpuBuffer::alloc(d * 2)?;
+        let DitWorkspace {
+            t_mid,
+            t_emb,
+            mod_gpu,
+            final_scale_gpu,
+            ..
+        } = workspace;
 
         unsafe {
             linear.forward(
                 ops,
                 stream,
                 &self.t_lin1.weight,
-                t_in.ptr(),
+                timestep_input,
                 t_mid.ptr(),
                 2,
                 &[],
@@ -982,7 +1134,7 @@ impl QwenImage21DiT {
                 stream,
                 &self.modulation.weight,
                 t_emb.ptr(),
-                mod_out.ptr(),
+                mod_gpu.ptr(),
                 2,
                 &[],
             )?;
@@ -991,13 +1143,12 @@ impl QwenImage21DiT {
                 stream,
                 &self.norm_out_lin.weight,
                 t_emb.ptr(),
-                final_scale.ptr(),
+                final_scale_gpu.ptr(),
                 1,
                 &[],
             )?;
         }
-        stream.synchronize()?;
-        Ok((mod_out, final_scale))
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -1006,22 +1157,22 @@ impl QwenImage21DiT {
         ops: &KernelOps,
         linear: &MediaLinearRunner,
         stream: &Stream,
-        target_latents_f32: &[f32],
+        target_latents: DevicePtr,
         cond_latents: &[(Vec<f32>, usize, usize)],
         txt_embeds_bf16: &[u8],
         txt_seq_len: usize,
         image_pad_mask: &[bool],
         lh: usize,
         lw: usize,
+        hidden: &GpuBuffer,
     ) -> Result<(
-        GpuBuffer,
         usize,
         usize,
         i32,
         Vec<PrefixSegment>,
         GpuBuffer,
         GpuBuffer,
-        Option<GpuBuffer>,
+        GpuBuffer,
     )> {
         let d = self.cfg.hidden_dim();
         let ctx_d = self.cfg.context_in_dim;
@@ -1089,17 +1240,18 @@ impl QwenImage21DiT {
             cond_tokens += ch_h * ch_w;
         }
         let target_tokens = lh * lw;
-        if target_latents_f32.len() != target_tokens * self.cfg.in_channels {
-            return Err(EngineError::InvalidMediaRequest(format!(
-                "target latent length {} != expected {}",
-                target_latents_f32.len(),
-                target_tokens * self.cfg.in_channels
-            )));
-        }
-        all_img_f32.extend_from_slice(target_latents_f32);
         let total_img_tokens = cond_tokens + target_tokens;
-
-        let img_in_buf = GpuBuffer::from_bytes(&f32_to_bf16_bytes(&all_img_f32))?;
+        let prefix_bytes = f32_to_bf16_bytes(&all_img_f32);
+        let img_in_buf = GpuBuffer::alloc(total_img_tokens * self.cfg.in_channels * 2)?;
+        img_in_buf.write_from_host_on_stream(stream, &prefix_bytes)?;
+        unsafe {
+            ops.f32_to_bf16(
+                stream,
+                target_latents,
+                img_in_buf.ptr().offset(prefix_bytes.len()),
+                (target_tokens * self.cfg.in_channels) as u64,
+            )?;
+        }
         let img_proj = GpuBuffer::alloc(total_img_tokens * d * 2)?;
         unsafe {
             linear.forward(
@@ -1117,55 +1269,59 @@ impl QwenImage21DiT {
         // tokens), matching `QwenImage21Transformer2DModel.forward`, and append target tokens.
         let mut joint_is_img: Vec<bool> = Vec::new();
         let row_bytes = d * 2;
-        let hidden = if cond_latents.is_empty() {
-            joint_is_img.resize(txt_seq_len, false);
-            joint_is_img.resize(txt_seq_len + target_tokens, true);
-            let h = GpuBuffer::alloc((txt_seq_len + target_tokens) * row_bytes)?;
-            unsafe {
-                h.ptr()
-                    .copy_from_device_async(txt_proj.ptr(), txt_seq_len * row_bytes, stream)?;
-                h.ptr()
-                    .offset(txt_seq_len * row_bytes)
-                    .copy_from_device_async(img_proj.ptr(), target_tokens * row_bytes, stream)?;
-            }
-            stream.synchronize()?;
-            h
-        } else {
-            stream.synchronize()?;
-            let txt_host = txt_proj.read_to_vec(txt_seq_len * row_bytes)?;
-            let img_host = img_proj.read_to_vec(total_img_tokens * row_bytes)?;
-            let mut joint_host = Vec::new();
-            let mut cond_cursor = 0usize;
-            let mut img_idx = 0usize;
-            let mut i = 0usize;
-            while i < txt_seq_len {
-                if image_pad_mask.get(i).copied().unwrap_or(false) {
-                    // Consume contiguous run of `<|image_pad|>` tokens for one condition image.
-                    while i < txt_seq_len && image_pad_mask.get(i).copied().unwrap_or(false) {
-                        i += 1;
-                    }
-                    if let Some((_, ch_h, ch_w)) = cond_latents.get(img_idx) {
-                        let count = ch_h * ch_w;
-                        joint_host.extend_from_slice(
-                            &img_host[cond_cursor * row_bytes..(cond_cursor + count) * row_bytes],
-                        );
-                        joint_is_img.extend(std::iter::repeat_n(true, count));
-                        cond_cursor += count;
-                        img_idx += 1;
-                    }
-                } else {
-                    joint_host.extend_from_slice(&txt_host[i * row_bytes..(i + 1) * row_bytes]);
-                    joint_is_img.push(false);
+        let mut cond_cursor = 0usize;
+        let mut img_idx = 0usize;
+        let mut i = 0usize;
+        while i < txt_seq_len {
+            let dst = hidden.ptr().offset(joint_is_img.len() * row_bytes);
+            if !cond_latents.is_empty() && image_pad_mask.get(i).copied().unwrap_or(false) {
+                while i < txt_seq_len && image_pad_mask.get(i).copied().unwrap_or(false) {
                     i += 1;
                 }
+                if let Some((_, ch_h, ch_w)) = cond_latents.get(img_idx) {
+                    let count = ch_h * ch_w;
+                    unsafe {
+                        dst.copy_from_device_async(
+                            img_proj.ptr().offset(cond_cursor * row_bytes),
+                            count * row_bytes,
+                            stream,
+                        )?;
+                    }
+                    joint_is_img.extend(std::iter::repeat_n(true, count));
+                    cond_cursor += count;
+                    img_idx += 1;
+                }
+            } else {
+                let start = i;
+                i += 1;
+                while i < txt_seq_len
+                    && (cond_latents.is_empty() || !image_pad_mask.get(i).copied().unwrap_or(false))
+                {
+                    i += 1;
+                }
+                unsafe {
+                    dst.copy_from_device_async(
+                        txt_proj.ptr().offset(start * row_bytes),
+                        (i - start) * row_bytes,
+                        stream,
+                    )?;
+                }
+                joint_is_img.resize(joint_is_img.len() + i - start, false);
             }
-            // Append any remaining condition tokens (defensive fallback) + target tokens.
-            let tail_start = cond_cursor * row_bytes;
-            joint_host.extend_from_slice(&img_host[tail_start..]);
-            let tail_tokens = total_img_tokens - cond_cursor;
-            joint_is_img.extend(std::iter::repeat_n(true, tail_tokens));
-            GpuBuffer::from_bytes(&joint_host)?
-        };
+        }
+        let tail_tokens = total_img_tokens - cond_cursor;
+        unsafe {
+            hidden
+                .ptr()
+                .offset(joint_is_img.len() * row_bytes)
+                .copy_from_device_async(
+                    img_proj.ptr().offset(cond_cursor * row_bytes),
+                    tail_tokens * row_bytes,
+                    stream,
+                )?;
+        }
+        joint_is_img.extend(std::iter::repeat_n(true, tail_tokens));
+        stream.synchronize()?;
 
         let active_tokens = joint_is_img.len();
         let prefix_len = active_tokens - target_tokens;
@@ -1184,78 +1340,13 @@ impl QwenImage21DiT {
         let (cos_h, sin_h, target_frame_pos) =
             build_qwen_image21_rope_full(&self.cfg.axes_dims_rope, &img_shapes, &joint_is_img);
         Ok((
-            hidden,
             active_tokens,
             prefix_len,
             target_frame_pos,
             prefix_segments,
             GpuBuffer::from_f32(&cos_h)?,
             GpuBuffer::from_f32(&sin_h)?,
-            Some(mod_gpu),
-        ))
-    }
-
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    fn build_target_only_sequence(
-        &self,
-        ops: &KernelOps,
-        linear: &MediaLinearRunner,
-        stream: &Stream,
-        target_latents_f32: &[f32],
-        prefix_len: usize,
-        target_frame_pos: i32,
-        lh: usize,
-        lw: usize,
-    ) -> Result<(
-        GpuBuffer,
-        usize,
-        usize,
-        i32,
-        Vec<PrefixSegment>,
-        GpuBuffer,
-        GpuBuffer,
-        Option<GpuBuffer>,
-    )> {
-        let d = self.cfg.hidden_dim();
-        let target_tokens = lh * lw;
-        let expected_target_elems =
-            target_tokens
-                .checked_mul(self.cfg.in_channels)
-                .ok_or_else(|| {
-                    EngineError::InvalidMediaRequest("target latent size overflow".into())
-                })?;
-        if target_latents_f32.len() != expected_target_elems {
-            return Err(EngineError::InvalidMediaRequest(format!(
-                "target latent length {} != expected {expected_target_elems} ({lh}x{lw}x{})",
-                target_latents_f32.len(),
-                self.cfg.in_channels
-            )));
-        }
-        let img_in_buf = GpuBuffer::from_bytes(&f32_to_bf16_bytes(target_latents_f32))?;
-        let hidden = GpuBuffer::alloc(target_tokens * d * 2)?;
-        unsafe {
-            linear.forward(
-                ops,
-                stream,
-                &self.img_in.weight,
-                img_in_buf.ptr(),
-                hidden.ptr(),
-                target_tokens,
-                &[],
-            )?;
-        }
-        stream.synchronize()?;
-        let (cos_h, sin_h) =
-            build_qwen_image21_rope_target_only(&self.cfg.axes_dims_rope, target_frame_pos, lh, lw);
-        Ok((
-            hidden,
-            target_tokens,
-            prefix_len,
-            target_frame_pos,
-            Vec::new(),
-            GpuBuffer::from_f32(&cos_h)?,
-            GpuBuffer::from_f32(&sin_h)?,
-            None,
+            mod_gpu,
         ))
     }
 }

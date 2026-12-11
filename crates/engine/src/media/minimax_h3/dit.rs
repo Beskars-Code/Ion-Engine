@@ -11,11 +11,12 @@ use ion_hal::{Context, DevicePtr, Stream};
 use ion_kernels::KernelOps;
 use ion_kernels::linear::{LoraBranch, MediaLinearRunner, MediaLinearWeight};
 use ion_kernels::ops::{
-    AdalnGateAddArgs, AdalnModulateArgs, AttentionMaskMode, DenseSdpaArgs, RmsNormArgs,
+    AdalnGateAddArgs, AdalnModulateArgs, AttentionMaskMode, DenseSdpaArgs, MediaStep, RmsNormArgs,
     RopeTableArgs,
 };
 use ion_model::{LoraAdapter, LoraTargetMapping, MiniMaxH3DiTConfig, WeightIndex};
 
+use super::ClipTiming;
 use crate::error::{EngineError, Result};
 use crate::media::streaming::{
     DoubleBufferedStaging, GpuBuffer, LoadedLinear, StagingSlot, estimate_staged_bytes,
@@ -34,12 +35,47 @@ pub struct KeyframeCond {
     pub patches_f32: Vec<f32>,
 }
 
-/// Output velocities from one `MiniMax-H3` DiT step.
-pub struct H3StepVelocities {
-    /// Video patch velocity `[lt * (lh/2) * (lw/2), 96]` F32.
-    pub video_patches_f32: Vec<f32>,
-    /// Stereo audio velocity `[2 * audio_steps, 32]` F32 (empty when audio disabled).
-    pub audio_f32: Vec<f32>,
+pub(super) struct H3Conditioning {
+    text: GpuBuffer,
+    txt_len: usize,
+    cos: GpuBuffer,
+    sin: GpuBuffer,
+    tags: GpuBuffer,
+}
+
+pub(super) struct H3Workspace {
+    video_tokens: usize,
+    cond_tokens: usize,
+    aud_tokens: usize,
+    v_in: GpuBuffer,
+    v_emb: GpuBuffer,
+    a_in: GpuBuffer,
+    hidden: GpuBuffer,
+    raw_mod: GpuBuffer,
+    mod_rows: GpuBuffer,
+    norm_buf: GpuBuffer,
+    mod_buf: GpuBuffer,
+    qkv_buf: GpuBuffer,
+    q_buf: GpuBuffer,
+    k_buf: GpuBuffer,
+    v_buf: GpuBuffer,
+    attn_buf: GpuBuffer,
+    proj_buf: GpuBuffer,
+    ffn_gu: GpuBuffer,
+    ffn_act: GpuBuffer,
+    final_mod: GpuBuffer,
+    v_bf16: GpuBuffer,
+    a_bf16: GpuBuffer,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct H3StepInput {
+    pub video: DevicePtr,
+    pub audio: Option<DevicePtr>,
+    pub video_velocity: DevicePtr,
+    pub audio_velocity: Option<DevicePtr>,
+    pub curves: DevicePtr,
+    pub carry: f32,
 }
 
 struct LoadedLora {
@@ -284,14 +320,14 @@ impl MiniMaxH3DiT {
 
     /// Runs `condition_proj` -> `token_refiner.blocks.{0,1}` -> `token_refiner.final_norm`
     /// once per prompt so all denoising steps reuse the refined text tokens.
-    pub fn refine_text(
+    fn refine_text(
         &self,
         ops: &KernelOps,
         linear: &MediaLinearRunner,
         stream: &Stream,
         txt_bf16: &[u8],
         txt_len: usize,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<GpuBuffer> {
         let h = self.cfg.hidden_size;
         let cond_proj = LoadedLinear::load_checked(
             &self.weights,
@@ -359,101 +395,186 @@ impl MiniMaxH3DiT {
             )?;
         }
         stream.synchronize()?;
-        out.read_to_vec(txt_len * h * 2)
+        Ok(out)
     }
 
-    /// Executes one full 50-layer denoising step over `[text; video; cond_frames; audio]`.
     #[allow(clippy::too_many_arguments)]
-    pub fn forward_step(
-        &mut self,
+    pub(super) fn conditioning(
+        &self,
         ops: &KernelOps,
         linear: &MediaLinearRunner,
         stream: &Stream,
-        refined_txt_bf16: &[u8],
+        text: &[u8],
         txt_len: usize,
-        video_patches_f32: &[f32],
         lt: usize,
         lh: usize,
         lw: usize,
         keyframes: &[KeyframeCond],
-        audio_f32: &[f32],
+        timing: ClipTiming,
         audio_steps: usize,
-        sigma_video: f32,
-        sigma_audio: f32,
-    ) -> Result<H3StepVelocities> {
-        let h = self.cfg.hidden_size;
-        if lh % self.cfg.patch_size[1] != 0 || lw % self.cfg.patch_size[2] != 0 {
-            return Err(EngineError::InvalidMediaRequest(format!(
-                "latent grid {lh}x{lw} not divisible by patch_size {:?}",
-                self.cfg.patch_size
-            )));
-        }
-        let ph = lh / self.cfg.patch_size[1];
-        let pw = lw / self.cfg.patch_size[2];
-        let vid_tokens = lt * ph * pw;
-        let cond_tokens: usize = keyframes.iter().map(|_| ph * pw).sum();
-        let aud_tokens = if audio_f32.is_empty() {
-            0
-        } else {
-            audio_steps * 2
-        };
-        let total_tokens = txt_len + vid_tokens + cond_tokens + aud_tokens;
+        workspace: &H3Workspace,
+    ) -> Result<H3Conditioning> {
+        let text = self.refine_text(ops, linear, stream, text, txt_len)?;
+        let positions = build_joint_positions(txt_len, lt, lh, lw, keyframes, timing, audio_steps);
+        let (cos, sin) = build_h3_rope(&positions, &self.rope_inv_freq);
+        let mut tags = vec![1u32; txt_len];
+        tags.resize(txt_len + workspace.video_tokens, 0);
+        tags.resize(txt_len + workspace.video_tokens + workspace.cond_tokens, 3);
+        tags.resize(positions.len(), 2);
+        Ok(H3Conditioning {
+            text,
+            txt_len,
+            cos: GpuBuffer::from_f32(&cos)?,
+            sin: GpuBuffer::from_f32(&sin)?,
+            tags: GpuBuffer::from_u32(&tags)?,
+        })
+    }
 
-        // 1. Validate every input slice against projected dimensions before GPU upload.
-        let vid_patch_dim = self.cfg.latents_dim
-            * self.cfg.patch_size[0]
-            * self.cfg.patch_size[1]
-            * self.cfg.patch_size[2];
-        let expected_txt_bytes = txt_len.checked_mul(h * 2).ok_or_else(|| {
-            EngineError::InvalidMediaRequest("refined text buffer size overflow".into())
-        })?;
-        if refined_txt_bf16.len() != expected_txt_bytes {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn workspace(
+        &self,
+        stream: &Stream,
+        txt_len: usize,
+        lt: usize,
+        lh: usize,
+        lw: usize,
+        keyframes: &[KeyframeCond],
+        audio_steps: usize,
+    ) -> Result<H3Workspace> {
+        let h = self.cfg.hidden_size;
+        let [_, patch_h, patch_w] = self.cfg.patch_size;
+        if lh % patch_h != 0 || lw % patch_w != 0 {
             return Err(EngineError::InvalidMediaRequest(format!(
-                "refined text bytes {} != expected {expected_txt_bytes}",
-                refined_txt_bf16.len()
+                "latent grid {lh}x{lw} not divisible by patch size {patch_h}x{patch_w}"
             )));
         }
-        let expected_vid_elems = vid_tokens.checked_mul(vid_patch_dim).ok_or_else(|| {
-            EngineError::InvalidMediaRequest("video patch buffer size overflow".into())
-        })?;
-        if video_patches_f32.len() != expected_vid_elems {
-            return Err(EngineError::InvalidMediaRequest(format!(
-                "video patch length {} != expected {expected_vid_elems}",
-                video_patches_f32.len()
-            )));
-        }
-        let expected_kf_elems = (ph * pw).checked_mul(vid_patch_dim).ok_or_else(|| {
-            EngineError::InvalidMediaRequest("keyframe patch buffer size overflow".into())
-        })?;
-        for kf in keyframes {
-            if kf.patches_f32.len() != expected_kf_elems {
-                return Err(EngineError::InvalidMediaRequest(format!(
-                    "keyframe patch length {} != expected {expected_kf_elems}",
-                    kf.patches_f32.len()
-                )));
+        let spatial_tokens = lh / patch_h * (lw / patch_w);
+        let video_tokens = lt * spatial_tokens;
+        let cond_tokens = keyframes.len() * spatial_tokens;
+        let aud_tokens = audio_steps * 2;
+        let tokens = txt_len + video_tokens + cond_tokens + aud_tokens;
+        let attn_dim = self.cfg.attn_inner_dim();
+        let mlp_chunk = tokens.min(MLP_TOKEN_CHUNK);
+        let workspace = H3Workspace {
+            video_tokens,
+            cond_tokens,
+            aud_tokens,
+            v_in: GpuBuffer::alloc(
+                (video_tokens + cond_tokens)
+                    * self.cfg.latents_dim
+                    * self.cfg.patch_size.iter().product::<usize>()
+                    * 2,
+            )?,
+            v_emb: GpuBuffer::alloc((video_tokens + cond_tokens) * h * 2)?,
+            a_in: GpuBuffer::alloc(aud_tokens * self.cfg.audio_latents_dim * 2)?,
+            hidden: GpuBuffer::alloc(tokens * h * 2)?,
+            raw_mod: GpuBuffer::alloc(3 * 18 * h * 2)?,
+            mod_rows: GpuBuffer::alloc(4 * 6 * h * 2)?,
+            norm_buf: GpuBuffer::alloc(tokens * h * 2)?,
+            mod_buf: GpuBuffer::alloc(tokens * h * 2)?,
+            qkv_buf: GpuBuffer::alloc(tokens * 3 * attn_dim * 2)?,
+            q_buf: GpuBuffer::alloc(tokens * attn_dim * 2)?,
+            k_buf: GpuBuffer::alloc(tokens * attn_dim * 2)?,
+            v_buf: GpuBuffer::alloc(tokens * attn_dim * 2)?,
+            attn_buf: GpuBuffer::alloc(tokens * attn_dim * 2)?,
+            proj_buf: GpuBuffer::alloc(tokens * h * 2)?,
+            ffn_gu: GpuBuffer::alloc(mlp_chunk * 2 * self.cfg.ffn_hidden_size * 2)?,
+            ffn_act: GpuBuffer::alloc(mlp_chunk * self.cfg.ffn_hidden_size * 2)?,
+            final_mod: GpuBuffer::alloc(2 * 2 * h * 2)?,
+            v_bf16: GpuBuffer::alloc(video_tokens * 96 * 2)?,
+            a_bf16: GpuBuffer::alloc(aud_tokens * 32 * 2)?,
+        };
+        if cond_tokens > 0 {
+            let dim = self.cfg.latents_dim * self.cfg.patch_size.iter().product::<usize>();
+            let mut patches = Vec::with_capacity(cond_tokens * dim);
+            for keyframe in keyframes {
+                if keyframe.patches_f32.len() != spatial_tokens * dim {
+                    return Err(EngineError::InvalidMediaRequest(
+                        "keyframe patch length does not match the latent grid".into(),
+                    ));
+                }
+                patches.extend_from_slice(&keyframe.patches_f32);
             }
-        }
-        if aud_tokens > 0 {
-            let expected_aud_elems = aud_tokens
-                .checked_mul(self.cfg.audio_latents_dim)
-                .ok_or_else(|| {
-                    EngineError::InvalidMediaRequest("audio latent buffer size overflow".into())
-                })?;
-            if audio_f32.len() != expected_aud_elems {
-                return Err(EngineError::InvalidMediaRequest(format!(
-                    "audio latent length {} != expected {expected_aud_elems}",
-                    audio_f32.len()
-                )));
+            let static_cond_gpu = GpuBuffer::from_bytes(&f32_to_bf16_bytes(&patches))?;
+            unsafe {
+                workspace
+                    .v_in
+                    .ptr()
+                    .offset(video_tokens * dim * 2)
+                    .copy_from_device_async(static_cond_gpu.ptr(), cond_tokens * dim * 2, stream)?;
             }
+            stream.synchronize()?;
         }
-        let mut all_vid_f32 = Vec::with_capacity((vid_tokens + cond_tokens) * vid_patch_dim);
-        all_vid_f32.extend_from_slice(video_patches_f32);
-        for kf in keyframes {
-            all_vid_f32.extend_from_slice(&kf.patches_f32);
+        Ok(workspace)
+    }
+
+    pub(super) fn curve_inputs(&self, video: &[f32], audio: &[f32]) -> Result<GpuBuffer> {
+        let mut bytes = vec![0u8; video.len() * 256];
+        for (i, (&sigma_video, &sigma_audio)) in video.iter().zip(audio).enumerate() {
+            let t_v = 1.0 - sigma_video.max(1e-6);
+            let t_a = 1.0 - sigma_audio.max(1e-6);
+            let curve_v = interp_adaln_curve(&self.adaln_t_table, t_v);
+            let curve_a = interp_adaln_curve(&self.adaln_t_table, t_a);
+            let curve_clean = interp_adaln_curve(&self.adaln_t_table, 1.0);
+            let mut curves = [0.0; 24];
+            curves[..8].copy_from_slice(&curve_v);
+            curves[8..16].copy_from_slice(&curve_a);
+            curves[16..].copy_from_slice(&curve_clean);
+            bytes[i * 256..i * 256 + 48].copy_from_slice(&f32_to_bf16_bytes(&curves));
         }
-        let v_in = GpuBuffer::from_bytes(&f32_to_bf16_bytes(&all_vid_f32))?;
-        let v_emb = GpuBuffer::alloc((vid_tokens + cond_tokens) * h * 2)?;
+        GpuBuffer::from_bytes(&bytes)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn forward_step(
+        &mut self,
+        ops: &KernelOps,
+        linear: &MediaLinearRunner,
+        sampler: &MediaStep,
+        stream: &Stream,
+        conditioning: &H3Conditioning,
+        workspace: &H3Workspace,
+        input: H3StepInput,
+    ) -> Result<()> {
+        let h = self.cfg.hidden_size;
+        let H3Workspace {
+            video_tokens,
+            cond_tokens,
+            aud_tokens,
+            v_in,
+            v_emb,
+            a_in,
+            hidden,
+            raw_mod,
+            mod_rows,
+            norm_buf,
+            mod_buf,
+            qkv_buf,
+            q_buf,
+            k_buf,
+            v_buf,
+            attn_buf,
+            proj_buf,
+            ffn_gu,
+            ffn_act,
+            ..
+        } = workspace;
+        let (vid_tokens, cond_tokens, aud_tokens) = (*video_tokens, *cond_tokens, *aud_tokens);
+        let txt_len = conditioning.txt_len;
+        let total_tokens = txt_len + vid_tokens + cond_tokens + aud_tokens;
+        let mod_idx_gpu = &conditioning.tags;
+        let cos_gpu = &conditioning.cos;
+        let sin_gpu = &conditioning.sin;
+        let vid_patch_dim = self.cfg.latents_dim * self.cfg.patch_size.iter().product::<usize>();
+        let txt_bytes = txt_len * h * 2;
+        let vc_bytes = (vid_tokens + cond_tokens) * h * 2;
         unsafe {
+            ops.f32_to_bf16(
+                stream,
+                input.video,
+                v_in.ptr(),
+                (vid_tokens * vid_patch_dim) as u64,
+            )?;
             linear.forward(
                 ops,
                 stream,
@@ -463,96 +584,43 @@ impl MiniMaxH3DiT {
                 vid_tokens + cond_tokens,
                 &[],
             )?;
-        }
-
-        let (a_in, a_emb) = if aud_tokens > 0 {
-            let aud_proj = self
-                .audio_patch_proj
-                .as_ref()
-                .ok_or_else(|| EngineError::MissingWeight(self.k("audio_patch_proj.weight")))?;
-            let a_in = GpuBuffer::from_bytes(&f32_to_bf16_bytes(audio_f32))?;
-            let out = GpuBuffer::alloc(aud_tokens * h * 2)?;
-            unsafe {
+            hidden
+                .ptr()
+                .copy_from_device_async(conditioning.text.ptr(), txt_bytes, stream)?;
+            hidden
+                .ptr()
+                .offset(txt_bytes)
+                .copy_from_device_async(v_emb.ptr(), vc_bytes, stream)?;
+            if let Some(audio) = input.audio {
+                let aud_proj = self
+                    .audio_patch_proj
+                    .as_ref()
+                    .ok_or_else(|| EngineError::MissingWeight(self.k("audio_patch_proj.weight")))?;
+                let carry = if (input.carry - 1.0).abs() > 1e-6 {
+                    input.carry
+                } else {
+                    1.0
+                };
+                sampler.audio_input(
+                    stream,
+                    audio,
+                    a_in.ptr(),
+                    aud_tokens * self.cfg.audio_latents_dim,
+                    carry,
+                )?;
                 linear.forward(
                     ops,
                     stream,
                     &aud_proj.weight,
                     a_in.ptr(),
-                    out.ptr(),
+                    hidden.ptr().offset(txt_bytes + vc_bytes),
                     aud_tokens,
                     &[],
                 )?;
             }
-            (Some(a_in), Some(out))
-        } else {
-            (None, None)
-        };
-
-        // Assemble contiguous joint sequence `[text; video; cond; audio]`.
-        let hidden = GpuBuffer::alloc(total_tokens * h * 2)?;
-        let txt_bytes = txt_len * h * 2;
-        let vc_bytes = (vid_tokens + cond_tokens) * h * 2;
-        let txt_gpu = GpuBuffer::from_bytes(refined_txt_bf16)?;
-        unsafe {
-            hidden
-                .ptr()
-                .copy_from_device_async(txt_gpu.ptr(), txt_bytes, stream)?;
-            hidden
-                .ptr()
-                .offset(txt_bytes)
-                .copy_from_device_async(v_emb.ptr(), vc_bytes, stream)?;
-            if let Some(ae) = &a_emb {
-                hidden
-                    .ptr()
-                    .offset(txt_bytes + vc_bytes)
-                    .copy_from_device_async(ae.ptr(), aud_tokens * h * 2, stream)?;
-            }
         }
-        stream.synchronize()?;
-        drop((v_in, a_in, txt_gpu, v_emb, a_emb));
 
-        // 2. Build 3-axis RoPE positions and per-token stream tags (`0=video, 1=text, 2=audio, 3=cond`).
-        let positions =
-            build_joint_positions(txt_len, lt, lh, lw, keyframes, audio_steps, aud_tokens > 0);
-        let (cos_h, sin_h) = build_h3_rope(&positions, &self.rope_inv_freq);
-        let cos_gpu = GpuBuffer::from_f32(&cos_h)?;
-        let sin_gpu = GpuBuffer::from_f32(&sin_h)?;
-
-        // Mod indices: 0=video (t_v), 1=text (t_v), 2=audio (t_a), 3=cond (t=1.0 clean).
-        let mut mod_idx = Vec::with_capacity(total_tokens);
-        mod_idx.resize(txt_len, 1u32);
-        mod_idx.resize(txt_len + vid_tokens, 0u32);
-        mod_idx.resize(txt_len + vid_tokens + cond_tokens, 3u32);
-        mod_idx.resize(total_tokens, 2u32);
-        let mod_idx_gpu = GpuBuffer::from_u32(&mod_idx)?;
-
-        let t_v = 1.0 - sigma_video.max(1e-6);
-        let t_a = 1.0 - sigma_audio.max(1e-6);
-        let curve_v = interp_adaln_curve(&self.adaln_t_table, t_v);
-        let curve_a = interp_adaln_curve(&self.adaln_t_table, t_a);
-        let curve_clean = interp_adaln_curve(&self.adaln_t_table, 1.0);
-        // 3 curve rows `[t_v, t_a, t_clean]` fed to `adaln_proj`.
-        let mut curves = Vec::with_capacity(24);
-        curves.extend_from_slice(&curve_v);
-        curves.extend_from_slice(&curve_a);
-        curves.extend_from_slice(&curve_clean);
-        let curves_gpu = GpuBuffer::from_bytes(&f32_to_bf16_bytes(&curves))?;
-
-        // Reusable activation buffers for all 50 blocks (MLP chunked to cap VRAM on long clips).
-        let attn_dim = self.cfg.attn_inner_dim();
         let mlp_chunk = total_tokens.min(MLP_TOKEN_CHUNK);
-        let raw_mod = GpuBuffer::alloc(3 * 18 * h * 2)?;
-        let mod_rows = GpuBuffer::alloc(4 * 6 * h * 2)?;
-        let norm_buf = GpuBuffer::alloc(total_tokens * h * 2)?;
-        let mod_buf = GpuBuffer::alloc(total_tokens * h * 2)?;
-        let qkv_buf = GpuBuffer::alloc(total_tokens * 3 * attn_dim * 2)?;
-        let q_buf = GpuBuffer::alloc(total_tokens * attn_dim * 2)?;
-        let k_buf = GpuBuffer::alloc(total_tokens * attn_dim * 2)?;
-        let v_buf = GpuBuffer::alloc(total_tokens * attn_dim * 2)?;
-        let attn_buf = GpuBuffer::alloc(total_tokens * attn_dim * 2)?;
-        let proj_buf = GpuBuffer::alloc(total_tokens * h * 2)?;
-        let ffn_gu = GpuBuffer::alloc(mlp_chunk * 2 * self.cfg.ffn_hidden_size * 2)?;
-        let ffn_act = GpuBuffer::alloc(mlp_chunk * self.cfg.ffn_hidden_size * 2)?;
 
         // 3a. Execute all VRAM-resident blocks back-to-back with zero host synchronization.
         for block in &self.resident_blocks {
@@ -564,21 +632,21 @@ impl MiniMaxH3DiT {
                 &view,
                 total_tokens,
                 mlp_chunk,
-                &hidden,
-                &curves_gpu,
-                &mod_idx_gpu,
-                &raw_mod,
-                &mod_rows,
-                &norm_buf,
-                &mod_buf,
-                &qkv_buf,
-                &q_buf,
-                &k_buf,
-                &v_buf,
-                &attn_buf,
-                &proj_buf,
-                &ffn_gu,
-                &ffn_act,
+                hidden,
+                input.curves,
+                mod_idx_gpu,
+                raw_mod,
+                mod_rows,
+                norm_buf,
+                mod_buf,
+                qkv_buf,
+                q_buf,
+                k_buf,
+                v_buf,
+                attn_buf,
+                proj_buf,
+                ffn_gu,
+                ffn_act,
                 cos_gpu.ptr(),
                 sin_gpu.ptr(),
             )?;
@@ -592,34 +660,29 @@ impl MiniMaxH3DiT {
                 EngineError::InvalidMediaRequest("missing tail staging buffer".into())
             })?;
             let tail_res = (|| -> Result<()> {
-                let mut cur_view = {
-                    let slot = staging.begin_pack(0)?;
-                    let view = stage_dit_block(
+                let mut cur_view = staging.prefetch(0, |slot| {
+                    stage_dit_block(
                         &self.cfg,
                         &self.weights,
                         self.prefix,
                         self.lora.as_ref(),
                         first_tail,
                         slot,
-                    )?;
-                    staging.commit_copy(0)?;
-                    view
-                };
+                    )
+                })?;
                 for offset in 0..tail_count {
                     let cur = offset & 1;
                     let next_view = if offset + 1 < tail_count {
-                        let next_slot = cur ^ 1;
-                        let slot = staging.begin_pack(next_slot)?;
-                        let view = stage_dit_block(
-                            &self.cfg,
-                            &self.weights,
-                            self.prefix,
-                            self.lora.as_ref(),
-                            first_tail + offset + 1,
-                            slot,
-                        )?;
-                        staging.commit_copy(next_slot)?;
-                        Some(view)
+                        Some(staging.prefetch(cur ^ 1, |slot| {
+                            stage_dit_block(
+                                &self.cfg,
+                                &self.weights,
+                                self.prefix,
+                                self.lora.as_ref(),
+                                first_tail + offset + 1,
+                                slot,
+                            )
+                        })?)
                     } else {
                         None
                     };
@@ -631,48 +694,39 @@ impl MiniMaxH3DiT {
                         &cur_view,
                         total_tokens,
                         mlp_chunk,
-                        &hidden,
-                        &curves_gpu,
-                        &mod_idx_gpu,
-                        &raw_mod,
-                        &mod_rows,
-                        &norm_buf,
-                        &mod_buf,
-                        &qkv_buf,
-                        &q_buf,
-                        &k_buf,
-                        &v_buf,
-                        &attn_buf,
-                        &proj_buf,
-                        &ffn_gu,
-                        &ffn_act,
+                        hidden,
+                        input.curves,
+                        mod_idx_gpu,
+                        raw_mod,
+                        mod_rows,
+                        norm_buf,
+                        mod_buf,
+                        qkv_buf,
+                        q_buf,
+                        k_buf,
+                        v_buf,
+                        attn_buf,
+                        proj_buf,
+                        ffn_gu,
+                        ffn_act,
                         cos_gpu.ptr(),
                         sin_gpu.ptr(),
                     )?;
                     staging.end_compute(cur, stream)?;
-                    if let Some(nv) = next_view {
-                        cur_view = nv;
+                    if let Some(next_view) = next_view {
+                        cur_view = next_view;
                     }
                 }
-                staging.finish(stream)?;
                 Ok(())
             })();
+            if tail_res.is_err() {
+                let _ = staging.finish(stream);
+            }
             self.tail_staging = Some(staging);
             tail_res?;
         }
 
-        // 4. `final_layer`: AdaLN `[shift, scale]` -> `video_out` on video tokens + `audio_out` on audio tokens.
-        self.decode_final_heads(
-            ops,
-            linear,
-            stream,
-            &hidden,
-            &curves_gpu,
-            txt_len,
-            vid_tokens,
-            cond_tokens,
-            aud_tokens,
-        )
+        self.decode_final_heads(ops, linear, stream, workspace, txt_len, input)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -870,7 +924,7 @@ impl MiniMaxH3DiT {
         tokens: usize,
         mlp_chunk: usize,
         hidden: &GpuBuffer,
-        curves_gpu: &GpuBuffer,
+        curves: DevicePtr,
         mod_idx_gpu: &GpuBuffer,
         raw_mod: &GpuBuffer,
         mod_rows: &GpuBuffer,
@@ -904,15 +958,7 @@ impl MiniMaxH3DiT {
         //   row 2: curve 1 (t_a), tag 2 (audio)
         //   row 3: curve 2 (t_clean), tag 0 (cond frame)
         unsafe {
-            linear.forward(
-                ops,
-                stream,
-                &block.adaln_w,
-                curves_gpu.ptr(),
-                raw_mod.ptr(),
-                3,
-                &[],
-            )?;
+            linear.forward(ops, stream, &block.adaln_w, curves, raw_mod.ptr(), 3, &[])?;
             mod_rows
                 .ptr()
                 .copy_from_device_async(raw_mod.ptr(), 2 * slice_bytes, stream)?;
@@ -1131,21 +1177,30 @@ impl MiniMaxH3DiT {
         ops: &KernelOps,
         linear: &MediaLinearRunner,
         stream: &Stream,
-        hidden: &GpuBuffer,
-        curves_gpu: &GpuBuffer,
+        workspace: &H3Workspace,
         txt_len: usize,
-        vid_tokens: usize,
-        cond_tokens: usize,
-        aud_tokens: usize,
-    ) -> Result<H3StepVelocities> {
+        input: H3StepInput,
+    ) -> Result<()> {
         let h = self.cfg.hidden_size;
-        let final_mod = GpuBuffer::alloc(2 * 2 * h * 2)?; // curve 0 (video), curve 1 (audio)
+        let H3Workspace {
+            hidden,
+            final_mod,
+            norm_buf,
+            mod_buf,
+            v_bf16,
+            a_bf16,
+            video_tokens,
+            cond_tokens,
+            aud_tokens,
+            ..
+        } = workspace;
+        let (vid_tokens, cond_tokens, aud_tokens) = (*video_tokens, *cond_tokens, *aud_tokens);
         unsafe {
             linear.forward(
                 ops,
                 stream,
                 &self.final_adaln.weight,
-                curves_gpu.ptr(),
+                input.curves,
                 final_mod.ptr(),
                 2,
                 &[],
@@ -1153,17 +1208,13 @@ impl MiniMaxH3DiT {
         }
 
         let v_ptr = hidden.ptr().offset(txt_len * h * 2);
-        let v_norm = GpuBuffer::alloc(vid_tokens * h * 2)?;
-        let v_mod = GpuBuffer::alloc(vid_tokens * h * 2)?;
-        let v_bf16 = GpuBuffer::alloc(vid_tokens * 96 * 2)?;
-        let v_f32 = GpuBuffer::alloc(vid_tokens * 96 * 4)?;
         unsafe {
             ops.rmsnorm(
                 stream,
                 RmsNormArgs {
                     x: v_ptr,
                     weight: self.final_norm.ptr(),
-                    out: v_norm.ptr(),
+                    out: norm_buf.ptr(),
                     rows: vid_tokens as u32,
                     dim: h as u32,
                     eps: self.cfg.final_norm_eps,
@@ -1172,11 +1223,11 @@ impl MiniMaxH3DiT {
             ops.adaln_modulate_bf16(
                 stream,
                 &AdalnModulateArgs {
-                    x_norm: v_norm.ptr(),
+                    x_norm: norm_buf.ptr(),
                     scale: final_mod.ptr().offset(h * 2),
                     shift: Some(final_mod.ptr()),
                     mod_indices: None,
-                    out: v_mod.ptr(),
+                    out: mod_buf.ptr(),
                     tokens: vid_tokens as u32,
                     dim: h as u32,
                     mod_stride: (2 * h) as u32,
@@ -1186,25 +1237,26 @@ impl MiniMaxH3DiT {
                 ops,
                 stream,
                 &self.video_out.weight,
-                v_mod.ptr(),
+                mod_buf.ptr(),
                 v_bf16.ptr(),
                 vid_tokens,
                 &[],
             )?;
-            ops.bf16_to_f32(stream, v_bf16.ptr(), v_f32.ptr(), (vid_tokens * 96) as u64)?;
+            ops.bf16_to_f32(
+                stream,
+                v_bf16.ptr(),
+                input.video_velocity,
+                (vid_tokens * 96) as u64,
+            )?;
         }
 
-        let audio_f32 = if aud_tokens > 0 {
+        if let Some(audio_velocity) = input.audio_velocity {
             let aud_out_w = self.audio_out.as_ref().ok_or_else(|| {
                 EngineError::MissingWeight(self.k("final_layer.audio_out.weight"))
             })?;
             let a_ptr = hidden
                 .ptr()
                 .offset((txt_len + vid_tokens + cond_tokens) * h * 2);
-            let a_norm = GpuBuffer::alloc(aud_tokens * h * 2)?;
-            let a_mod = GpuBuffer::alloc(aud_tokens * h * 2)?;
-            let a_bf16 = GpuBuffer::alloc(aud_tokens * 32 * 2)?;
-            let a_f32 = GpuBuffer::alloc(aud_tokens * 32 * 4)?;
             let a_shift = final_mod.ptr().offset(2 * h * 2);
             let a_scale = final_mod.ptr().offset(3 * h * 2);
             unsafe {
@@ -1213,7 +1265,7 @@ impl MiniMaxH3DiT {
                     RmsNormArgs {
                         x: a_ptr,
                         weight: self.final_norm.ptr(),
-                        out: a_norm.ptr(),
+                        out: norm_buf.ptr(),
                         rows: aud_tokens as u32,
                         dim: h as u32,
                         eps: self.cfg.final_norm_eps,
@@ -1222,11 +1274,11 @@ impl MiniMaxH3DiT {
                 ops.adaln_modulate_bf16(
                     stream,
                     &AdalnModulateArgs {
-                        x_norm: a_norm.ptr(),
+                        x_norm: norm_buf.ptr(),
                         scale: a_scale,
                         shift: Some(a_shift),
                         mod_indices: None,
-                        out: a_mod.ptr(),
+                        out: mod_buf.ptr(),
                         tokens: aud_tokens as u32,
                         dim: h as u32,
                         mod_stride: (2 * h) as u32,
@@ -1236,25 +1288,20 @@ impl MiniMaxH3DiT {
                     ops,
                     stream,
                     &aud_out_w.weight,
-                    a_mod.ptr(),
+                    mod_buf.ptr(),
                     a_bf16.ptr(),
                     aud_tokens,
                     &[],
                 )?;
-                ops.bf16_to_f32(stream, a_bf16.ptr(), a_f32.ptr(), (aud_tokens * 32) as u64)?;
+                ops.bf16_to_f32(
+                    stream,
+                    a_bf16.ptr(),
+                    audio_velocity,
+                    (aud_tokens * 32) as u64,
+                )?;
             }
-            stream.synchronize()?;
-            a_f32.read_f32(aud_tokens * 32)?
-        } else {
-            stream.synchronize()?;
-            Vec::new()
-        };
-        let video_patches_f32 = v_f32.read_f32(vid_tokens * 96)?;
-
-        Ok(H3StepVelocities {
-            video_patches_f32,
-            audio_f32,
-        })
+        }
+        Ok(())
     }
 }
 
@@ -1465,14 +1512,15 @@ fn interp_adaln_curve(table: &[f32], t: f32) -> [f32; 8] {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_joint_positions(
     txt_len: usize,
     lt: usize,
     lh: usize,
     lw: usize,
     keyframes: &[KeyframeCond],
+    timing: ClipTiming,
     audio_steps: usize,
-    has_audio: bool,
 ) -> Vec<[f32; 3]> {
     let mut pos = Vec::new();
     for i in 0..txt_len {
@@ -1481,20 +1529,17 @@ fn build_joint_positions(
     let cursor = txt_len as f32;
     let (row_at, col_at) = spatial_grid_coords(lh, lw);
 
-    let mut t_acc = 0.0f32;
     for k in 0..lt {
-        let pt = cursor + t_acc;
+        let pt = cursor + timing.audio_ticks(timing.latent_frame(k));
         for &ry in &row_at {
             for &cx in &col_at {
                 pos.push([pt, ry, cx]);
             }
         }
-        let frames_per_tok = if k % 5 == 0 { 1.0f32 } else { 4.0f32 };
-        t_acc += (5.0 / 3.0) * frames_per_tok;
     }
 
     for kf in keyframes {
-        let pt = cursor + (5.0 / 3.0) * (kf.frame_index as f32);
+        let pt = cursor + timing.audio_ticks(kf.frame_index);
         for &ry in &row_at {
             for &cx in &col_at {
                 pos.push([pt, ry, cx]);
@@ -1502,7 +1547,7 @@ fn build_joint_positions(
         }
     }
 
-    if has_audio {
+    if audio_steps != 0 {
         let w_low = *col_at.first().unwrap_or(&0.0);
         let w_high = *col_at.last().unwrap_or(&0.0);
         for stream_idx in 0..2 {

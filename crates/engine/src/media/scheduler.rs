@@ -402,3 +402,93 @@ pub fn blend_true_cfg(v_pos: &[f32], v_neg: &[f32], guidance: f32, channels: usi
     }
     out
 }
+use ion_hal::Stream;
+use ion_kernels::ops::{MediaStep, MediaStepArgs};
+
+use crate::error::Result;
+use crate::media::streaming::GpuBuffer;
+
+pub(super) struct GpuFlowSampler {
+    pub sample: GpuBuffer,
+    pub positive: GpuBuffer,
+    pub negative: Option<GpuBuffer>,
+    previous: Option<GpuBuffer>,
+    preview: Option<GpuBuffer>,
+    previous_dt: f32,
+    tokens: usize,
+    channels: usize,
+}
+
+impl GpuFlowSampler {
+    pub fn new(
+        sample: GpuBuffer,
+        tokens: usize,
+        channels: usize,
+        cfg: bool,
+        second_order: bool,
+        preview: bool,
+    ) -> Result<Self> {
+        let bytes = tokens * channels * 4;
+        Ok(Self {
+            sample,
+            positive: GpuBuffer::alloc(bytes)?,
+            negative: cfg.then(|| GpuBuffer::alloc(bytes)).transpose()?,
+            previous: second_order.then(|| GpuBuffer::alloc(bytes)).transpose()?,
+            preview: preview.then(|| GpuBuffer::alloc(bytes)).transpose()?,
+            previous_dt: 0.0,
+            tokens,
+            channels,
+        })
+    }
+
+    pub fn update(
+        &mut self,
+        kernels: &MediaStep,
+        stream: &Stream,
+        guidance: f32,
+        dt: f32,
+        preview_sigma: f32,
+        is_final: bool,
+    ) -> Result<Option<Vec<f32>>> {
+        let ratio = if self.previous.is_some() && !is_final && self.previous_dt.abs() > 1e-6 {
+            (dt / (2.0 * self.previous_dt)).clamp(0.0, 0.5)
+        } else {
+            0.0
+        };
+        unsafe {
+            if let Some(negative) = &self.negative {
+                kernels.true_cfg(
+                    stream,
+                    self.positive.ptr(),
+                    negative.ptr(),
+                    self.tokens,
+                    self.channels as u32,
+                    guidance,
+                )?;
+            }
+            kernels.update(
+                stream,
+                MediaStepArgs {
+                    sample: self.sample.ptr(),
+                    velocity: self.positive.ptr(),
+                    previous: self.previous.as_ref().map(GpuBuffer::ptr),
+                    preview: self.preview.as_ref().map(GpuBuffer::ptr),
+                    count: self.tokens * self.channels,
+                    dt,
+                    ratio,
+                    preview_sigma,
+                },
+            )?;
+        }
+        self.previous_dt = dt;
+        stream.synchronize()?;
+        self.preview
+            .as_ref()
+            .map(|preview| preview.read_f32(self.tokens * self.channels))
+            .transpose()
+    }
+
+    pub fn read_sample(&self) -> Result<Vec<f32>> {
+        self.sample.read_f32(self.tokens * self.channels)
+    }
+}

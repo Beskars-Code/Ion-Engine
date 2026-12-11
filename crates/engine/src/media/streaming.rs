@@ -15,7 +15,7 @@ use crate::error::{EngineError, Result};
 
 /// Internal target for uploading validated weight tensors into either standalone
 /// resident [`GpuBuffer`]s or a pre-allocated pinned/VRAM [`StagingSlot`].
-trait WeightSink {
+pub(super) trait WeightSink {
     fn upload(&mut self, bytes: &[u8]) -> Result<DevicePtr>;
 }
 
@@ -167,6 +167,16 @@ impl DoubleBufferedStaging {
                 StagingSlot::new(slot_capacity)?,
             ],
         })
+    }
+
+    pub(super) fn prefetch<T>(
+        &mut self,
+        layer: usize,
+        pack: impl FnOnce(&mut StagingSlot) -> Result<T>,
+    ) -> Result<T> {
+        let packed = pack(self.begin_pack(layer)?)?;
+        self.commit_copy(layer)?;
+        Ok(packed)
     }
 
     /// Waits for any prior DMA from `slot`'s pinned buffer and returns it ready for packing.

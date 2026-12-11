@@ -4,6 +4,7 @@ mod deltanet;
 mod dflash;
 mod diffusion;
 mod elementwise;
+mod media_step;
 mod moe;
 mod qsa;
 mod quant_media;
@@ -23,6 +24,7 @@ pub use elementwise::{
     DilatedConvArgs, GatedResidualMixArgs, GroupedRmsNormArgs, HyperConnAddArgs, HyperConnMixArgs,
     PleGatedValueArgs, RmsNormArgs, RmsNormHyperConnInArgs,
 };
+pub use media_step::{MediaAudioStepArgs, MediaStep, MediaStepArgs};
 pub use moe::{
     MoeBuildTilesArgs, MoeFinishArgs, MoeGroupedDownArgs, MoeGroupedDownQuantArgs,
     MoeGroupedGateUpArgs, MoeGroupedGateUpQuantArgs, MoeRouteArgs, MoeTiledDownQuantArgs,

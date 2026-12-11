@@ -606,7 +606,6 @@ impl Qwen3VlEncoder {
                 });
             }
         }
-        let ids_gpu = GpuBuffer::from_u32(token_ids)?;
         let out = GpuBuffer::alloc(seq * h_dim * 2)?;
 
         match info.dtype {
@@ -649,8 +648,17 @@ impl Qwen3VlEncoder {
                         ),
                     });
                 }
-                let table_gpu = GpuBuffer::from_bytes(bytes)?;
-                let sc_gpu = GpuBuffer::from_bytes(sc_bytes)?;
+                let mut rows = Vec::with_capacity(seq * h_dim);
+                let mut scales = Vec::with_capacity(seq * 4);
+                for &id in token_ids {
+                    let row = id as usize;
+                    rows.extend_from_slice(&bytes[row * h_dim..(row + 1) * h_dim]);
+                    scales.extend_from_slice(&sc_bytes[row * 4..(row + 1) * 4]);
+                }
+                let table_gpu = GpuBuffer::from_bytes(&rows)?;
+                let sc_gpu = GpuBuffer::from_bytes(&scales)?;
+                let indices: Vec<u32> = (0..seq as u32).collect();
+                let ids_gpu = GpuBuffer::from_u32(&indices)?;
                 let embed_prefix = format!("{}embed_tokens", self.text_prefix);
                 let needs_convrot = matches!(
                     tensor_quant_scheme(&self.weights, &embed_prefix),

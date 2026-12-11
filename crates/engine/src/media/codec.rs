@@ -4,7 +4,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use image::{ImageFormat, ImageReader, RgbaImage};
@@ -151,16 +151,15 @@ pub fn save_video_output(video: &VideoOutput, path: &Path) -> Result<()> {
     {
         let _ = fs::create_dir_all(parent);
     }
-    let avi_bytes = encode_mjpeg_avi(video)?;
     let wants_mp4 = path
         .extension()
         .and_then(|s| s.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("mp4"));
 
     if wants_mp4 {
-        let wav_bytes = video.audio.as_ref().map(encode_wav_bytes);
-        return remux_avi_to_mp4(path, &avi_bytes, wav_bytes.as_deref());
+        return save_mp4(video, path);
     }
+    let avi_bytes = encode_mjpeg_avi(video)?;
     fs::write(path, avi_bytes).map_err(|e| {
         EngineError::InvalidMediaRequest(format!("cannot write {}: {e}", path.display()))
     })?;
@@ -168,6 +167,100 @@ pub fn save_video_output(video: &VideoOutput, path: &Path) -> Result<()> {
         save_wav_file(audio, &path.with_extension("wav"))?;
     }
     Ok(())
+}
+
+fn save_mp4(video: &VideoOutput, path: &Path) -> Result<()> {
+    let (width, height) = (video.frames[0].width, video.frames[0].height);
+    let frame_bytes = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4));
+    if width == 0
+        || height == 0
+        || video.frames.iter().any(|frame| {
+            frame.width != width || frame.height != height || Some(frame.rgba.len()) != frame_bytes
+        })
+    {
+        return Err(EngineError::InvalidMediaRequest(
+            "video frames must have matching dimensions and valid RGBA buffers".into(),
+        ));
+    }
+
+    let dir = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let wav = video
+        .audio
+        .as_ref()
+        .map(|audio| create_unique_temp_file(dir, "wav", &encode_wav_bytes(audio)))
+        .transpose()?;
+    let output = create_unique_temp_file(dir, "mp4", &[])?;
+    let dimensions = format!("{width}x{height}");
+    let fps = video.fps.max(1).to_string();
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args([
+        "-y",
+        "-loglevel",
+        "error",
+        "-f",
+        "rawvideo",
+        "-pixel_format",
+        "rgb24",
+        "-video_size",
+        &dimensions,
+        "-framerate",
+        &fps,
+        "-i",
+        "pipe:0",
+    ]);
+    if let Some(wav) = &wav {
+        cmd.arg("-i").arg(&wav.0);
+        cmd.args(["-c:a", "aac", "-b:a", "192k"]);
+    }
+    cmd.args([
+        "-vf",
+        "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+        "-c:v",
+        "libx264",
+        "-crf",
+        "16",
+        "-preset",
+        "medium",
+        "-pix_fmt",
+        "yuv420p",
+        "-movflags",
+        "+faststart",
+    ]);
+    let mut child = cmd
+        .arg(&output.0)
+        .stdin(Stdio::piped())
+        .spawn()
+        .map_err(|err| {
+            EngineError::InvalidMediaRequest(format!("cannot start ffmpeg for MP4 encoding: {err}"))
+        })?;
+    let mut stdin = child.stdin.take().unwrap();
+    let mut rgb = Vec::with_capacity(frame_bytes.unwrap() / 4 * 3);
+    let written = video.frames.iter().try_for_each(|frame| {
+        rgb.clear();
+        for pixel in frame.rgba.chunks_exact(4) {
+            rgb.extend_from_slice(&pixel[..3]);
+        }
+        stdin.write_all(&rgb)
+    });
+    drop(stdin);
+    let status = child.wait().map_err(|err| {
+        EngineError::InvalidMediaRequest(format!("cannot wait for ffmpeg: {err}"))
+    })?;
+    if !status.success() {
+        return Err(EngineError::InvalidMediaRequest(format!(
+            "ffmpeg MP4 encoding failed ({status})"
+        )));
+    }
+    written
+        .and_then(|()| fs::rename(&output.0, path))
+        .map_err(|err| {
+            EngineError::InvalidMediaRequest(format!("cannot write {}: {err}", path.display()))
+        })
 }
 
 struct TempFileGuard(PathBuf);
