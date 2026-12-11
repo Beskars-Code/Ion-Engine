@@ -1,7 +1,7 @@
 mod client;
 mod commands;
 mod report;
-use server::ReasoningEffort;
+use server::{ReasoningEffort, ReasoningFormat};
 mod server;
 mod session;
 mod tui;
@@ -55,6 +55,8 @@ enum Command {
         lazy: bool,
         #[arg(long, default_value = "127.0.0.1:8080")]
         listen: SocketAddr,
+        #[arg(long, value_enum, default_value = "inline")]
+        reasoning_format: ReasoningFormat,
         #[arg(
             long,
             help = "Directory for persisted prompt state (default: the platform cache directory under ion/prefix)"
@@ -395,6 +397,7 @@ fn main() -> anyhow::Result<()> {
             active,
             lazy,
             listen,
+            reasoning_format,
             prefix_cache_dir,
             no_prefix_cache,
             mut runtime,
@@ -412,7 +415,15 @@ fn main() -> anyhow::Result<()> {
                     ion_kernels::autotune::AutotuneCache::cache_dir().with_file_name("prefix")
                 }));
             }
-            commands::serve(&specs, active.as_deref(), cli.device, runtime, listen, lazy)
+            commands::serve(
+                &specs,
+                active.as_deref(),
+                cli.device,
+                runtime,
+                listen,
+                lazy,
+                reasoning_format,
+            )
         }
         Command::Image {
             url,

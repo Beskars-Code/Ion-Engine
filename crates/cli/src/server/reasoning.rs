@@ -9,6 +9,14 @@ use super::tool_calls::Tool;
 use super::tool_prompt;
 use super::types::ChatMessageInput;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningFormat {
+    #[default]
+    Inline,
+    Split,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ReasoningEffort {
@@ -20,6 +28,16 @@ pub enum ReasoningEffort {
 }
 
 impl ReasoningEffort {
+    pub(super) fn from_request(value: &str) -> Option<Self> {
+        match value {
+            "off" | "none" => Some(Self::Off),
+            "minimal" | "low" => Some(Self::Low),
+            "medium" | "high" => Some(Self::High),
+            "xhigh" | "max" => Some(Self::Xhigh),
+            _ => None,
+        }
+    }
+
     pub(super) fn name(self) -> &'static str {
         match self {
             Self::Off => "off",

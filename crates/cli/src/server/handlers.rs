@@ -10,18 +10,18 @@ use axum::response::{IntoResponse, Response};
 use ion_engine::SamplingParams;
 use tokio::sync::{OwnedRwLockReadGuard, mpsc};
 
+use super::chat_response::{AssistantOutput, ChatResponse};
+use super::reasoning::{ReasoningEffort, ReasoningFormat};
 use super::sse::sse_response;
-use super::tool_calls::{Tool, ToolCallDelta, ToolChoice, ToolOutput};
+use super::tool_calls::{Tool, ToolChoice, ToolOutput};
 use super::types::{
-    ChatChoice, ChatChunkChoice, ChatCompletionChunk, ChatCompletionRequest,
-    ChatCompletionResponse, ChatDelta, ChatMessageOutput, CompletionChoice, CompletionChunk,
-    CompletionChunkChoice, CompletionRequest, CompletionResponse, ErrorDetail, ErrorEnvelope,
-    PromptTokensDetails, Usage,
+    ChatCompletionRequest, CompletionChoice, CompletionChunk, CompletionChunkChoice,
+    CompletionRequest, CompletionResponse, ErrorDetail, ErrorEnvelope, PromptTokensDetails, Usage,
 };
 use super::worker::{EnqueueError, GenerationJob, StreamEvent, StreamReceiver, WorkerHandle};
 
 const DEFAULT_MAX_TOKENS: u32 = 256;
-const STREAM_BUFFER_CAPACITY: usize = 64;
+pub(super) const STREAM_BUFFER_CAPACITY: usize = 64;
 const SSE_SEND_TIMEOUT: Duration = Duration::from_secs(3);
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -29,6 +29,7 @@ pub async fn chat_completions(
     worker: WorkerHandle,
     req: ChatCompletionRequest,
     residency_guard: OwnedRwLockReadGuard<()>,
+    default_format: ReasoningFormat,
 ) -> Response {
     let started_at = Instant::now();
     let model = match validate_model(&worker, req.model.as_deref()) {
@@ -42,7 +43,8 @@ pub async fn chat_completions(
         || req.messages.iter().any(|msg| {
             msg.role == "tool" || msg.tool_calls.is_some() || msg.tool_call_id.is_some()
         });
-    if tool_chat && !worker.uses_qwen4_chat() {
+    let qwen4 = worker.uses_qwen4_chat();
+    if tool_chat && !qwen4 {
         return api_error(
             StatusCode::BAD_REQUEST,
             "Tool calling requires a Qwen4 model",
@@ -66,11 +68,34 @@ pub async fn chat_completions(
         }
     };
     let allow_calls = tool_chat && req.tool_choice != Some(ToolChoice::None);
-    let output = allow_calls.then(|| ToolOutput::new(Arc::clone(&tools)));
+    let format = req.reasoning_format.unwrap_or(default_format);
+    let reference_chat = qwen4 && (tool_chat || format == ReasoningFormat::Split);
+    let effort = match req
+        .reasoning_effort
+        .as_deref()
+        .map(ReasoningEffort::from_request)
+    {
+        Some(Some(effort)) => qwen4.then_some(effort),
+        Some(None) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "Unknown reasoning_effort {:?}; expected off, none, minimal, low, medium, high, xhigh, or max",
+                    req.reasoning_effort.as_deref().unwrap_or_default()
+                ),
+                None,
+            );
+        }
+        None => reference_chat.then_some(ReasoningEffort::High),
+    };
+    let output = AssistantOutput::new(
+        format,
+        effort.is_some_and(|effort| effort != ReasoningEffort::Off),
+        allow_calls.then(|| ToolOutput::new(Arc::clone(&tools))),
+    );
     let encode_worker = worker.clone();
-    let effort = req.reasoning_effort.filter(|_| worker.uses_qwen4_chat());
     let prompt_tokens = match tokio::task::spawn_blocking(move || {
-        let tools = tool_chat.then_some(if allow_calls { tools.as_ref() } else { &[] });
+        let tools = reference_chat.then_some(if allow_calls { tools.as_ref() } else { &[] });
         encode_worker.encode_chat_prompt(req.messages, effort, tools)
     })
     .await
@@ -107,15 +132,23 @@ pub async fn chat_completions(
         return resp;
     }
 
-    let id = format!(
-        "chatcmpl-{}",
-        NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed)
-    );
-    let created = unix_now();
+    let response = ChatResponse {
+        id: format!(
+            "chatcmpl-{}",
+            NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed)
+        ),
+        created: unix_now(),
+        model,
+    };
     if req.stream.unwrap_or(false) {
-        stream_chat_sse(id, created, model, event_rx, residency_guard, output)
+        response.stream(
+            event_rx,
+            residency_guard,
+            output,
+            req.stream_options.map(|options| options.include_usage),
+        )
     } else {
-        let resp = collect_chat_json(id, created, model, event_rx, output).await;
+        let resp = response.collect(event_rx, output).await;
         drop(residency_guard);
         resp
     }
@@ -242,7 +275,7 @@ fn validate_lengths(
                 prompt_tokens.len(),
                 worker.max_context
             ),
-            None,
+            Some("context_length_exceeded"),
         ));
     }
     Ok(())
@@ -260,252 +293,6 @@ fn build_sampling(
         top_k: top_k.unwrap_or(0),
         seed,
     }
-}
-
-async fn collect_chat_json(
-    id: String,
-    created: u64,
-    model: String,
-    mut rx: StreamReceiver,
-    mut output: Option<ToolOutput>,
-) -> Response {
-    let mut content = String::new();
-    let mut finished = None;
-
-    while let Some(ev) = rx.recv().await {
-        match ev {
-            StreamEvent::Delta(delta) => {
-                let piece = rx.decode(delta);
-                content.push_str(&match &mut output {
-                    Some(output) => output.push(piece),
-                    None => piece,
-                });
-            }
-            StreamEvent::Finished {
-                prompt_tokens,
-                cached_prompt_tokens,
-                completion_tokens,
-                finish_reason,
-            } => {
-                finished = Some((
-                    prompt_tokens,
-                    cached_prompt_tokens,
-                    completion_tokens,
-                    finish_reason,
-                ));
-                break;
-            }
-            StreamEvent::Failed(msg) => {
-                return api_error(StatusCode::INTERNAL_SERVER_ERROR, msg, None);
-            }
-        }
-    }
-
-    let Some((prompt_tokens, cached_prompt_tokens, completion_tokens, finish_reason)) = finished
-    else {
-        return api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "generation worker terminated before completing request",
-            None,
-        );
-    };
-
-    let tool_calls = match output.map(|output| output.finish(&id)) {
-        Some(Ok(calls)) => calls,
-        Some(Err(text)) => {
-            content.push_str(&text);
-            Vec::new()
-        }
-        None => Vec::new(),
-    };
-    let finish_reason = if tool_calls.is_empty() {
-        finish_reason
-    } else {
-        "tool_calls"
-    };
-    let content = (tool_calls.is_empty() || !content.is_empty()).then_some(content);
-    Json(ChatCompletionResponse {
-        id,
-        object: "chat.completion",
-        created,
-        model,
-        choices: vec![ChatChoice {
-            index: 0,
-            message: ChatMessageOutput {
-                role: "assistant",
-                content,
-                tool_calls,
-            },
-            finish_reason,
-        }],
-        usage: Usage {
-            prompt_tokens,
-            completion_tokens,
-            total_tokens: prompt_tokens + completion_tokens,
-            prompt_tokens_details: Some(PromptTokensDetails {
-                cached_tokens: cached_prompt_tokens,
-            }),
-        },
-    })
-    .into_response()
-}
-
-fn stream_chat_sse(
-    id: String,
-    created: u64,
-    model: String,
-    mut rx: StreamReceiver,
-    residency_guard: OwnedRwLockReadGuard<()>,
-    mut output: Option<ToolOutput>,
-) -> Response {
-    let (sse_tx, sse_rx) = mpsc::channel::<Result<Event, Infallible>>(STREAM_BUFFER_CAPACITY);
-    tokio::spawn(async move {
-        let mut residency_guard = Some(residency_guard);
-        let mut sent_role = false;
-        loop {
-            let ev = tokio::select! {
-                biased;
-                _ = sse_tx.closed() => return,
-                ev = rx.recv() => match ev {
-                    Some(ev) => ev,
-                    None => break,
-                },
-            };
-            match ev {
-                StreamEvent::Delta(delta) => {
-                    let piece = rx.decode(delta);
-                    let piece = match &mut output {
-                        Some(output) => output.push(piece),
-                        None => piece,
-                    };
-                    if piece.is_empty() {
-                        continue;
-                    }
-                    let role = (!sent_role).then_some("assistant");
-                    sent_role = true;
-                    let chunk = ChatCompletionChunk {
-                        id: id.clone(),
-                        object: "chat.completion.chunk",
-                        created,
-                        model: model.clone(),
-                        choices: vec![ChatChunkChoice {
-                            index: 0,
-                            delta: ChatDelta {
-                                role,
-                                content: Some(piece),
-                                ..ChatDelta::default()
-                            },
-                            finish_reason: None,
-                        }],
-                        usage: None,
-                    };
-                    if send_json_event(&sse_tx, &chunk).await.is_err() {
-                        return;
-                    }
-                }
-                StreamEvent::Finished {
-                    prompt_tokens,
-                    cached_prompt_tokens,
-                    completion_tokens,
-                    finish_reason,
-                } => {
-                    residency_guard.take();
-                    let mut finish_reason = finish_reason;
-                    if let Some(output) = output.take() {
-                        let chunks = match output.finish(&id) {
-                            Ok(calls) if !calls.is_empty() => {
-                                finish_reason = "tool_calls";
-                                calls
-                                    .into_iter()
-                                    .enumerate()
-                                    .map(|(index, call)| ChatDelta {
-                                        tool_calls: vec![ToolCallDelta { index, call }],
-                                        ..ChatDelta::default()
-                                    })
-                                    .collect()
-                            }
-                            Err(text) if !text.is_empty() => vec![ChatDelta {
-                                content: Some(text),
-                                ..ChatDelta::default()
-                            }],
-                            _ => Vec::new(),
-                        };
-                        for mut delta in chunks {
-                            delta.role = (!sent_role).then_some("assistant");
-                            sent_role = true;
-                            let chunk = ChatCompletionChunk {
-                                id: id.clone(),
-                                object: "chat.completion.chunk",
-                                created,
-                                model: model.clone(),
-                                choices: vec![ChatChunkChoice {
-                                    index: 0,
-                                    delta,
-                                    finish_reason: None,
-                                }],
-                                usage: None,
-                            };
-                            if send_json_event(&sse_tx, &chunk).await.is_err() {
-                                return;
-                            }
-                        }
-                    }
-                    if !sent_role {
-                        let role_chunk = ChatCompletionChunk {
-                            id: id.clone(),
-                            object: "chat.completion.chunk",
-                            created,
-                            model: model.clone(),
-                            choices: vec![ChatChunkChoice {
-                                index: 0,
-                                delta: ChatDelta {
-                                    role: Some("assistant"),
-                                    content: Some(String::new()),
-                                    ..ChatDelta::default()
-                                },
-                                finish_reason: None,
-                            }],
-                            usage: None,
-                        };
-                        let _ = send_json_event(&sse_tx, &role_chunk).await;
-                    }
-                    let done_chunk = ChatCompletionChunk {
-                        id: id.clone(),
-                        object: "chat.completion.chunk",
-                        created,
-                        model: model.clone(),
-                        choices: vec![ChatChunkChoice {
-                            index: 0,
-                            delta: ChatDelta::default(),
-                            finish_reason: Some(finish_reason),
-                        }],
-                        usage: Some(Usage {
-                            prompt_tokens,
-                            completion_tokens,
-                            total_tokens: prompt_tokens + completion_tokens,
-                            prompt_tokens_details: Some(PromptTokensDetails {
-                                cached_tokens: cached_prompt_tokens,
-                            }),
-                        }),
-                    };
-                    let _ = send_json_event(&sse_tx, &done_chunk).await;
-                    return;
-                }
-                StreamEvent::Failed(message) => {
-                    residency_guard.take();
-                    send_error_event(&sse_tx, message).await;
-                    return;
-                }
-            }
-        }
-        residency_guard.take();
-        send_error_event(
-            &sse_tx,
-            "generation worker terminated before completing stream".to_owned(),
-        )
-        .await;
-    });
-    sse_response(sse_rx)
 }
 
 async fn collect_completion_json(
@@ -671,7 +458,7 @@ async fn send_raw_event(
         .map_err(|_| ())
 }
 
-async fn send_json_event<T: serde::Serialize>(
+pub(super) async fn send_json_event<T: serde::Serialize>(
     tx: &mpsc::Sender<Result<Event, Infallible>>,
     value: &T,
 ) -> Result<(), ()> {
@@ -679,7 +466,10 @@ async fn send_json_event<T: serde::Serialize>(
     send_raw_event(tx, Event::default().data(json)).await
 }
 
-async fn send_error_event(tx: &mpsc::Sender<Result<Event, Infallible>>, message: String) {
+pub(super) async fn send_error_event(
+    tx: &mpsc::Sender<Result<Event, Infallible>>,
+    message: String,
+) {
     let err = ErrorEnvelope {
         error: ErrorDetail {
             message,
@@ -690,7 +480,7 @@ async fn send_error_event(tx: &mpsc::Sender<Result<Event, Infallible>>, message:
     let _ = send_json_event(tx, &err).await;
 }
 
-fn api_error(
+pub(super) fn api_error(
     status: StatusCode,
     message: impl Into<String>,
     code: Option<&'static str>,

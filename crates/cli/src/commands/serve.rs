@@ -10,6 +10,15 @@ pub fn serve(
     runtime: RuntimeArgs,
     listen: SocketAddr,
     lazy: bool,
+    reasoning_format: server::ReasoningFormat,
 ) -> anyhow::Result<()> {
-    server::run_server(specs, initial_model, ordinal, runtime, listen, lazy)
+    server::run_server(
+        specs,
+        initial_model,
+        ordinal,
+        runtime,
+        listen,
+        lazy,
+        reasoning_format,
+    )
 }

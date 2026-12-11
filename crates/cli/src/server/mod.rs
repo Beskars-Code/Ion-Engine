@@ -1,9 +1,10 @@
 mod attachments;
+mod chat_response;
 mod handlers;
 mod hub;
 mod media_handlers;
 mod reasoning;
-pub use reasoning::ReasoningEffort;
+pub use reasoning::{ReasoningEffort, ReasoningFormat};
 mod metrics;
 mod sse;
 mod telemetry;
@@ -14,9 +15,9 @@ mod worker;
 
 use std::net::SocketAddr;
 
-use axum::Router;
 use axum::extract::DefaultBodyLimit;
 use axum::routing::{get, post};
+use axum::{Extension, Router};
 
 use crate::RuntimeArgs;
 use hub::ServerHub;
@@ -31,6 +32,7 @@ pub fn run_server(
     runtime_args: RuntimeArgs,
     listen: SocketAddr,
     lazy: bool,
+    reasoning_format: ReasoningFormat,
 ) -> anyhow::Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -52,7 +54,7 @@ pub fn run_server(
             .route("/v1/telemetry", get(media_handlers::telemetry))
             .route(
                 "/v1/chat/completions",
-                post(media_handlers::chat_completions),
+                post(media_handlers::chat_completions).layer(Extension(reasoning_format)),
             )
             .route("/v1/completions", post(media_handlers::completions))
             .route(

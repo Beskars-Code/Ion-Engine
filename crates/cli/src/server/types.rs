@@ -10,7 +10,8 @@ pub struct ChatCompletionRequest {
     #[serde(default)]
     pub model: Option<String>,
     pub messages: Vec<ChatMessageInput>,
-    pub reasoning_effort: Option<super::ReasoningEffort>,
+    pub reasoning_effort: Option<String>,
+    pub reasoning_format: Option<super::ReasoningFormat>,
     pub tools: Option<Vec<Box<RawValue>>>,
     pub tool_choice: Option<ToolChoice>,
     #[serde(default)]
@@ -25,10 +26,17 @@ pub struct ChatCompletionRequest {
     pub top_k: Option<u32>,
     #[serde(default)]
     pub stream: Option<bool>,
+    pub stream_options: Option<StreamOptions>,
     #[serde(default)]
     pub stop: Option<StopParam>,
     #[serde(default)]
     pub seed: Option<u64>,
+}
+
+#[derive(Deserialize)]
+pub struct StreamOptions {
+    #[serde(default)]
+    pub include_usage: bool,
 }
 
 #[derive(Deserialize, PartialEq)]
@@ -369,6 +377,8 @@ pub struct ChatChoice {
 pub struct ChatMessageOutput {
     pub role: &'static str,
     pub content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<ToolCall>,
 }
@@ -397,6 +407,8 @@ pub struct ChatDelta {
     pub role: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<ToolCallDelta>,
 }

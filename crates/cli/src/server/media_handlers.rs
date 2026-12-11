@@ -3,12 +3,12 @@ use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::sse::Event;
 use axum::response::{IntoResponse, Response};
+use axum::{Extension, Json};
 use ion_engine::media::{MAX_IMAGE_INPUTS, MAX_VIDEO_REFERENCES};
 use ion_engine::{ImageRequest, VideoRequest};
 use ion_model::ModelKind;
@@ -17,6 +17,7 @@ use tokio::sync::{broadcast, mpsc};
 use super::attachments::{decode_attachments, decode_image_inputs, decode_video_inputs};
 use super::handlers;
 use super::hub::{HubError, ServerHub, is_terminal_status};
+use super::reasoning::ReasoningFormat;
 use super::sse::sse_response;
 use super::telemetry::TelemetrySnapshot;
 use super::types::{
@@ -100,6 +101,7 @@ pub async fn metrics(State(hub): State<ServerHub>) -> Response {
 
 pub async fn chat_completions(
     State(hub): State<ServerHub>,
+    Extension(default_format): Extension<ReasoningFormat>,
     payload: Result<Json<ChatCompletionRequest>, JsonRejection>,
 ) -> Response {
     let Json(mut req) = match payload {
@@ -112,7 +114,7 @@ pub async fn chat_completions(
             Err(err) => return hub_error_response(err),
         };
     req.model = Some(model_id);
-    handlers::chat_completions(worker, req, residency_guard).await
+    handlers::chat_completions(worker, req, residency_guard, default_format).await
 }
 
 pub async fn completions(
