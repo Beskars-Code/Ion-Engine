@@ -125,7 +125,8 @@ pub(super) fn init_worker(
     let total_kv_blocks = strategy.total_kv_blocks().max(1);
     let cache = PagedHybridCache::new(total_kv_blocks, max_snapshots, snapshot_bytes, block_bytes);
     let scheduler = ContinuousScheduler::new(max_batch as u32, DEFAULT_PREFILL_CHUNK_BUDGET)
-        .with_single_sequence_chunk_budget(SINGLE_SEQUENCE_PREFILL_CHUNK_BUDGET);
+        .with_single_sequence_chunk_budget(SINGLE_SEQUENCE_PREFILL_CHUNK_BUDGET)
+        .with_interleaved_steps(strategy.max_tokens_per_step() > 1);
 
     initial_status.max_batch = max_batch;
     initial_status.vram_used_bytes = strategy.vram_used_bytes() as u64;

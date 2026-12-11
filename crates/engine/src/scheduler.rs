@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, VecDeque};
+use std::ops::Bound::{Excluded, Unbounded};
 use std::ops::Range;
 
 use crate::cache::{HybridCacheManager, KV_PAGE_TOKENS, PrefixHit};
@@ -69,10 +70,33 @@ struct ActiveSequence {
     stop_tokens: Vec<u32>,
 }
 
+impl ActiveSequence {
+    fn take_prefill_chunk(&mut self, id: SequenceId, budget: usize) -> PrefillChunk {
+        let avail = budget.max(KV_PAGE_TOKENS);
+        let remaining = self.prompt_len - self.prefilled;
+        let last_page_boundary = ((self.prompt_len - 1) / KV_PAGE_TOKENS) * KV_PAGE_TOKENS;
+        let take = if self.prefilled < last_page_boundary {
+            let to_boundary = last_page_boundary - self.prefilled;
+            let snapped_avail = (avail / KV_PAGE_TOKENS) * KV_PAGE_TOKENS;
+            to_boundary.min(snapped_avail)
+        } else {
+            remaining
+        };
+        let start = self.prefilled;
+        self.prefilled += take;
+        PrefillChunk {
+            id,
+            tokens: start..self.prefilled,
+        }
+    }
+}
+
 pub struct ContinuousScheduler {
     max_batch: usize,
     chunk_token_budget: usize,
     single_sequence_chunk_budget: usize,
+    interleave_steps: bool,
+    last_scheduled: Option<SequenceId>,
     waiting: VecDeque<GenerationRequest>,
     active: BTreeMap<SequenceId, ActiveSequence>,
     newly_admitted: Vec<AdmittedSequence>,
@@ -86,6 +110,8 @@ impl ContinuousScheduler {
             max_batch: max_batch.max(1) as usize,
             chunk_token_budget,
             single_sequence_chunk_budget: chunk_token_budget,
+            interleave_steps: false,
+            last_scheduled: None,
             waiting: VecDeque::new(),
             active: BTreeMap::new(),
             newly_admitted: Vec::new(),
@@ -95,6 +121,11 @@ impl ContinuousScheduler {
 
     pub fn with_single_sequence_chunk_budget(mut self, budget: usize) -> Self {
         self.single_sequence_chunk_budget = budget.max(KV_PAGE_TOKENS);
+        self
+    }
+
+    pub fn with_interleaved_steps(mut self, enabled: bool) -> Self {
+        self.interleave_steps = enabled;
         self
     }
 
@@ -155,6 +186,23 @@ impl ContinuousScheduler {
         if self.active.is_empty() {
             return None;
         }
+        if self.interleave_steps && self.active.len() > 1 {
+            let after_last = self
+                .last_scheduled
+                .and_then(|last| self.active.range((Excluded(last), Unbounded)).next());
+            let (&id, _) = after_last.or_else(|| self.active.first_key_value())?;
+            let seq = self.active.get_mut(&id).expect("active sequence selected");
+            self.last_scheduled = Some(id);
+            let mut batch = ScheduledBatch::default();
+            if seq.prefilled >= seq.prompt_len {
+                batch.decode.push(id);
+            } else {
+                batch
+                    .prefill
+                    .push(seq.take_prefill_chunk(id, self.chunk_token_budget));
+            }
+            return Some(batch);
+        }
 
         let mut batch = ScheduledBatch::default();
         let mut budget = if self.active.len() == 1 {
@@ -177,27 +225,9 @@ impl ContinuousScheduler {
             if budget == 0 && !batch.decode.is_empty() {
                 break;
             }
-            let avail = budget.max(KV_PAGE_TOKENS);
-            let rem = seq.prompt_len - seq.prefilled;
-            let last_page_boundary = ((seq.prompt_len - 1) / KV_PAGE_TOKENS) * KV_PAGE_TOKENS;
-            let take = if seq.prefilled < last_page_boundary {
-                let to_boundary = last_page_boundary - seq.prefilled;
-                let snapped_avail = ((avail / KV_PAGE_TOKENS) * KV_PAGE_TOKENS).max(KV_PAGE_TOKENS);
-                to_boundary.min(snapped_avail)
-            } else if rem <= avail {
-                rem
-            } else {
-                let snapped = (avail / KV_PAGE_TOKENS) * KV_PAGE_TOKENS;
-                snapped.max(1).min(rem)
-            };
-            let start = seq.prefilled;
-            let end = start + take;
-            seq.prefilled = end;
-            batch.prefill.push(PrefillChunk {
-                id,
-                tokens: start..end,
-            });
-            budget = budget.saturating_sub(take);
+            let chunk = seq.take_prefill_chunk(id, budget);
+            budget = budget.saturating_sub(chunk.tokens.len());
+            batch.prefill.push(chunk);
             if budget == 0 {
                 break;
             }

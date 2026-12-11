@@ -103,7 +103,7 @@ impl Qwen4Runtime {
     pub(crate) fn fused_dflash_tree_enabled(&self, id: SequenceId) -> bool {
         self.tree_verify_enabled()
             && self.scratch.max_tokens >= MAX_TREE_NODES
-            && self.slot_map.get(&id).copied() == Some(0)
+            && self.slot_map.contains_key(&id)
     }
 
     pub(crate) fn draft_and_verify_dflash_tree(
