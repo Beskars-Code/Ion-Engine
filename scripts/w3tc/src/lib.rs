@@ -1,3 +1,4 @@
+mod gptq;
 mod w2;
 mod w3;
 mod w3_v2;
