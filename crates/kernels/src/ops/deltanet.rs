@@ -106,10 +106,24 @@ impl KernelOps {
         mut snapshot_stride_bytes: u64,
         readonly: bool,
     ) -> Result<()> {
-        let name = if readonly {
-            c"ion_gdn_conv_readonly"
+        let large_conv = !readonly && args.conv_k == 4 && snapshots.0 == 0 && args.tokens >= 64;
+        let qkv_bytes = 2 * u64::from(args.qkv_dim) * u64::from(args.tokens);
+        let (name, block, rows, count) = if readonly {
+            (c"ion_gdn_conv_readonly", 256, 1, 7)
+        } else if large_conv && args.qkv_in.0.abs_diff(args.qkv_out.0) >= qkv_bytes {
+            (
+                c"ion_gdn_conv1d_silu_prefill",
+                64,
+                args.tokens.div_ceil(16),
+                6,
+            )
         } else {
-            c"ion_gdn_conv1d_silu"
+            (
+                c"ion_gdn_conv1d_silu",
+                if large_conv { 64 } else { 256 },
+                1,
+                9,
+            )
         };
         let func = self.deltanet.function(name)?;
         let (mut qkv_in, mut conv_w, mut conv_tail, mut qkv_out) = (
@@ -131,17 +145,11 @@ impl KernelOps {
             (&raw mut snapshot_ptr).cast::<c_void>(),
             (&raw mut snapshot_stride_bytes).cast::<c_void>(),
         ];
-        let block = if !readonly && conv_k == 4 && snapshots.0 == 0 && tokens >= 64 {
-            64
-        } else {
-            256
-        };
         let cfg = LaunchConfig {
-            grid: [qkv_dim.div_ceil(block), 1, 1],
+            grid: [qkv_dim.div_ceil(block), rows, 1],
             block: [block, 1, 1],
             shared_mem_bytes: 0,
         };
-        let count = if readonly { 7 } else { 9 };
         unsafe { func.launch(stream, cfg, &mut params[..count])? };
         Ok(())
     }

@@ -118,6 +118,49 @@ extern "C" __global__ void ion_gdn_conv1d_silu(
     }
 }
 
+extern "C" __global__ void ion_gdn_conv1d_silu_prefill(
+    const __nv_bfloat16* __restrict__ qkv_in,
+    const __nv_bfloat16* __restrict__ conv_w,
+    __nv_bfloat16* __restrict__ conv_tail,
+    __nv_bfloat16* __restrict__ qkv_out,
+    uint32_t tokens,
+    uint32_t qkv_dim
+) {
+    constexpr uint32_t tile = 16u;
+    const uint32_t channel = blockIdx.x * blockDim.x + threadIdx.x;
+    if (channel >= qkv_dim) return;
+
+    const uint32_t start = blockIdx.y * tile;
+    const uint32_t count = min(tile, tokens - start);
+    const uint64_t stride = qkv_dim;
+    const auto* in = qkv_in + start * stride + channel;
+    auto* out = qkv_out + start * stride + channel;
+    auto* tail = conv_tail + 3ull * channel;
+    const auto* weight = conv_w + 4ull * channel;
+    const float w0 = __bfloat162float(weight[0]);
+    const float w1 = __bfloat162float(weight[1]);
+    const float w2 = __bfloat162float(weight[2]);
+    const float w3 = __bfloat162float(weight[3]);
+    float x0 = __bfloat162float(start == 0u ? tail[0] : in[-3ll * qkv_dim]);
+    float x1 = __bfloat162float(start == 0u ? tail[1] : in[-2ll * qkv_dim]);
+    float x2 = __bfloat162float(start == 0u ? tail[2] : in[-1ll * qkv_dim]);
+
+    #pragma unroll 4
+    for (uint32_t t = 0u; t < count; ++t) {
+        const float x3 = __bfloat162float(in[t * stride]);
+        out[t * stride] = __float2bfloat16(silu_f32(((x0 * w0 + x1 * w1) + x2 * w2) + x3 * w3));
+        x0 = x1;
+        x1 = x2;
+        x2 = x3;
+    }
+    if (start == 0u) {
+        const auto* last = qkv_in + (tokens - 3u) * stride + channel;
+        tail[0] = last[0];
+        tail[1] = last[stride];
+        tail[2] = last[2u * stride];
+    }
+}
+
 // A speculative tail is the concatenation of the live prefix tail and this layer's
 // retained projection rows. The final accepted length is still unknown here.
 extern "C" __global__ void ion_gdn_conv_readonly(

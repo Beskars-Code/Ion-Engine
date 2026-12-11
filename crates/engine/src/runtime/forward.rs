@@ -5652,8 +5652,24 @@ fn run_qsa_mixer(
             indexer.max_blocks
         };
         let iq_row_bytes = (indexer.heads * indexer.head_dim) as usize * 2;
-        for row_off in (0..t).step_by(QSA_INDEX_CHUNK) {
-            let sub = (t - row_off).min(QSA_INDEX_CHUNK);
+        let (index_chunk, index_stride) = if use_compressed
+            && !for_graph
+            && pos_ptr.is_none()
+            && t > MAX_VERIFY_TOKENS
+            && t % QSA_INDEX_CHUNK == 0
+            && (indexer.heads, indexer.head_dim, indexer.block_tokens) == (4, 128, 4)
+            && (start_pos / 4).min(scores_stride) >= 1024
+        {
+            let stride = ((start_pos + t_u32) / 4)
+                .next_multiple_of(32)
+                .min(scores_stride);
+            let rows = scratch.block_scores.bytes() / (stride as usize * size_of::<f32>());
+            (rows / QSA_INDEX_CHUNK * QSA_INDEX_CHUNK, stride)
+        } else {
+            (QSA_INDEX_CHUNK, scores_stride)
+        };
+        for row_off in (0..t).step_by(index_chunk) {
+            let sub = (t - row_off).min(index_chunk);
             let sub_u32 = sub as u32;
             let sub_start_pos = start_pos + row_off as u32;
             let iq_ptr = scratch.idx_q.device_ptr().offset(row_off * iq_row_bytes);
@@ -5667,7 +5683,7 @@ fn run_qsa_mixer(
                     scores_stride.div_ceil(4).clamp(1, 512)
                 } else {
                     ((sub_start_pos + sub_u32) / indexer.block_tokens)
-                        .min(scores_stride)
+                        .min(index_stride)
                         .div_ceil(4)
                         .clamp(1, 512)
                 };
@@ -5686,7 +5702,7 @@ fn run_qsa_mixer(
                         idx_heads: indexer.heads,
                         idx_head_dim: indexer.head_dim,
                         block_size: indexer.block_tokens,
-                        scores_stride,
+                        scores_stride: index_stride,
                         grid_blocks: comp_grid,
                         topk_blocks: indexer.max_blocks,
                         long_prefill: !for_graph && t > MAX_VERIFY_TOKENS,
