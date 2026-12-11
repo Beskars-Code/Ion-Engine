@@ -345,7 +345,12 @@ impl Qwen4Runtime {
         let snapshot_count = state_mem.snapshot_count;
         let mut snapshots = Vec::with_capacity(snapshot_count);
         for _ in 0..snapshot_count {
-            snapshots.push(RecurrentSnapshot::new(&config, unified, &stream)?);
+            snapshots.push(RecurrentSnapshot::new(
+                &config,
+                unified,
+                plan.dflash_bytes > 0,
+                &stream,
+            )?);
         }
         let total_kv_blocks = state_mem.total_kv_blocks;
         let kv_pool = PagedKvPool::new(
@@ -614,9 +619,8 @@ impl Qwen4Runtime {
             });
         }
         self.snapshots[s_idx].save_from(&self.slots[slot], &self.stream)?;
-        if let Some(df) = &self.dflash {
-            df.model
-                .copy_context(slot, self.slots.len() + s_idx, &self.stream)?;
+        if let (Some(df), Some(context)) = (&self.dflash, &self.snapshots[s_idx].draft_context) {
+            df.model.save_context(slot, context, &self.stream)?;
         }
         if let Some(mtp_pool) = &self.mtp_kv_pool {
             let copy_tokens = self.slots[slot].pos().saturating_sub(1);
@@ -643,9 +647,8 @@ impl Qwen4Runtime {
             });
         }
         self.snapshots[s_idx].restore_into(&mut self.slots[slot], prefix_len, &self.stream)?;
-        if let Some(df) = &self.dflash {
-            df.model
-                .copy_context(self.slots.len() + s_idx, slot, &self.stream)?;
+        if let (Some(df), Some(context)) = (&self.dflash, &self.snapshots[s_idx].draft_context) {
+            df.model.restore_context(slot, context, &self.stream)?;
         }
         if let Some(mtp_pool) = &self.mtp_kv_pool {
             let copy_tokens = prefix_len.saturating_sub(1);

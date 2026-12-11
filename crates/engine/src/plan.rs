@@ -206,7 +206,7 @@ impl HardwarePlanner {
             input.dflash_checkpoint.filter(|_| speculation_depth > 0)
         {
             let context = input.context_tokens.min(input.model.max_context).max(1) as usize;
-            let slots = state_mem.max_batch + state_mem.snapshot_count;
+            let slots = state_mem.max_batch;
             let (device_bytes, pinned_bytes) = crate::runtime::dflash_memory(path, context, slots)?;
             let tap_tokens = state_mem.max_batch.max(512).min(context) as u64;
             let tap_bytes = tap_tokens * 5 * u64::from(input.model.hidden_size) * 2;
@@ -543,8 +543,11 @@ fn fits(what: &'static str, needed: u64, available: u64) -> Result<()> {
     Ok(())
 }
 
-pub fn snapshot_slot_count(per_seq_state_bytes: u64) -> usize {
-    if per_seq_state_bytes <= (16 << 20) {
+pub fn snapshot_slot_count(per_seq_state_bytes: u64, dflash: bool) -> usize {
+    const DFLASH_SNAPSHOT_BUDGET: u64 = 1 << 30;
+    if dflash {
+        (DFLASH_SNAPSHOT_BUDGET / per_seq_state_bytes.max(1)).clamp(1, 16) as usize
+    } else if per_seq_state_bytes <= (16 << 20) {
         8
     } else if per_seq_state_bytes <= (128 << 20) {
         2

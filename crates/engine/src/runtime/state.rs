@@ -8,6 +8,8 @@ use crate::cache::KV_PAGE_TOKENS;
 use crate::error::{EngineError, Result};
 use crate::plan::{KvPrecision, MAX_SPECULATION_DEPTH, snapshot_slot_count};
 
+use super::dflash::CONTEXT_SLOT_BYTES;
+
 const ALIGN: usize = 256;
 const MAX_SNAPSHOT_KV_PAGES_PER_BATCH: usize = 512;
 
@@ -77,8 +79,9 @@ impl StateMemoryLayout {
         let compressed_indexer = compressed_indexer && config_supports_compressed_indexer(config);
 
         let per_seq_slot_bytes = sequence_state_arena_bytes(config, pages_per_seq) as u64;
-        let per_snapshot_bytes = recurrent_snapshot_arena_bytes(config) as u64;
-        let snapshot_count = snapshot_slot_count(per_snapshot_bytes);
+        let per_snapshot_bytes = recurrent_snapshot_arena_bytes(config) as u64
+            + if dflash { CONTEXT_SLOT_BYTES as u64 } else { 0 };
+        let snapshot_count = snapshot_slot_count(per_snapshot_bytes, dflash);
         let snapshot_extra_pages = (snapshot_count.min(2) * pages_per_seq)
             .min(MAX_SNAPSHOT_KV_PAGES_PER_BATCH * max_batch)
             .max(max_batch);
@@ -969,6 +972,7 @@ pub struct RecurrentSnapshot {
     pub ple_conv_tail: Option<Region>,
     pub last_hidden: Region,
     pub last_hidden_stream: Region,
+    pub draft_context: Option<Region>,
     pub token_history: Vec<u32>,
 }
 
@@ -1240,10 +1244,11 @@ impl SequenceState {
 }
 
 impl RecurrentSnapshot {
-    pub fn new(config: &ModelConfig, unified: bool, stream: &Stream) -> Result<Self> {
+    pub fn new(config: &ModelConfig, unified: bool, dflash: bool, stream: &Stream) -> Result<Self> {
         let layout = config.state_layout();
         let ple_tail_raw = ple_conv_tail_bytes(config);
-        let capacity = recurrent_snapshot_arena_bytes(config);
+        let capacity =
+            recurrent_snapshot_arena_bytes(config) + if dflash { CONTEXT_SLOT_BYTES } else { 0 };
         let mut arena = if unified {
             StateArena::new(capacity, true)?
         } else {
@@ -1263,6 +1268,9 @@ impl RecurrentSnapshot {
         };
         let layers = alloc_recurrent_layers(&mut arena, &layout.layers, stream)?;
         let qsa_idx_tails = alloc_qsa_idx_tails(&mut arena, config, stream)?;
+        let draft_context = dflash
+            .then(|| arena.reserve(CONTEXT_SLOT_BYTES))
+            .transpose()?;
 
         Ok(Self {
             arena,
@@ -1271,6 +1279,7 @@ impl RecurrentSnapshot {
             ple_conv_tail,
             last_hidden,
             last_hidden_stream,
+            draft_context,
             token_history: Vec::new(),
         })
     }

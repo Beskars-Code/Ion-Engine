@@ -30,6 +30,7 @@ const MAX_POSITION: usize = 1 << 20;
 const COMMIT_ROWS: usize = 128;
 const KV_PLANE: usize = WINDOW * KV * size_of::<u16>();
 const SLOT_BYTES: usize = LAYERS * 2 * KV_PLANE;
+pub(super) const CONTEXT_SLOT_BYTES: usize = SLOT_BYTES;
 const CUBLAS_BYTES: usize = 4 << 20;
 const TOP16_PARTIAL: usize = DRAFT * VOCAB.div_ceil(1024) * 16;
 
@@ -188,12 +189,25 @@ impl Dflash {
         Ok(self.cache.device_ptr().offset(slot * SLOT_BYTES))
     }
 
-    pub fn copy_context(&self, src_slot: usize, dst_slot: usize, stream: &Stream) -> Result<()> {
-        let src = self.slot(src_slot)?;
-        let dst = self.slot(dst_slot)?;
-        if src_slot != dst_slot {
-            unsafe { dst.copy_from_device_async(src, SLOT_BYTES, stream)? };
-        }
+    pub fn save_context(&self, slot: usize, dst: &Region, stream: &Stream) -> Result<()> {
+        self.slot(slot)?;
+        unsafe {
+            dst.copy_range_from_region_async(0, &self.cache, slot * SLOT_BYTES, SLOT_BYTES, stream)?
+        };
+        Ok(())
+    }
+
+    pub fn restore_context(&self, slot: usize, src: &Region, stream: &Stream) -> Result<()> {
+        self.slot(slot)?;
+        unsafe {
+            self.cache.copy_range_from_region_async(
+                slot * SLOT_BYTES,
+                src,
+                0,
+                SLOT_BYTES,
+                stream,
+            )?
+        };
         Ok(())
     }
 

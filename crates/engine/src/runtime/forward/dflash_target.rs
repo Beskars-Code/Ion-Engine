@@ -58,11 +58,7 @@ impl Qwen4Runtime {
                 name: "DFlash2 checkpoint".to_owned(),
                 detail: "checkpoint path must be valid UTF-8".to_owned(),
             })?;
-        let model = Dflash::load(
-            path,
-            self.max_context,
-            self.slots.len() + self.snapshots.len(),
-        )?;
+        let model = Dflash::load(path, self.max_context, self.slots.len())?;
         let taps = DflashTarget::allocate_taps(self.scratch.max_tokens)?;
         let tree_ple = self.ple_ring.as_ref().and_then(|ring| match &ring.source {
             PleSource::Official(official) => unsafe { official.pin_for_tree(&self.model) },

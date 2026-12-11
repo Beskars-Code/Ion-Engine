@@ -12,6 +12,12 @@ pub struct KvBlockId(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct StateSnapshotId(pub u32);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapshotKind {
+    Rewind,
+    Turn,
+}
+
 #[derive(Clone, Debug)]
 pub struct PrefixHit {
     pub tokens: usize,
@@ -27,12 +33,13 @@ pub trait HybridCacheManager {
         tokens: usize,
         prefix: Option<&PrefixHit>,
     ) -> Result<()>;
-    fn snapshot(&mut self, sequence: SequenceId) -> Result<StateSnapshotId>;
+    fn snapshot(&mut self, kind: SnapshotKind) -> Result<StateSnapshotId>;
     fn register_prefix_snapshot(
         &mut self,
         sequence: SequenceId,
         prefix_tokens: &[u32],
         snapshot: StateSnapshotId,
+        kind: SnapshotKind,
     );
     fn release(&mut self, sequence: SequenceId);
     fn free_kv_blocks(&self) -> usize;
@@ -59,6 +66,7 @@ struct PrefixNode {
     token_ids: Vec<u32>,
     kv_blocks: Vec<KvBlockId>,
     snapshot: StateSnapshotId,
+    kind: SnapshotKind,
     last_used: u64,
     snapshot_bytes: u64,
     block_bytes: u64,
@@ -68,6 +76,7 @@ pub struct PagedHybridCache {
     blocks: Vec<BlockMeta>,
     free_blocks: BinaryHeap<Reverse<u32>>,
     free_snapshots: Vec<StateSnapshotId>,
+    rewind_slots: usize,
     sequences: HashMap<SequenceId, SequenceAlloc>,
     prefix_tree: BTreeMap<(u64, usize), Vec<PrefixNode>>,
     length_counts: HashMap<usize, usize>,
@@ -97,6 +106,7 @@ impl PagedHybridCache {
             blocks,
             free_blocks,
             free_snapshots,
+            rewind_slots: max_snapshots.div_ceil(2),
             sequences: HashMap::new(),
             prefix_tree: BTreeMap::new(),
             length_counts: HashMap::new(),
@@ -144,7 +154,7 @@ impl PagedHybridCache {
 
     fn alloc_blocks(&mut self, count: usize) -> Result<Vec<KvBlockId>> {
         while self.free_blocks.len() < count {
-            if !self.evict_one_prefix() {
+            if !self.evict_one_prefix(None) {
                 return Err(EngineError::DoesNotFit {
                     what: "KV cache blocks",
                     needed: count as u64,
@@ -184,7 +194,7 @@ impl PagedHybridCache {
         }
     }
 
-    fn evict_one_prefix(&mut self) -> bool {
+    fn evict_one_prefix(&mut self, kind: Option<SnapshotKind>) -> bool {
         let victim = self
             .prefix_tree
             .iter()
@@ -195,11 +205,13 @@ impl PagedHybridCache {
                     .map(move |(idx, node)| (key, idx, node))
             })
             .filter(|(_, _, node)| {
-                self.snapshot_refcounts
-                    .get(&node.snapshot)
-                    .copied()
-                    .unwrap_or(0)
-                    <= 1
+                kind.is_none_or(|kind| node.kind == kind)
+                    && self
+                        .snapshot_refcounts
+                        .get(&node.snapshot)
+                        .copied()
+                        .unwrap_or(0)
+                        <= 1
             })
             .min_by_key(|(_, _, node)| {
                 let unique_blocks = node
@@ -210,6 +222,8 @@ impl PagedHybridCache {
                 let freed_kv = unique_blocks.saturating_mul(node.block_bytes).max(1);
                 let weight_penalty = node.snapshot_bytes / freed_kv;
                 (
+                    kind.is_none() && unique_blocks == 0,
+                    node.kind == SnapshotKind::Turn,
                     node.last_used
                         .saturating_sub(weight_penalty.min(node.last_used)),
                     node.last_used,
@@ -368,15 +382,30 @@ impl HybridCacheManager for PagedHybridCache {
         Ok(())
     }
 
-    fn snapshot(&mut self, _sequence: SequenceId) -> Result<StateSnapshotId> {
-        while self.free_snapshots.is_empty() {
-            if !self.evict_one_prefix() {
-                return Err(EngineError::DoesNotFit {
-                    what: "recurrent state snapshots",
-                    needed: 1,
-                    available: 0,
-                });
-            }
+    fn snapshot(&mut self, kind: SnapshotKind) -> Result<StateSnapshotId> {
+        let rewinds = self
+            .prefix_tree
+            .values()
+            .flatten()
+            .filter(|node| node.kind == SnapshotKind::Rewind)
+            .count();
+        let room = if kind == SnapshotKind::Rewind
+            && (rewinds >= self.rewind_slots || self.free_snapshots.is_empty())
+        {
+            self.evict_one_prefix(Some(SnapshotKind::Rewind))
+        } else if self.free_snapshots.is_empty() {
+            (rewinds > 2 && self.evict_one_prefix(Some(SnapshotKind::Rewind)))
+                || self.evict_one_prefix(Some(SnapshotKind::Turn))
+                || self.evict_one_prefix(Some(SnapshotKind::Rewind))
+        } else {
+            true
+        };
+        if !room {
+            return Err(EngineError::DoesNotFit {
+                what: "recurrent state snapshots",
+                needed: 1,
+                available: 0,
+            });
         }
         let id = self.free_snapshots.pop().expect("checked non-empty");
         self.snapshot_refcounts.insert(id, 1);
@@ -388,6 +417,7 @@ impl HybridCacheManager for PagedHybridCache {
         sequence: SequenceId,
         prefix_tokens: &[u32],
         snapshot: StateSnapshotId,
+        kind: SnapshotKind,
     ) {
         if prefix_tokens.is_empty() {
             self.decref_snapshot(snapshot);
@@ -419,6 +449,7 @@ impl HybridCacheManager for PagedHybridCache {
             token_ids: prefix_tokens.to_vec(),
             kv_blocks,
             snapshot,
+            kind,
             last_used: self.clock,
             snapshot_bytes: self.snapshot_bytes,
             block_bytes: self.block_bytes,
