@@ -34,8 +34,8 @@ pub use runtime::{
     SpeculativeVerifyResult,
 };
 pub use scheduler::{
-    AdmittedSequence, ContinuousScheduler, GenerationRequest, PrefillChunk, SamplingParams,
-    ScheduledBatch, Scheduler, SequenceId,
+    AdmittedSequence, ContinuousScheduler, GenerationRequest, LogitOptions, PrefillChunk,
+    SamplingParams, ScheduledBatch, Scheduler, SequenceId,
 };
 pub use speculative::{
     AcceptancePolicy, DraftContext, DraftSource, DraftToken, HybridDraftSource, MtpDraftSource,

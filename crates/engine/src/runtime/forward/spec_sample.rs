@@ -54,6 +54,7 @@ impl Qwen4Runtime {
             .slot_map
             .get(&id)
             .ok_or(EngineError::InvalidSequence(id.0))?;
+        self.prepare_logit_bias(params)?;
         let base_pos = self.forward_verify_rows(slot, tokens, true)?;
         let first_draw = self.slot_draw_counters[slot].wrapping_add(1);
         let vocab = self.config.vocab_size;
@@ -73,7 +74,18 @@ impl Qwen4Runtime {
             ..args
         };
         let batched = unsafe {
-            if drafts.is_empty() {
+            if let Some(adjustments) = self.logit_adjustments(params) {
+                self.ops.sample_adjusted_logits(
+                    &self.stream,
+                    row_args,
+                    adjustments,
+                    tokens.len() as u32,
+                    workspace.bytes(),
+                    DRAW_SEED_STRIDE,
+                    None,
+                )?;
+                true
+            } else if drafts.is_empty() {
                 self.ops.try_sample_logits_rows(
                     &self.stream,
                     row_args,

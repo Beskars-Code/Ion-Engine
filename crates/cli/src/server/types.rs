@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -31,6 +32,14 @@ pub struct ChatCompletionRequest {
     pub stop: Option<StopParam>,
     #[serde(default)]
     pub seed: Option<u64>,
+    #[serde(flatten)]
+    pub logit_options: LogitOptionsRequest,
+}
+
+#[derive(Deserialize)]
+pub struct LogitOptionsRequest {
+    pub min_p: Option<f32>,
+    pub logit_bias: Option<BTreeMap<String, f32>>,
 }
 
 #[derive(Deserialize)]
@@ -111,6 +120,8 @@ pub struct CompletionRequest {
     pub stop: Option<StopParam>,
     #[serde(default)]
     pub seed: Option<u64>,
+    #[serde(flatten)]
+    pub logit_options: LogitOptionsRequest,
 }
 
 #[derive(Deserialize)]

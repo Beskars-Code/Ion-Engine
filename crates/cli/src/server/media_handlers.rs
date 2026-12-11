@@ -106,7 +106,7 @@ pub async fn chat_completions(
 ) -> Response {
     let Json(mut req) = match payload {
         Ok(j) => j,
-        Err(err) => return json_rejection_error(err),
+        Err(err) => return text_json_rejection_error(err),
     };
     let (worker, model_id, residency_guard) =
         match hub.acquire_text_worker(req.model.as_deref()).await {
@@ -123,7 +123,7 @@ pub async fn completions(
 ) -> Response {
     let Json(mut req) = match payload {
         Ok(j) => j,
-        Err(err) => return json_rejection_error(err),
+        Err(err) => return text_json_rejection_error(err),
     };
     let (worker, model_id, residency_guard) =
         match hub.acquire_text_worker(req.model.as_deref()).await {
@@ -499,6 +499,17 @@ pub async fn get_artifact(
 
 fn json_rejection_error(err: JsonRejection) -> Response {
     api_error(err.status(), "invalid_request_error", err.body_text())
+}
+
+fn text_json_rejection_error(err: JsonRejection) -> Response {
+    if matches!(err, JsonRejection::JsonDataError(_)) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            err.body_text(),
+        );
+    }
+    json_rejection_error(err)
 }
 
 fn hub_error_response(err: HubError) -> Response {

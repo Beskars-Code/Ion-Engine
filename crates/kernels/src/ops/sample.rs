@@ -17,6 +17,23 @@ pub struct SampleArgs {
     pub seed: u64,
 }
 
+#[derive(Clone, Copy)]
+pub struct LogitAdjustments {
+    pub bias: DevicePtr,
+    pub min_p: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AdjustedSampling {
+    seed: u64,
+    seed_ptr: u64,
+    depths: u64,
+    seed_stride: u64,
+    bias: u64,
+    log_min_p: f64,
+}
+
 impl SampleArgs {
     pub fn shortlist_row_bytes(vocab_size: u32, top_k: u32, raw_topk: bool) -> usize {
         if raw_topk && vocab_size >= 8192 && (2..=64).contains(&top_k) {
@@ -171,6 +188,193 @@ impl KernelOps {
 
     pub unsafe fn sample_logits(&self, stream: &Stream, args: SampleArgs) -> Result<()> {
         unsafe { self.sample_row(stream, args, None) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn sample_adjusted_logits(
+        &self,
+        stream: &Stream,
+        args: SampleArgs,
+        adjustments: LogitAdjustments,
+        rows: u32,
+        scratch_bytes: usize,
+        seed_stride: u64,
+        tree: Option<(DevicePtr, DevicePtr)>,
+    ) -> Result<()> {
+        let (depths, seed_ptr) = tree.unwrap_or((DevicePtr(0), DevicePtr(0)));
+        let options = AdjustedSampling {
+            seed: args.seed,
+            seed_ptr: seed_ptr.0,
+            depths: depths.0,
+            seed_stride,
+            bias: adjustments.bias.0,
+            log_min_p: f64::from(adjustments.min_p).ln(),
+        };
+        let vocab = args.vocab_size;
+        let tiles = vocab.div_ceil(1024);
+        let greedy = args.temperature <= 0.0 || args.top_k == 1;
+        let nucleus = args.top_p > 0.0 && args.top_p < 1.0;
+        let untruncated = (args.top_k == 0 || args.top_k >= vocab) && !nucleus;
+        if (greedy || untruncated) && tiles as usize * rows as usize * 16 <= scratch_bytes {
+            let draw = |temperature: f32, peak_ids: u64| -> Result<()> {
+                let config = |blocks| LaunchConfig {
+                    grid: [blocks, rows, 1],
+                    block: [128, 1, 1],
+                    shared_mem_bytes: 0,
+                };
+                unsafe {
+                    self.sample.function(c"ion_sample_adjusted_tiles")?.launch(
+                        stream,
+                        config(tiles),
+                        &mut [
+                            (&raw const args.logits.0).cast_mut().cast(),
+                            (&raw const args.scratch_probs.0).cast_mut().cast(),
+                            (&raw const vocab).cast_mut().cast(),
+                            (&raw const temperature).cast_mut().cast(),
+                            (&raw const options).cast_mut().cast(),
+                            (&raw const peak_ids).cast_mut().cast(),
+                        ],
+                    )?;
+                    self.sample.function(c"ion_sample_gumbel_finish")?.launch(
+                        stream,
+                        config(1),
+                        &mut [
+                            (&raw const args.scratch_probs.0).cast_mut().cast(),
+                            (&raw const args.out_token.0).cast_mut().cast(),
+                            (&raw const tiles).cast_mut().cast(),
+                            (&raw const temperature).cast_mut().cast(),
+                        ],
+                    )?;
+                }
+                Ok(())
+            };
+            if greedy {
+                return draw(0.0, 0);
+            }
+            let peak_ids = if adjustments.min_p > 0.0 {
+                draw(0.0, 0)?;
+                args.out_token.0
+            } else {
+                0
+            };
+            return draw(args.temperature, peak_ids);
+        }
+
+        let shortlist = args.shortlist_tiles().filter(|&tiles| {
+            let len = tiles * args.top_k;
+            let row_keys = (len + len.div_ceil(1024) * args.top_k).next_multiple_of(2);
+            rows as usize * row_keys as usize * 8 <= scratch_bytes
+        });
+        if let Some(tiles) = shortlist {
+            return unsafe { self.sample_adjusted_shortlist(stream, args, options, rows, tiles) };
+        }
+        let row_bytes = vocab as usize * size_of::<f32>();
+        let chunk = (scratch_bytes / row_bytes).min(rows as usize);
+        assert!(chunk > 0);
+        for first in (0..rows as usize).step_by(chunk) {
+            let count = (rows as usize - first).min(chunk) as u32;
+            let logits = args.logits.offset(first * vocab as usize * 2);
+            let out = args.out_token.offset(first * 4);
+            let mut chunk_options = options;
+            if depths.0 == 0 {
+                chunk_options.seed = options
+                    .seed
+                    .wrapping_add((first as u64).wrapping_mul(seed_stride));
+            } else {
+                chunk_options.depths = depths.offset(first * 4).0;
+            }
+            unsafe {
+                self.sample.function(c"ion_sample_adjusted_dense")?.launch(
+                    stream,
+                    LaunchConfig {
+                        grid: [1, count, 1],
+                        block: [256, 1, 1],
+                        shared_mem_bytes: 0,
+                    },
+                    &mut [
+                        (&raw const logits.0).cast_mut().cast(),
+                        (&raw const args.scratch_probs.0).cast_mut().cast(),
+                        (&raw const out.0).cast_mut().cast(),
+                        (&raw const vocab).cast_mut().cast(),
+                        (&raw const args.temperature).cast_mut().cast(),
+                        (&raw const args.top_k).cast_mut().cast(),
+                        (&raw const args.top_p).cast_mut().cast(),
+                        (&raw const chunk_options).cast_mut().cast(),
+                    ],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    unsafe fn sample_adjusted_shortlist(
+        &self,
+        stream: &Stream,
+        args: SampleArgs,
+        options: AdjustedSampling,
+        rows: u32,
+        tiles: u32,
+    ) -> Result<()> {
+        let k = args.top_k;
+        let mut len = tiles * k;
+        let row_keys = (len + len.div_ceil(1024) * k).next_multiple_of(2);
+        let mut first = args.scratch_probs.0;
+        let mut second = first + u64::from(len) * 8;
+        let cfg = |blocks, threads| LaunchConfig {
+            grid: [blocks, rows, 1],
+            block: [threads, 1, 1],
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            self.sample
+                .function(c"ion_sample_adjusted_topk_tiles")?
+                .launch(
+                    stream,
+                    cfg(tiles, 128),
+                    &mut [
+                        (&raw const args.logits.0).cast_mut().cast(),
+                        (&raw const first).cast_mut().cast(),
+                        (&raw const args.vocab_size).cast_mut().cast(),
+                        (&raw const k).cast_mut().cast(),
+                        (&raw const row_keys).cast_mut().cast(),
+                        (&raw const options).cast_mut().cast(),
+                    ],
+                )?;
+            while len > k {
+                let blocks = len.div_ceil(1024);
+                self.sample
+                    .function(c"ion_sample_raw_topk_merge_rows")?
+                    .launch(
+                        stream,
+                        cfg(blocks, 128),
+                        &mut [
+                            (&raw const first).cast_mut().cast(),
+                            (&raw const second).cast_mut().cast(),
+                            (&raw const len).cast_mut().cast(),
+                            (&raw const k).cast_mut().cast(),
+                            (&raw const row_keys).cast_mut().cast(),
+                        ],
+                    )?;
+                std::mem::swap(&mut first, &mut second);
+                len = blocks * k;
+            }
+            self.sample
+                .function(c"ion_sample_adjusted_topk_finish")?
+                .launch(
+                    stream,
+                    cfg(1, 64),
+                    &mut [
+                        (&raw const first).cast_mut().cast(),
+                        (&raw const args.out_token.0).cast_mut().cast(),
+                        (&raw const args.temperature).cast_mut().cast(),
+                        (&raw const k).cast_mut().cast(),
+                        (&raw const args.top_p).cast_mut().cast(),
+                        (&raw const row_keys).cast_mut().cast(),
+                        (&raw const options).cast_mut().cast(),
+                    ],
+                )?;
+        }
+        Ok(())
     }
 
     pub unsafe fn try_sample_logits_rows(

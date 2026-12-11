@@ -19,6 +19,7 @@ mod tree_verify;
 mod verify;
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use dflash_target::DflashTarget;
 
@@ -35,7 +36,7 @@ use ple::{PleAsyncRing, PleSource, validate_ple_table};
 use crate::cache::{KvBlockId, StateSnapshotId};
 use crate::error::{EngineError, Result};
 use crate::plan::{ExecutionPlan, KvPrecision, Pool};
-use crate::scheduler::SequenceId;
+use crate::scheduler::{LogitOptions, SequenceId};
 
 use super::expert_cache::{ExpertCacheStats, TieredExpertCache};
 use super::scratch::ForwardScratch;
@@ -192,6 +193,8 @@ pub(super) struct VerifyTreeTailKey {
     pub(super) temp_bits: u32,
     pub(super) top_k: u32,
     pub(super) top_p_bits: u32,
+    pub(super) bias: bool,
+    pub(super) min_p_bits: u32,
     pub(super) use_typical: bool,
     pub(super) kv_staged: bool,
 }
@@ -273,6 +276,7 @@ pub struct Qwen4Runtime {
     pending_tiered_ids_per_layer: usize,
     seq_draw_counter: u64,
     slot_draw_counters: Vec<u64>,
+    resident_logit_bias: Option<(Arc<LogitOptions>, Region)>,
     routing_policy: RoutingPolicy,
     acceptance_policy: crate::speculative::AcceptancePolicy,
 }
@@ -455,6 +459,7 @@ impl Qwen4Runtime {
             pending_tiered_ids_per_layer: 0,
             seq_draw_counter: 0,
             slot_draw_counters: vec![0; max_batch],
+            resident_logit_bias: None,
             routing_policy: RoutingPolicy::ExactTopK,
             acceptance_policy: crate::speculative::AcceptancePolicy::Exact,
         })

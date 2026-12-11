@@ -354,6 +354,10 @@ impl DecodeStrategy for SpeculativeMtpDecode {
             DraftBlock::Tree(_) | DraftBlock::FusedDflashTree { .. } => {
                 unreachable!("handled above")
             }
+            _ if sampling.has_logit_adjustments() => {
+                self.runtime
+                    .verify_point_proposals(id, &verify_tokens, &sampling)?
+            }
             DraftBlock::Sparse(rows) => self
                 .runtime
                 .verify_sparse_proposals(id, last_token, &rows, &sampling)?,

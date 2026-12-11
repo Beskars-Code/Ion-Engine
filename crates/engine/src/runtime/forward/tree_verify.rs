@@ -134,6 +134,7 @@ impl Qwen4Runtime {
         }
 
         let greedy = sampling.temperature <= 0.0 || sampling.top_k == 1;
+        self.prepare_logit_bias(sampling)?;
         let first_draw = self.slot_draw_counters[slot].wrapping_add(1);
         let sample_seed = if greedy {
             0u64
@@ -362,6 +363,7 @@ impl Qwen4Runtime {
         let meta = tree.build_gpu_meta(conv_k, ple_k, ple_dilation);
 
         let greedy = sampling.temperature <= 0.0 || sampling.top_k == 1;
+        self.prepare_logit_bias(sampling)?;
         let first_draw = self.slot_draw_counters[slot].wrapping_add(1);
         let sample_seed = if greedy {
             0u64
@@ -423,6 +425,7 @@ impl Qwen4Runtime {
         all_hot: bool,
         sampling: &SamplingParams,
     ) -> VerifyTreeTailKey {
+        let adjustments = self.logit_adjustments(sampling);
         VerifyTreeTailKey {
             ple_split: ple_split.is_some(),
             greedy,
@@ -433,7 +436,9 @@ impl Qwen4Runtime {
             },
             top_k: if greedy { 0 } else { sampling.top_k },
             top_p_bits: if greedy { 0 } else { sampling.top_p.to_bits() },
-            use_typical: self.use_typical_acceptance(),
+            bias: adjustments.is_some_and(|options| options.bias.0 != 0),
+            min_p_bits: adjustments.map_or(0, |options| options.min_p.to_bits()),
+            use_typical: adjustments.is_none() && self.use_typical_acceptance(),
             kv_staged: !all_hot,
         }
     }
@@ -1353,7 +1358,7 @@ impl Qwen4Runtime {
                     n,
                 )?;
             }
-            if tail_key.greedy {
+            if tail_key.greedy && !sampling.has_logit_adjustments() {
                 let tiles = (self.scratch.lm_argmax_val.bytes() / 4 / n)
                     .min(LM_ARGMAX_BLOCKS)
                     .min(vocab.div_ceil(256) as usize)
@@ -1375,24 +1380,42 @@ impl Qwen4Runtime {
                 } else {
                     &self.scratch.sample_probs
                 };
-                self.ops.sample_logits_tree_dynseed(
-                    &self.stream,
-                    SampleArgs {
-                        logits: self.scratch.logits.device_ptr(),
-                        scratch_probs: workspace.device_ptr(),
-                        out_token: self.scratch.sampled_token.device_ptr(),
-                        vocab_size: vocab,
-                        temperature: sampling.temperature,
-                        top_k: sampling.top_k,
-                        top_p: sampling.top_p,
-                        seed: 0,
+                let args = SampleArgs {
+                    logits: self.scratch.logits.device_ptr(),
+                    scratch_probs: workspace.device_ptr(),
+                    out_token: self.scratch.sampled_token.device_ptr(),
+                    vocab_size: vocab,
+                    temperature: if tail_key.greedy {
+                        0.0
+                    } else {
+                        sampling.temperature
                     },
-                    n_u32,
-                    workspace.bytes(),
-                    DRAW_SEED_STRIDE,
-                    node_depths_ptr,
-                    self.scratch.sample_seed.device_ptr(),
-                )?;
+                    top_k: if tail_key.greedy { 1 } else { sampling.top_k },
+                    top_p: sampling.top_p,
+                    seed: 0,
+                };
+                let seed_ptr = self.scratch.sample_seed.device_ptr();
+                if let Some(adjustments) = self.logit_adjustments(sampling) {
+                    self.ops.sample_adjusted_logits(
+                        &self.stream,
+                        args,
+                        adjustments,
+                        n_u32,
+                        workspace.bytes(),
+                        DRAW_SEED_STRIDE,
+                        Some((node_depths_ptr, seed_ptr)),
+                    )?;
+                } else {
+                    self.ops.sample_logits_tree_dynseed(
+                        &self.stream,
+                        args,
+                        n_u32,
+                        workspace.bytes(),
+                        DRAW_SEED_STRIDE,
+                        node_depths_ptr,
+                        seed_ptr,
+                    )?;
+                }
             }
             if tail_key.use_typical {
                 let token_bytes = n * size_of::<u32>();

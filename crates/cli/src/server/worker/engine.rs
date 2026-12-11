@@ -27,6 +27,7 @@ const STATUS_INTERVAL: Duration = Duration::from_millis(100);
 
 pub(super) struct WorkerStartup {
     pub(super) tokenizer: Arc<Tokenizer>,
+    pub(super) vocab_size: u32,
     pub(super) preserve_special_tokens: Arc<[u32]>,
     pub(super) max_context: usize,
     pub(super) total_kv_blocks: usize,
@@ -39,6 +40,7 @@ pub(super) struct WorkerState {
     pub(super) cache: PagedHybridCache,
     disk_prefix_cache: Option<DiskPrefixCache>,
     pub(super) tokenizer: Arc<Tokenizer>,
+    vocab_size: u32,
     pub(super) eos_tokens: Vec<u32>,
     pub(super) preserve_special_tokens: Arc<[u32]>,
     max_context: usize,
@@ -96,6 +98,7 @@ pub(super) fn init_worker(
         }
     }
     let config = session.model.architecture.config();
+    let vocab_size = config.vocab_size;
     let arch_name = config.architecture.to_owned();
     let layout = config.state_layout();
     let max_context = runtime_args.context.min(config.max_context) as usize;
@@ -148,6 +151,7 @@ pub(super) fn init_worker(
         cache,
         disk_prefix_cache,
         tokenizer,
+        vocab_size,
         eos_tokens,
         preserve_special_tokens: preserve_special_tokens.into(),
         max_context,
@@ -224,6 +228,7 @@ pub(super) fn run_worker_thread(
     if ready_tx
         .send(Ok(WorkerStartup {
             tokenizer: Arc::clone(&state.tokenizer),
+            vocab_size: state.vocab_size,
             preserve_special_tokens: Arc::clone(&state.preserve_special_tokens),
             max_context: state.max_context,
             total_kv_blocks: state.total_kv_blocks,

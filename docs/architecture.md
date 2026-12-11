@@ -35,6 +35,12 @@ flowchart LR
 
 The catalog, status, and telemetry endpoints report capabilities, residency, active work, and host and GPU readings. The monitor's hardware readings are sampled on the server, including when the client connects remotely.
 
+### Sampling options
+
+Both text endpoints accept `logit_bias` (a map of vocabulary token IDs to offsets from -100 to 100) and `min_p` (0 to 1). Sampling adds the bias to the logits, scales by temperature, applies `top_k` followed by `top_p`, and then removes tokens below `min_p` times the most likely token's probability. Greedy decoding picks the highest adjusted logit.
+
+The target sampler applies `logit_bias` and `min_p` to every speculative verification row. Drafts stay unmodified, and verification accepts a draft token only if it matches the processed target draw.
+
 ## Qwen4 text runtime
 
 Qwen4-35B-A3B has 40 layers. Gated DeltaNet (GDN) layers carry FP32 recurrent state and BF16 convolution tails. Qwen sparse attention (QSA) layers carry paged K/V and a compressed key index. The model uses a four-branch HyperConnections residual stream and exact top-8 routed MoE by default. Layer 2 reads per-layer embeddings (PLE) from the checkpoint's n-gram table.

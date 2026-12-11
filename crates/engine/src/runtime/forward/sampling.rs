@@ -1,4 +1,7 @@
-use ion_kernels::ops::SampleArgs;
+use std::sync::Arc;
+
+use ion_hal::{DevicePtr, DiscreteVramArena, MemoryBackend};
+use ion_kernels::ops::{LogitAdjustments, SampleArgs};
 
 use super::Qwen4Runtime;
 
@@ -183,6 +186,60 @@ pub(crate) fn sample_from_probs(probs: &[f32], seed: Option<u64>, step: u64) -> 
 }
 
 impl Qwen4Runtime {
+    pub(super) fn prepare_logit_bias(&mut self, params: &SamplingParams) -> Result<()> {
+        let Some(options) = params
+            .logit_options
+            .as_ref()
+            .filter(|o| !o.logit_bias.is_empty())
+        else {
+            return Ok(());
+        };
+        if self
+            .resident_logit_bias
+            .as_ref()
+            .is_some_and(|(old, _)| Arc::ptr_eq(old, options))
+        {
+            return Ok(());
+        }
+        let mut bytes = vec![0; self.config.vocab_size as usize * size_of::<f32>()];
+        for (&id, &bias) in &options.logit_bias {
+            if id >= self.config.vocab_size {
+                return Err(EngineError::InvalidTokenId {
+                    token: id,
+                    vocab_size: self.config.vocab_size,
+                });
+            }
+            let offset = id as usize * size_of::<f32>();
+            bytes[offset..offset + 4].copy_from_slice(&bias.to_le_bytes());
+        }
+        if let Some((owner, region)) = &mut self.resident_logit_bias {
+            region.write_from_host_on_stream(&bytes, &self.stream)?;
+            *owner = Arc::clone(options);
+        } else {
+            let region = DiscreteVramArena::new(bytes.len())?.reserve(bytes.len(), 4)?;
+            region.write_from_host_on_stream(&bytes, &self.stream)?;
+            self.resident_logit_bias = Some((Arc::clone(options), region));
+        }
+        Ok(())
+    }
+
+    pub(super) fn logit_adjustments(&self, params: &SamplingParams) -> Option<LogitAdjustments> {
+        let options = params.logit_options.as_ref()?;
+        let bias = if options.logit_bias.is_empty() {
+            DevicePtr(0)
+        } else {
+            self.resident_logit_bias
+                .as_ref()
+                .expect("prepared logit bias")
+                .1
+                .device_ptr()
+        };
+        (bias.0 != 0 || options.min_p > 0.0).then_some(LogitAdjustments {
+            bias,
+            min_p: options.min_p,
+        })
+    }
+
     pub fn sample_next(&mut self, params: &SamplingParams) -> Result<u32> {
         if self.last_logits_rows == 0 {
             return Err(EngineError::NoLogitsAvailable);
@@ -196,7 +253,7 @@ impl Qwen4Runtime {
     }
 
     pub(super) fn sample_logits_row(
-        &self,
+        &mut self,
         row_idx: usize,
         params: &SamplingParams,
         draw_counter: &mut u64,
@@ -207,20 +264,31 @@ impl Qwen4Runtime {
         *draw_counter = draw_counter.wrapping_add(1);
         let seed = spec_sample::sampling_seed(params, *draw_counter);
 
+        self.prepare_logit_bias(params)?;
+        let args = SampleArgs {
+            logits: logits_ptr,
+            scratch_probs: self.scratch.sample_probs.device_ptr(),
+            out_token: self.scratch.sampled_token.device_ptr(),
+            vocab_size: vocab,
+            temperature: params.temperature,
+            top_k: params.top_k,
+            top_p: params.top_p,
+            seed,
+        };
         unsafe {
-            self.ops.sample_logits(
-                &self.stream,
-                SampleArgs {
-                    logits: logits_ptr,
-                    scratch_probs: self.scratch.sample_probs.device_ptr(),
-                    out_token: self.scratch.sampled_token.device_ptr(),
-                    vocab_size: vocab,
-                    temperature: params.temperature,
-                    top_k: params.top_k,
-                    top_p: params.top_p,
-                    seed,
-                },
-            )?;
+            if let Some(adjustments) = self.logit_adjustments(params) {
+                self.ops.sample_adjusted_logits(
+                    &self.stream,
+                    args,
+                    adjustments,
+                    1,
+                    self.scratch.sample_probs.bytes(),
+                    0,
+                    None,
+                )?;
+            } else {
+                self.ops.sample_logits(&self.stream, args)?;
+            }
         }
         let mut out_bytes = [0u8; 4];
         self.scratch

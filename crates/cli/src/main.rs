@@ -541,6 +541,7 @@ fn main() -> anyhow::Result<()> {
                         top_p: top_p.unwrap_or(1.0),
                         top_k: top_k.unwrap_or(0),
                         seed,
+                        logit_options: None,
                     }
                 };
                 commands::bench(

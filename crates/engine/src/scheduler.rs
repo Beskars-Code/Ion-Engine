@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::Bound::{Excluded, Unbounded};
 use std::ops::Range;
+use std::sync::Arc;
 
 use crate::cache::{HybridCacheManager, KV_PAGE_TOKENS, PrefixHit};
 use crate::decode::StepOutput;
@@ -15,6 +16,13 @@ pub struct SamplingParams {
     pub top_p: f32,
     pub top_k: u32,
     pub seed: Option<u64>,
+    pub logit_options: Option<Arc<LogitOptions>>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct LogitOptions {
+    pub logit_bias: BTreeMap<u32, f32>,
+    pub min_p: f32,
 }
 
 impl SamplingParams {
@@ -24,7 +32,14 @@ impl SamplingParams {
             top_p: 1.0,
             top_k: 1,
             seed: None,
+            logit_options: None,
         }
+    }
+
+    pub fn has_logit_adjustments(&self) -> bool {
+        self.logit_options
+            .as_ref()
+            .is_some_and(|options| !options.logit_bias.is_empty() || options.min_p > 0.0)
     }
 }
 

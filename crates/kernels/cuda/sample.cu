@@ -111,6 +111,24 @@ __device__ __forceinline__ void verify_sparse_row(const SparseProposal& q,
     }
 }
 
+struct AdjustedSampling {
+    uint64_t seed;
+    const uint64_t* seed_ptr;
+    const uint32_t* depths;
+    uint64_t seed_stride;
+    const float* bias;
+    double log_min_p;
+
+    __device__ uint64_t row_seed(size_t row) const {
+        return (seed_ptr ? *seed_ptr : seed) + (depths ? depths[row] : row) * seed_stride;
+    }
+
+    __device__ float logit(const __nv_bfloat16* logits, uint32_t id) const {
+        return __bfloat162float(logits[id]) + (bias ? bias[id] : 0.0f);
+    }
+};
+
+template <bool Adjusted = false>
 __device__ __forceinline__ void sample_full_vocab(
     const __nv_bfloat16* logits,
     float* scratch_probs,
@@ -119,7 +137,8 @@ __device__ __forceinline__ void sample_full_vocab(
     float temperature,
     uint32_t top_k,
     float top_p,
-    uint64_t seed, const SparseProposal* proposal = nullptr
+    uint64_t seed, const SparseProposal* proposal = nullptr,
+    const AdjustedSampling* options = nullptr
 ) {
     __shared__ float s_val[256];
     __shared__ uint32_t s_idx[256];
@@ -131,7 +150,7 @@ __device__ __forceinline__ void sample_full_vocab(
     float best_v = -1.0e30f;
     uint32_t best_i = 0;
     for (uint32_t i = tid; i < vocab_size; i += blockDim.x) {
-        float v = __bfloat162float(logits[i]);
+        float v = Adjusted ? options->logit(logits, i) : __bfloat162float(logits[i]);
         if (v > best_v || (v == best_v && i < best_i)) {
             best_v = v;
             best_i = i;
@@ -166,7 +185,10 @@ __device__ __forceinline__ void sample_full_vocab(
 
     float local_sum = 0.0f;
     for (uint32_t i = tid; i < vocab_size; i += blockDim.x) {
-        float p = expf((__bfloat162float(logits[i]) - max_logit) * inv_temp);
+        const float x = Adjusted ? options->logit(logits, i) : __bfloat162float(logits[i]);
+        float p = Adjusted
+            ? float(exp((double(x) - double(max_logit)) / double(temperature)))
+            : expf((x - max_logit) * inv_temp);
         scratch_probs[i] = p;
         local_sum += p;
     }
@@ -298,6 +320,10 @@ __device__ __forceinline__ void sample_full_vocab(
     uint32_t g_idx = greedy_id;
     for (uint32_t i = tid; i < vocab_size; i += blockDim.x) {
         float p = scratch_probs[i];
+        if constexpr (Adjusted) {
+            const double gap = double(options->logit(logits, i)) - double(max_logit);
+            if (gap < options->log_min_p * double(temperature)) continue;
+        }
         if (p > 0.0f) {
             float u = uniform_open01(seed, i);
             float g = logf(p) - logf(-logf(u));
@@ -502,26 +528,54 @@ __device__ __forceinline__ GumbelChoice block_choose_gumbel(GumbelChoice best, f
     return best;
 }
 
-extern "C" __global__ void ion_sample_gumbel_tiles(
+template <bool Adjusted = false>
+__device__ __forceinline__ void sample_gumbel_tiles(
     const __nv_bfloat16* logits, GumbelChoice* partial, uint32_t vocab,
-    float temperature, const uint32_t* depths, const uint64_t* seed_ptr, uint64_t stride
+    float temperature, uint64_t seed, const AdjustedSampling* options = nullptr,
+    const uint32_t* peak_ids = nullptr
 ) {
     const size_t row = blockIdx.y;
     logits += row * vocab;
-    const uint64_t seed = *seed_ptr + depths[row] * stride;
+    double peak = 0.0;
+    double cutoff = -INFINITY;
+    if constexpr (Adjusted) {
+        if (peak_ids) {
+            peak = options->logit(logits, peak_ids[row]);
+            cutoff = options->log_min_p * double(temperature);
+        }
+    }
     GumbelChoice best{-INFINITY, UINT32_MAX, 0.0f};
     const unsigned base = blockIdx.x * SAMPLE_TILE + threadIdx.x;
     #pragma unroll
     for (unsigned i = 0; i < SAMPLE_ITEMS; ++i) {
         const unsigned id = base + i * SAMPLE_THREADS;
         if (id < vocab) {
-            const float x = __bfloat162float(logits[id]);
-            const float noise = isfinite(x) ? gumbel_noise(seed, id) : 0.0f;
+            const float x = Adjusted ? options->logit(logits, id) : __bfloat162float(logits[id]);
+            if constexpr (Adjusted) {
+                if (!isfinite(x) || double(x) - peak < cutoff) continue;
+            }
+            const float noise = (!Adjusted || temperature > 0.0f) && isfinite(x)
+                ? gumbel_noise(seed, id) : 0.0f;
             best = choose_gumbel(best, {double(x), id, noise}, temperature);
         }
     }
     best = block_choose_gumbel(best, temperature);
     if (threadIdx.x == 0) partial[row * gridDim.x + blockIdx.x] = best;
+}
+
+extern "C" __global__ void ion_sample_gumbel_tiles(
+    const __nv_bfloat16* logits, GumbelChoice* partial, uint32_t vocab,
+    float temperature, const uint32_t* depths, const uint64_t* seed_ptr, uint64_t stride
+) {
+    sample_gumbel_tiles(logits, partial, vocab, temperature, *seed_ptr + depths[blockIdx.y] * stride);
+}
+
+extern "C" __global__ void ion_sample_adjusted_tiles(
+    const __nv_bfloat16* logits, GumbelChoice* partial, uint32_t vocab,
+    float temperature, AdjustedSampling options, const uint32_t* peak_ids
+) {
+    sample_gumbel_tiles<true>(logits, partial, vocab, temperature, options.row_seed(blockIdx.y),
+        &options, peak_ids);
 }
 
 extern "C" __global__ void ion_sample_gumbel_finish(
@@ -545,6 +599,15 @@ extern "C" __global__ void ion_sample_dense_tree(
     const size_t row = blockIdx.y;
     sample_full_vocab(logits + row * vocab, scratch + row * vocab, out + row,
         vocab, temperature, k, p, *seed_ptr + depths[row] * stride);
+}
+
+extern "C" __global__ void ion_sample_adjusted_dense(
+    const __nv_bfloat16* logits, float* scratch, uint32_t* out, uint32_t vocab,
+    float temperature, uint32_t k, float p, AdjustedSampling options
+) {
+    const size_t row = blockIdx.y;
+    sample_full_vocab<true>(logits + row * vocab, scratch + row * vocab, out + row,
+        vocab, temperature, k, p, options.row_seed(row), nullptr, &options);
 }
 
 __device__ __forceinline__ SampleKey bitonic_warp_step(
@@ -714,19 +777,47 @@ extern "C" __global__ void ion_sample_raw_topk_merge_rows(
     sample_tile<true>(nullptr, nullptr, input + offset, output + offset, n, 0.0f, k);
 }
 
+__device__ __forceinline__ float adjusted_ord_to_f32(uint32_t ord) {
+    const uint32_t bits = ord ^ ((ord & 0x80000000u) ? 0x80000000u : UINT32_MAX);
+    return __uint_as_float(bits);
+}
+
+extern "C" __global__ void ion_sample_adjusted_topk_tiles(
+    const __nv_bfloat16* logits, SampleKey* output, uint32_t vocab, uint32_t k,
+    uint32_t row_keys, AdjustedSampling options
+) {
+    logits += static_cast<size_t>(blockIdx.y) * vocab;
+    output += static_cast<size_t>(blockIdx.y) * row_keys;
+    __shared__ SampleKey keys[SAMPLE_TILE];
+    #pragma unroll
+    for (unsigned j = 0; j < SAMPLE_ITEMS; ++j) {
+        const uint32_t local = j * SAMPLE_THREADS + threadIdx.x;
+        const uint32_t id = blockIdx.x * SAMPLE_TILE + local;
+        const float x = id < vocab ? options.logit(logits, id) : -INFINITY;
+        const uint32_t bits = x == 0.0f ? 0u : __float_as_uint(x);
+        const uint32_t ord = bits ^ ((bits & 0x80000000u) ? UINT32_MAX : 0x80000000u);
+        keys[local] = isfinite(x) ? (static_cast<SampleKey>(ord) << 32) | ~id : 0ULL;
+    }
+    sort_sample_tile(keys);
+    if (threadIdx.x < k) output[blockIdx.x * k + threadIdx.x] = keys[threadIdx.x];
+}
+
+template <bool Adjusted = false>
 __device__ __forceinline__ void finish_raw_shortlist(
     const SampleKey* shortlist,
     uint32_t* out,
     float temperature,
     uint32_t k,
     float top_p,
-    uint64_t seed
+    uint64_t seed,
+    double log_min_p = -INFINITY
 ) {
     const uint32_t t = threadIdx.x;
     const uint32_t greedy = ~static_cast<uint32_t>(shortlist[0]);
-    const float peak = sort_ord_to_f32(static_cast<uint32_t>(shortlist[0] >> 32));
+    const uint32_t peak_ord = static_cast<uint32_t>(shortlist[0] >> 32);
+    const float peak = Adjusted ? adjusted_ord_to_f32(peak_ord) : sort_ord_to_f32(peak_ord);
     if (!isfinite(peak)) {
-        if (t == 0) *out = greedy;
+        if (t == 0) *out = Adjusted ? 0u : greedy;
         return;
     }
 
@@ -735,11 +826,11 @@ __device__ __forceinline__ void finish_raw_shortlist(
     if (t < k) {
         const SampleKey key = shortlist[t];
         const uint32_t ord = static_cast<uint32_t>(key >> 32);
-        const float logit = ord == 0 ? -INFINITY : sort_ord_to_f32(ord);
+        const float logit = ord == 0 ? -INFINITY
+            : (Adjusted ? adjusted_ord_to_f32(ord) : sort_ord_to_f32(ord));
         id = ~static_cast<uint32_t>(key);
         scaled = (double(logit) - double(peak)) / temperature;
     }
-
     bool keep = t < k;
     if (top_p > 0.0f && top_p < 1.0f) {
         __shared__ double totals[2];
@@ -755,6 +846,7 @@ __device__ __forceinline__ void finish_raw_shortlist(
         const double before = (lane == 0 ? 0.0 : prior) + (warp == 0 ? 0.0 : totals[0]);
         keep = keep && (t == 0 || before < (totals[0] + totals[1]) * top_p);
     }
+    if constexpr (Adjusted) keep = keep && id != UINT32_MAX && scaled >= log_min_p;
 
     GumbelChoice best{-INFINITY, UINT32_MAX, 0.0f};
     if (keep) {
@@ -763,6 +855,15 @@ __device__ __forceinline__ void finish_raw_shortlist(
     }
     best = block_choose_gumbel(best, 1.0f);
     if (t == 0) *out = best.token;
+}
+
+extern "C" __global__ void ion_sample_adjusted_topk_finish(
+    const SampleKey* shortlist, uint32_t* out, float temperature, uint32_t k, float top_p,
+    uint32_t row_keys, AdjustedSampling options
+) {
+    const size_t row = blockIdx.y;
+    finish_raw_shortlist<true>(shortlist + row * row_keys, out + row, temperature, k, top_p,
+        options.row_seed(row), options.log_min_p);
 }
 
 extern "C" __global__ void ion_sample_raw_topk_finish(

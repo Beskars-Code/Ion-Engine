@@ -162,6 +162,7 @@ fn main() -> Result<()> {
                     top_p: 0.95,
                     top_k: 40,
                     seed: Some(1000 + i as u64),
+                    logit_options: None,
                 }
             } else {
                 SamplingParams::greedy()

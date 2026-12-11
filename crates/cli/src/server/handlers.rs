@@ -7,7 +7,7 @@ use axum::Json;
 use axum::http::StatusCode;
 use axum::response::sse::Event;
 use axum::response::{IntoResponse, Response};
-use ion_engine::SamplingParams;
+use ion_engine::{LogitOptions, SamplingParams};
 use tokio::sync::{OwnedRwLockReadGuard, mpsc};
 
 use super::chat_response::{AssistantOutput, ChatResponse};
@@ -16,7 +16,8 @@ use super::sse::sse_response;
 use super::tool_calls::{Tool, ToolChoice, ToolOutput};
 use super::types::{
     ChatCompletionRequest, CompletionChoice, CompletionChunk, CompletionChunkChoice,
-    CompletionRequest, CompletionResponse, ErrorDetail, ErrorEnvelope, PromptTokensDetails, Usage,
+    CompletionRequest, CompletionResponse, ErrorDetail, ErrorEnvelope, LogitOptionsRequest,
+    PromptTokensDetails, Usage,
 };
 use super::worker::{EnqueueError, GenerationJob, StreamEvent, StreamReceiver, WorkerHandle};
 
@@ -35,6 +36,17 @@ pub async fn chat_completions(
     let model = match validate_model(&worker, req.model.as_deref()) {
         Ok(m) => m,
         Err(resp) => return resp,
+    };
+    let sampling = match build_sampling(
+        &worker,
+        req.temperature,
+        req.top_p,
+        req.top_k,
+        req.seed,
+        req.logit_options,
+    ) {
+        Ok(sampling) => sampling,
+        Err(message) => return api_error(StatusCode::BAD_REQUEST, message, None),
     };
     if req.messages.is_empty() {
         return api_error(StatusCode::BAD_REQUEST, "messages must not be empty", None);
@@ -114,7 +126,6 @@ pub async fn chat_completions(
         return resp;
     }
 
-    let sampling = build_sampling(req.temperature, req.top_p, req.top_k, req.seed);
     let stop_strings = req.stop.map_or_else(Vec::new, |s| s.into_vec());
     let (event_tx, event_rx) = worker.stream_channel(STREAM_BUFFER_CAPACITY, allow_calls);
     if let Err(resp) = enqueue_or_error(
@@ -164,6 +175,17 @@ pub async fn completions(
         Ok(m) => m,
         Err(resp) => return resp,
     };
+    let sampling = match build_sampling(
+        &worker,
+        req.temperature,
+        req.top_p,
+        req.top_k,
+        req.seed,
+        req.logit_options,
+    ) {
+        Ok(sampling) => sampling,
+        Err(message) => return api_error(StatusCode::BAD_REQUEST, message, None),
+    };
     let prompt_text = match req.prompt.into_single() {
         Ok(p) => p,
         Err(msg) => return api_error(StatusCode::BAD_REQUEST, msg, None),
@@ -181,7 +203,6 @@ pub async fn completions(
         return resp;
     }
 
-    let sampling = build_sampling(req.temperature, req.top_p, req.top_k, req.seed);
     let stop_strings = req.stop.map_or_else(Vec::new, |s| s.into_vec());
     let (event_tx, event_rx) = worker.stream_channel(STREAM_BUFFER_CAPACITY, false);
     if let Err(resp) = enqueue_or_error(
@@ -282,17 +303,47 @@ fn validate_lengths(
 }
 
 fn build_sampling(
+    worker: &WorkerHandle,
     temperature: Option<f32>,
     top_p: Option<f32>,
     top_k: Option<u32>,
     seed: Option<u64>,
-) -> SamplingParams {
-    SamplingParams {
+    request: LogitOptionsRequest,
+) -> Result<SamplingParams, String> {
+    let min_p = request.min_p.unwrap_or(0.0);
+    if !(0.0..=1.0).contains(&min_p) {
+        return Err("min_p must be between 0 and 1".into());
+    }
+    let mut logit_bias = std::collections::BTreeMap::new();
+    for (key, bias) in request.logit_bias.unwrap_or_default() {
+        let id = key
+            .parse::<u32>()
+            .map_err(|_| format!("logit_bias key {key:?} must be a token ID"))?;
+        if key != id.to_string() {
+            return Err(format!("logit_bias key {key:?} must be a decimal token ID"));
+        }
+        if id >= worker.vocab_size {
+            return Err(format!(
+                "logit_bias token ID {id} is outside the model vocabulary"
+            ));
+        }
+        if !(-100.0..=100.0).contains(&bias) {
+            return Err(format!(
+                "logit_bias for token ID {id} must be between -100 and 100"
+            ));
+        }
+        if bias != 0.0 {
+            logit_bias.insert(id, bias);
+        }
+    }
+    Ok(SamplingParams {
         temperature: temperature.unwrap_or(0.0).max(0.0),
         top_p: top_p.unwrap_or(1.0).clamp(0.0, 1.0),
         top_k: top_k.unwrap_or(0),
         seed,
-    }
+        logit_options: (min_p > 0.0 || !logit_bias.is_empty())
+            .then(|| Arc::new(LogitOptions { logit_bias, min_p })),
+    })
 }
 
 async fn collect_completion_json(
