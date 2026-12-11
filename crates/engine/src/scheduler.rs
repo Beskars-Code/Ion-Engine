@@ -72,6 +72,7 @@ struct ActiveSequence {
 pub struct ContinuousScheduler {
     max_batch: usize,
     chunk_token_budget: usize,
+    single_sequence_chunk_budget: usize,
     waiting: VecDeque<GenerationRequest>,
     active: BTreeMap<SequenceId, ActiveSequence>,
     newly_admitted: Vec<AdmittedSequence>,
@@ -80,14 +81,21 @@ pub struct ContinuousScheduler {
 
 impl ContinuousScheduler {
     pub fn new(max_batch: u32, chunk_token_budget: usize) -> Self {
+        let chunk_token_budget = chunk_token_budget.max(KV_PAGE_TOKENS);
         Self {
             max_batch: max_batch.max(1) as usize,
-            chunk_token_budget: chunk_token_budget.max(KV_PAGE_TOKENS),
+            chunk_token_budget,
+            single_sequence_chunk_budget: chunk_token_budget,
             waiting: VecDeque::new(),
             active: BTreeMap::new(),
             newly_admitted: Vec::new(),
             recently_finished: Vec::new(),
         }
+    }
+
+    pub fn with_single_sequence_chunk_budget(mut self, budget: usize) -> Self {
+        self.single_sequence_chunk_budget = budget.max(KV_PAGE_TOKENS);
+        self
     }
 
     pub fn active_count(&self) -> usize {
@@ -149,7 +157,11 @@ impl ContinuousScheduler {
         }
 
         let mut batch = ScheduledBatch::default();
-        let mut budget = self.chunk_token_budget;
+        let mut budget = if self.active.len() == 1 {
+            self.single_sequence_chunk_budget
+        } else {
+            self.chunk_token_budget
+        };
 
         for (&id, seq) in &self.active {
             if seq.prefilled >= seq.prompt_len {

@@ -21,6 +21,7 @@ use crate::server::telemetry::{Outcome, Recorder, RequestRecord};
 use crate::session::Session;
 
 const DEFAULT_PREFILL_CHUNK_BUDGET: usize = 256;
+const SINGLE_SEQUENCE_PREFILL_CHUNK_BUDGET: usize = 512;
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub(super) struct WorkerStartup {
@@ -123,7 +124,8 @@ pub(super) fn init_worker(
     let max_snapshots = strategy.max_snapshots();
     let total_kv_blocks = strategy.total_kv_blocks().max(1);
     let cache = PagedHybridCache::new(total_kv_blocks, max_snapshots, snapshot_bytes, block_bytes);
-    let scheduler = ContinuousScheduler::new(max_batch as u32, DEFAULT_PREFILL_CHUNK_BUDGET);
+    let scheduler = ContinuousScheduler::new(max_batch as u32, DEFAULT_PREFILL_CHUNK_BUDGET)
+        .with_single_sequence_chunk_budget(SINGLE_SEQUENCE_PREFILL_CHUNK_BUDGET);
 
     initial_status.max_batch = max_batch;
     initial_status.vram_used_bytes = strategy.vram_used_bytes() as u64;
