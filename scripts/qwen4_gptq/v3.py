@@ -102,16 +102,18 @@ class Checkpoint:
         with self.path.open("rb") as stream:
             self.spec = read_header(stream)
             self.start = stream.tell()
-        self.data = np.memmap(self.path, mode="r", dtype=np.uint8)
 
     def span(self, layer, suffix):
         lo, hi = self.spec[PREFIX.format(layer) + suffix]["data_offsets"]
         return self.start + lo, self.start + hi
 
+    def tensor(self, name):
+        start, end = self.spec[name]["data_offsets"]
+        return np.memmap(self.path, mode="r", dtype=np.uint8, offset=self.start + start, shape=(end - start,))
+
     def layer(self, layer):
         def tensor(suffix):
-            start, end = self.span(layer, suffix)
-            return self.data[start:end]
+            return self.tensor(PREFIX.format(layer) + suffix)
 
         splits = tensor("ion_splits").reshape(EXPERTS, 3)
         scales = tensor("ion_bank_scales").view("<f4").reshape(EXPERTS, 3)

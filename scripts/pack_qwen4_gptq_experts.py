@@ -82,23 +82,51 @@ def repack(args):
     evidence.mkdir(parents=True, exist_ok=True)
     teacher = Teacher(args.bf16_layer_dir, evidence)
     layers = {layer: evidence / f"layer-{layer}.bin" for layer in args.layers}
+    resume_state = {"inputs": [[str(path.resolve()), path.stat().st_size, path.stat().st_mtime_ns]
+                               for path in (source.path, args.fit, args.heldout)],
+                    "damping": args.damping, "prior_rows": args.prior_rows}
+    state_file = evidence / "pack-inputs.json"
+    if args.resume and state_file.is_file() and json.loads(state_file.read_bytes()) != resume_state:
+        raise ValueError("Resume inputs differ from the staged pack")
+    state_file.write_text(json.dumps(resume_state, indent=2) + "\n", encoding="utf-8")
     report = {"fit_tokens": captures[0].tokens, "heldout_tokens": captures[1].tokens,
-              "threads": args.threads, "damping": args.damping, "prior_rows": args.prior_rows, "layers": []}
-    with (TemporaryDirectory() as temporary,
-          closing(Encoder(build_encoder(Path(temporary)))) as encoder,
-          closing(teacher.prefetch(args.layers)) as staged,
-          ThreadPoolExecutor(max_workers=args.threads) as pool):
-        for layer, files in staged:
-            pack = layers[layer]
+              "threads": args.threads, "damping": args.damping, "prior_rows": args.prior_rows,
+              "layers": []}
+    completed = {}
+    if args.resume:
+        for layer, pack in layers.items():
             metrics = evidence / f"layer-{layer}.json"
-            with TemporaryDirectory(dir=evidence, prefix=f"pack-{layer}-") as staging:
-                partial_pack = Path(staging) / pack.name
-                print(f"Encoding layer {layer}", flush=True)
-                stats = encode_layer(layer, files, source, captures, args, encoder, pool, partial_pack)
-                partial_pack.replace(pack)
-                metrics.write_text(json.dumps(stats, indent=2) + "\n", encoding="utf-8")
-            report["layers"].append(stats)
+            if pack.is_file() and metrics.is_file():
+                expected = sum(end - start for start, end in
+                               (source.span(layer, suffix) for suffix in ("ion_bank_scales", "ion_gate_up", "ion_down")))
+                stats = json.loads(metrics.read_bytes())
+                if (pack.stat().st_size == expected and stats["layer"] == layer
+                        and stats["fit_routes"] <= captures[0].tokens * 8):
+                    completed[layer] = stats
+    pending = [layer for layer in args.layers if layer not in completed]
+    if pending:
+        with (TemporaryDirectory() as temporary,
+              closing(Encoder(build_encoder(Path(temporary)))) as encoder,
+              closing(teacher.prefetch(pending)) as staged,
+              ThreadPoolExecutor(max_workers=args.threads) as pool):
+            for layer, files in staged:
+                if args.pause_file and args.pause_file.is_file():
+                    print(f"Paused before layer {layer}", flush=True)
+                    return
+                pack = layers[layer]
+                metrics = evidence / f"layer-{layer}.json"
+                with TemporaryDirectory(dir=evidence, prefix=f"pack-{layer}-") as staging:
+                    partial_pack = Path(staging) / pack.name
+                    print(f"Encoding layer {layer}", flush=True)
+                    stats = encode_layer(layer, files, source, captures, args, encoder, pool, partial_pack)
+                    partial_pack.replace(pack)
+                    metrics.write_text(json.dumps(stats, indent=2) + "\n", encoding="utf-8")
+                completed[layer] = stats
+    if args.pause_file and args.pause_file.is_file():
+        print("Paused before checkpoint assembly", flush=True)
+        return
     source.assemble(destination, layers)
+    report["layers"] = [completed[layer] for layer in args.layers]
     report["seconds"] = perf_counter() - start
     (evidence / "pack.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     for pack in layers.values():
@@ -120,6 +148,8 @@ def main():
     parser.add_argument("--threads", type=int, default=12)
     parser.add_argument("--damping", type=float, default=0.35)
     parser.add_argument("--prior-rows", type=float, default=192)
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--pause-file", type=Path)
     args = parser.parse_args()
     if len(set(args.layers)) != len(args.layers) or any(not 0 <= layer < LAYERS for layer in args.layers):
         parser.error(f"layers must be distinct indices from 0 to {LAYERS - 1}")

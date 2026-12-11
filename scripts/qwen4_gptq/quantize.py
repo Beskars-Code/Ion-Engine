@@ -1,6 +1,7 @@
 
 import _ctypes
 import ctypes
+from pathlib import Path
 import struct
 import sys
 
@@ -17,22 +18,23 @@ INVERT_TRIANGULAR = get_lapack_funcs("trtri", dtype=np.float32)
 
 class Capture:
     def __init__(self, path):
-        self.data = np.memmap(path, mode="r", dtype=np.uint8)
-        magic, layers, self.tokens, width, topk, _, _ = struct.unpack_from("<8s6I", self.data)
+        self.path = Path(path)
+        with self.path.open("rb") as stream:
+            magic, layers, self.tokens, width, topk, _, _ = struct.unpack("<8s6I", stream.read(32))
         self.activation_bytes = self.tokens * HIDDEN * 2
         self.routing_bytes = self.tokens * 8 * 4
         self.stride = self.activation_bytes + 2 * self.routing_bytes
         if ((magic, layers, width, topk) != (b"IONCAL01", LAYERS, HIDDEN, 8)
-                or self.tokens == 0 or len(self.data) != 32 + layers * self.stride):
+                or self.tokens == 0 or self.path.stat().st_size != 32 + layers * self.stride):
             raise ValueError(f"Invalid calibration capture {path}")
 
     def layer(self, layer, encoder):
-        start = 32 + layer * self.stride
-        ids_start = start + self.activation_bytes
+        data = np.memmap(self.path, mode="r", dtype=np.uint8, offset=32 + layer * self.stride, shape=(self.stride,))
+        ids_start = self.activation_bytes
         route_start = ids_start + self.routing_bytes
-        x = bf16(self.data[start:ids_start].view("<u2").reshape(-1, HIDDEN))
-        ids = self.data[ids_start:route_start].view("<u4").reshape(-1, 8)
-        route = self.data[route_start:start + self.stride].view("<f4").reshape(-1, 8)
+        x = bf16(data[:ids_start].view("<u2").reshape(-1, HIDDEN))
+        ids = data[ids_start:route_start].view("<u4").reshape(-1, 8)
+        route = data[route_start:].view("<f4").reshape(-1, 8)
         if (not np.isfinite(x).all() or not np.isfinite(route).all() or (route < 0).any()
                 or ((ids >= EXPERTS) & (route > 0)).any() or (route.sum(axis=1) <= 0).any()):
             raise ValueError(f"Invalid activations or routes at layer {layer}")

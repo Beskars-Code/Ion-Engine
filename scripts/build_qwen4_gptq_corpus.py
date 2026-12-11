@@ -2,6 +2,8 @@
 import argparse
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
+from itertools import zip_longest
 import json
 from pathlib import Path
 import random
@@ -21,15 +23,17 @@ SOURCES = [
 ]
 SPAN = 48
 
-def load_rows(source):
+def load_rows(source, pages=1):
     domain, dataset, config, split = source
     request = dict(dataset=dataset, config=config, split=split)
     endpoint = "first-rows" if domain == "multi" else "rows"
-    if domain != "multi":
-        request.update(offset=4096, length=100)
-    url = f"https://datasets-server.huggingface.co/{endpoint}?{urlencode(request)}"
-    with urlopen(url, timeout=90) as response:
-        rows = json.load(response)["rows"]
+    rows = []
+    for page in range(1 if domain == "multi" else pages):
+        if domain != "multi":
+            request.update(offset=4096 + 100 * page, length=100)
+        url = f"https://datasets-server.huggingface.co/{endpoint}?{urlencode(request)}"
+        with urlopen(url, timeout=90) as response:
+            rows.extend(json.load(response)["rows"])
     return [(f"{dataset}/{config}/{split}/{item['row_idx']}", item["row"]) for item in rows]
 
 def turn(role, content):
@@ -79,15 +83,26 @@ def assemble(inputs, tokenizer, seen):
                 destination.append({"domain": label, "text": passage, "source": source_id})
     return fit, heldout, rejected
 
-def balance(rows, per_domain):
+def balance(rows, per_domain, multilingual_weight=1):
     groups = {}
     for row in rows:
         groups.setdefault(row["domain"].split("_")[0], []).append(row)
+    weights = {domain: multilingual_weight if domain == "multi" else 1 for domain in groups}
     for domain, group in groups.items():
         random.Random(1951).shuffle(group)
-        if len(group) < per_domain:
+        if len(group) < per_domain * weights[domain]:
             raise ValueError(f"Only {len(group)} distinct calibration passages for {domain}")
-    return [group[i] for i in range(per_domain) for group in groups.values()]
+    if multilingual_weight > 1:
+        languages = {}
+        for row in groups["multi"]:
+            languages.setdefault(row["domain"], []).append(row)
+        groups["multi"] = [row for batch in zip_longest(*languages.values()) for row in batch if row is not None]
+    balanced = []
+    for i in range(per_domain):
+        for domain, group in groups.items():
+            weight = weights[domain]
+            balanced.extend(group[i * weight:(i + 1) * weight])
+    return balanced
 
 def main():
     parser = argparse.ArgumentParser(
@@ -98,22 +113,27 @@ def main():
     parser.add_argument("tokenizer", type=Path)
     parser.add_argument("basalt_corpus", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--fit-per-domain", type=int, default=48)
+    parser.add_argument("--multilingual-weight", type=int, default=1)
     args = parser.parse_args()
+    if args.fit_per_domain < 1 or args.multilingual_weight < 1:
+        parser.error("fit-per-domain and multilingual-weight must be positive")
     tokenizer = Tokenizer.from_file(str(args.tokenizer))
     seen = set()
     with args.basalt_corpus.open(encoding="utf-8") as corpus:
         for line in corpus:
             seen.update(spans(json.loads(line)["ids"]))
     with ThreadPoolExecutor(max_workers=8) as pool:
-        inputs = list(pool.map(load_rows, SOURCES))
+        pages = (args.fit_per_domain + 47) // 48
+        inputs = list(pool.map(partial(load_rows, pages=pages), SOURCES))
     fit, heldout, rejected = assemble(inputs, tokenizer, seen)
     args.output.mkdir(parents=True, exist_ok=True)
-    for name, rows, count in (("fit", fit, 48), ("heldout", heldout, 12)):
-        result = balance(rows, count)
+    for name, rows, count in (("fit", fit, args.fit_per_domain), ("heldout", heldout, 12)):
+        result = balance(rows, count, args.multilingual_weight)
         (args.output / f"{name}-corpus.json").write_text(
             json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8",
         )
-        print(f"{name}: {len(result)} passages, {count} in each domain")
+        print(f"{name}: {len(result)} passages, {args.multilingual_weight * count} multilingual and {count} per other domain")
     print(f"Rejected {rejected} passages with a shared {SPAN}-token span")
 
 if __name__ == "__main__":
