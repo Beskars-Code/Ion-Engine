@@ -2660,8 +2660,8 @@ __device__ __forceinline__ void qsa_flash_split_256_nvfp4_gqa8_impl(
     float max_score = -1.0e30f;
     float sum = 0.0f;
 
-    __shared__ uint32_t s_k[16][32];
-    __shared__ uint32_t s_v[16][32];
+    __shared__ __align__(16) uint32_t s_k[16][32];
+    __shared__ __align__(16) uint32_t s_v[16][32];
     __shared__ float s_ks[16][16];
     __shared__ float s_vs[16][16];
     __shared__ uint32_t s_valid[4];
@@ -2690,31 +2690,27 @@ __device__ __forceinline__ void qsa_flash_split_256_nvfp4_gqa8_impl(
             const uint32_t* values = hot ? static_cast<const uint32_t*>(stage_orig_blocks->hot_v) : v_cache;
             const uint8_t* key_scales = hot ? static_cast<const uint8_t*>(stage_orig_blocks->hot_k_scales) : k_scales;
             const uint8_t* value_scales = hot ? static_cast<const uint8_t*>(stage_orig_blocks->hot_v_scales) : v_scales;
-            for (uint32_t j = 0u; j < valid; ++j) {
+            const uint32_t j = lane >> 3u;
+            const uint32_t word = lane & 7u;
+            if (j < valid) {
                 const uint32_t phys = phys_base + j;
                 const uint64_t head_slot = static_cast<uint64_t>(phys) * 2u + kv_head;
-                const uint64_t packed_offset = head_slot * 32u + lane;
+                const uint64_t vector_offset = head_slot * 8u + word;
                 const uint32_t t_slot = b_load * 4u + j;
                 if (warp < 4u) {
-                    s_k[t_slot][lane] = __ldg(keys + packed_offset);
-                    if (lane < 8u) {
-                        const uint16_t sc2 = __ldg(
-                            reinterpret_cast<const uint16_t*>(key_scales + head_slot * 16u) + lane
-                        );
-                        const float2 sf = qsa_fp8x2_to_f32x2(sc2);
-                        s_ks[t_slot][lane * 2u] = sf.x;
-                        s_ks[t_slot][lane * 2u + 1u] = sf.y;
-                    }
+                    reinterpret_cast<uint4*>(s_k[t_slot])[word] =
+                        __ldg(reinterpret_cast<const uint4*>(keys) + vector_offset);
+                    const uint16_t sc2 = __ldg(reinterpret_cast<const uint16_t*>(key_scales) + vector_offset);
+                    const float2 sf = qsa_fp8x2_to_f32x2(sc2);
+                    s_ks[t_slot][word * 2u] = sf.x;
+                    s_ks[t_slot][word * 2u + 1u] = sf.y;
                 } else {
-                    s_v[t_slot][lane] = __ldg(values + packed_offset);
-                    if (lane < 8u) {
-                        const uint16_t sc2 = __ldg(
-                            reinterpret_cast<const uint16_t*>(value_scales + head_slot * 16u) + lane
-                        );
-                        const float2 sf = qsa_fp8x2_to_f32x2(sc2);
-                        s_vs[t_slot][lane * 2u] = sf.x;
-                        s_vs[t_slot][lane * 2u + 1u] = sf.y;
-                    }
+                    reinterpret_cast<uint4*>(s_v[t_slot])[word] =
+                        __ldg(reinterpret_cast<const uint4*>(values) + vector_offset);
+                    const uint16_t sc2 = __ldg(reinterpret_cast<const uint16_t*>(value_scales) + vector_offset);
+                    const float2 sf = qsa_fp8x2_to_f32x2(sc2);
+                    s_vs[t_slot][word * 2u] = sf.x;
+                    s_vs[t_slot][word * 2u + 1u] = sf.y;
                 }
             }
         }
