@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include "moe_route.cuh"
 #include "pack_a4.cuh"
+#include "swiglu.cuh"
 
 __device__ __forceinline__ float sigmoid_f32(float x) {
     return 1.0f / (1.0f + expf(-x));
@@ -820,9 +821,13 @@ extern "C" __global__ void ion_moe_pack_tiles_m16(
     const __nv_bfloat16* x, unsigned* values, unsigned char* scales, float* row_scales,
     const uint32_t* ids, uint32_t* routes, uint32_t* experts, uint32_t* starts,
     uint32_t* lengths, uint32_t* count, uint32_t* expert_counts,
-    uint32_t items, uint32_t num_experts, uint32_t rows, uint32_t hadamard
+    uint32_t items, uint32_t num_experts, uint32_t rows, uint32_t hadamard,
+    const __nv_bfloat16* shared_gu, __nv_bfloat16* shared_act, uint32_t shared_inter
 ) {
-    if (blockIdx.x == rows) {
+    if (blockIdx.x > rows) {
+        const uint32_t idx = (blockIdx.x - rows - 1u) * blockDim.x + threadIdx.x;
+        swiglu_element(shared_gu, shared_act, rows, shared_inter, idx);
+    } else if (blockIdx.x == rows) {
         moe_build_expert_tiles_impl<16u>(ids, routes, experts, starts, lengths, count,
                                        expert_counts, items, num_experts);
     } else if (hadamard) {

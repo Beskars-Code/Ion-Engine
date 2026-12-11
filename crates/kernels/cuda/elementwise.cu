@@ -4,6 +4,7 @@
 #include <cuda_fp8.h>
 #include <math.h>
 #include <stdint.h>
+#include "swiglu.cuh"
 
 __device__ __forceinline__ float silu_f32(float x) {
     return x / (1.0f + expf(-x));
@@ -252,15 +253,7 @@ extern "C" __global__ void ion_swiglu(
     uint32_t tokens,
     uint32_t inter
 ) {
-    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-    uint32_t total = tokens * inter;
-    if (idx >= total) return;
-    uint32_t t = idx / inter;
-    uint32_t i = idx % inter;
-    uint64_t row = static_cast<uint64_t>(t) * (2 * inter);
-    float g = __bfloat162float(gate_up[row + i]);
-    float u = __bfloat162float(gate_up[row + inter + i]);
-    out[idx] = __float2bfloat16(silu_f32(g) * u);
+    swiglu_element(gate_up, out, tokens, inter, blockIdx.x * blockDim.x + threadIdx.x);
 }
 
 extern "C" __global__ void ion_grouped_rmsnorm(

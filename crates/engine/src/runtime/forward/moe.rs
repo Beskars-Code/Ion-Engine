@@ -130,39 +130,67 @@ pub(super) fn run_moe_ffn(
         }
     }
 
-    let has_shared = if let Some(shared) = &moe.shared {
-        unsafe {
-            if !shared_gate_up_ready {
-                linear.forward(
-                    stream,
-                    &shared.gate_up,
-                    scratch.x_norm.device_ptr(),
-                    scratch.shared_gu.device_ptr(),
-                    t,
-                )?;
-            }
-            ops.swiglu(
+    let total_items = t_u32 * active_experts;
+    let compact_tiles = (verify
+        && t == 16
+        && routed_experts <= 512
+        && active_experts == 8
+        && h == 2048
+        && expert_inter == 512
+        && matches!(
+            moe.expert_format,
+            super::super::weights::RoutedFormat::W3(_)
+        )
+        && ops.has_w3_fp4())
+    .then(|| MoeBuildTilesArgs {
+        topk_ids: scratch.topk_ids.device_ptr(),
+        sorted_routes: scratch.moe_sorted_routes.device_ptr(),
+        tile_experts: scratch.moe_tile_experts.device_ptr(),
+        tile_starts: scratch.moe_tile_starts.device_ptr(),
+        tile_lens: scratch.moe_tile_lens.device_ptr(),
+        tile_count: scratch.moe_tile_count.device_ptr(),
+        out_expert_counts: None,
+        total_items,
+        num_experts: routed_experts,
+    });
+    let shared_gu = scratch.shared_gu.device_ptr();
+    let shared_act = scratch.shared_act.device_ptr();
+    let has_shared = moe.shared.is_some();
+    unsafe {
+        if !shared_gate_up_ready && let Some(shared) = &moe.shared {
+            linear.forward(
                 stream,
-                scratch.shared_gu.device_ptr(),
-                scratch.shared_act.device_ptr(),
-                t_u32,
-                shared_inter,
+                &shared.gate_up,
+                scratch.x_norm.device_ptr(),
+                shared_gu,
+                t,
             )?;
+        }
+        if let Some(tiles) = &compact_tiles {
+            ops.pack_w3_moe_compact_m16(
+                stream,
+                scratch.x_norm.device_ptr(),
+                gate_format,
+                tiles,
+                &scratch.logits,
+                has_shared.then_some((shared_gu, shared_act, shared_inter)),
+            )?;
+        }
+        if let Some(shared) = &moe.shared {
+            if compact_tiles.is_none() {
+                ops.swiglu(stream, shared_gu, shared_act, t_u32, shared_inter)?;
+            }
             linear.forward(
                 stream,
                 &shared.down,
-                scratch.shared_act.device_ptr(),
+                shared_act,
                 scratch.shared_out.device_ptr(),
                 t,
             )?;
         }
-        true
-    } else {
-        false
-    };
+    }
 
     let up_format = moe.up_format.map(|format| format as u32);
-    let total_items = t_u32 * active_experts;
     if use_tiles || (use_prefill_hist && !use_w3_prefill) {
         let out_expert_counts = if use_prefill_hist {
             expert_cache.and_then(|c| c.prefill_hist_layer_ptr(layer_idx))
@@ -369,37 +397,14 @@ pub(super) fn run_moe_ffn(
                 moe.expert_format,
                 super::super::weights::RoutedFormat::W3(_)
             ) {
-                if verify
-                    && t == 16
-                    && routed_experts <= 512
-                    && active_experts == 8
-                    && h == 2048
-                    && expert_inter == 512
-                    && ops.has_w3_fp4()
-                {
+                if let Some(tiles) = compact_tiles {
                     if adaptive_routes {
                         scratch
                             .logits
                             .subregion(0, total_items as usize * expert_inter as usize * 4)?
                             .zero_async(stream)?;
                     }
-                    ops.w3_moe_compact_m16(
-                        stream,
-                        gate_up,
-                        down,
-                        MoeBuildTilesArgs {
-                            topk_ids: scratch.topk_ids.device_ptr(),
-                            sorted_routes: scratch.moe_sorted_routes.device_ptr(),
-                            tile_experts: scratch.moe_tile_experts.device_ptr(),
-                            tile_starts: scratch.moe_tile_starts.device_ptr(),
-                            tile_lens: scratch.moe_tile_lens.device_ptr(),
-                            tile_count: scratch.moe_tile_count.device_ptr(),
-                            out_expert_counts: None,
-                            total_items,
-                            num_experts: routed_experts,
-                        },
-                        &scratch.logits,
-                    )?;
+                    ops.project_w3_moe_compact_m16(stream, gate_up, down, tiles, &scratch.logits)?;
                 } else {
                     ops.w3_moe(stream, gate_up, down, &scratch.logits, verify)?;
                 }
