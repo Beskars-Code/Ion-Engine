@@ -1,22 +1,18 @@
-//! Blocking HTTP/1.1 + SSE client run on background threads for `ion-ui`.
-
-use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
-use std::net::TcpStream;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, anyhow, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use ion_client::Client;
 use ion_model::{MediaDefaults, ModelCapability, ModelKind};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::runtime::Runtime;
 
 use crate::telemetry::TelemetrySnapshot;
 
-/// Generation requests may hold the socket for minutes between bytes.
-const GENERATION_READ_TIMEOUT: Duration = Duration::from_secs(600);
-/// A telemetry poll that takes longer than this counts as a dropped link.
 const TELEMETRY_READ_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Debug, Deserialize)]
@@ -62,7 +58,6 @@ impl ServedModel {
     }
 }
 
-/// The media job the server is running right now.
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct ActiveJob {
     pub job_id: String,
@@ -74,7 +69,6 @@ pub struct ActiveJob {
     pub total_steps: u32,
 }
 
-/// Engine status from `GET /v1/status`. Counters are zero unless a text model is resident.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct ServedStatus {
@@ -196,52 +190,53 @@ pub struct VideoJobParams {
 
 #[derive(Clone, Debug)]
 pub struct StudioClient {
-    base_url: String,
-    host: String,
-    addr: String,
+    http: Client,
+    runtime: Arc<Runtime>,
 }
 
 impl StudioClient {
     pub fn new(base_url: &str) -> anyhow::Result<Self> {
-        let trimmed = base_url.trim_end_matches('/').to_owned();
-        let stripped = trimmed
-            .strip_prefix("http://")
-            .ok_or_else(|| anyhow!("only http:// URLs are supported (got `{trimmed}`)"))?;
-        let host = stripped.split('/').next().unwrap_or(stripped).to_owned();
-        let addr = if host.contains(':') {
-            host.clone()
-        } else {
-            format!("{host}:80")
-        };
         Ok(Self {
-            base_url: trimmed,
-            host,
-            addr,
+            http: Client::new(base_url)?,
+            runtime: Arc::new(
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .enable_all()
+                    .build()?,
+            ),
         })
     }
 
     pub fn base_url(&self) -> &str {
-        &self.base_url
+        self.http.base_url()
     }
 
     pub fn list_models(&self) -> anyhow::Result<Vec<ServedModel>> {
-        let val = self.get_json("/v1/models")?;
-        let data = val
-            .get("data")
-            .cloned()
-            .unwrap_or_else(|| Value::Array(Vec::new()));
-        Ok(serde_json::from_value(data)?)
+        #[derive(Deserialize)]
+        struct Catalog {
+            data: Vec<ServedModel>,
+        }
+
+        let catalog: Catalog = self
+            .runtime
+            .block_on(self.http.request_json("/v1/models", None))?;
+        Ok(catalog.data)
     }
 
     pub fn status(&self) -> anyhow::Result<ServedStatus> {
-        let val = self.get_json("/v1/status")?;
-        Ok(serde_json::from_value(val)?)
+        self.runtime
+            .block_on(self.http.request_json("/v1/status", None))
     }
 
-    /// Hardware, engine, per-model and request telemetry in one read-only call.
     pub fn telemetry(&self) -> anyhow::Result<TelemetrySnapshot> {
-        let val = self.get_json_within("/v1/telemetry", TELEMETRY_READ_TIMEOUT)?;
-        Ok(serde_json::from_value(val)?)
+        self.runtime.block_on(async {
+            tokio::time::timeout(
+                TELEMETRY_READ_TIMEOUT,
+                self.http.request_json("/v1/telemetry", None),
+            )
+            .await
+            .context("timed out reading ion serve telemetry")?
+        })
     }
 
     pub fn select_model(
@@ -261,13 +256,15 @@ impl StudioClient {
                 body["preload_ple"] = json!(ple);
             }
         }
-        let val = self.post_json("/v1/models/select", &body)?;
-        Ok(serde_json::from_value(val)?)
+        self.runtime
+            .block_on(self.http.request_json("/v1/models/select", Some(&body)))
     }
 
     pub fn unload_model(&self) -> anyhow::Result<ServedStatus> {
-        let val = self.post_json("/v1/models/unload", &json!({}))?;
-        Ok(serde_json::from_value(val)?)
+        self.runtime.block_on(
+            self.http
+                .request_json("/v1/models/unload", Some(&json!({}))),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -279,7 +276,7 @@ impl StudioClient {
         temperature: f32,
         reasoning_effort: Option<&str>,
         cancel: &AtomicBool,
-        mut on_delta: F,
+        on_delta: F,
     ) -> anyhow::Result<ChatStreamResult>
     where
         F: FnMut(&str),
@@ -302,79 +299,35 @@ impl StudioClient {
         if let Some(effort) = reasoning_effort {
             body["reasoning_effort"] = json!(effort);
         }
-        let bytes = serde_json::to_vec(&body)?;
-        let mut stream = TcpStream::connect(&self.addr)
-            .with_context(|| format!("connect to {}", self.base_url))?;
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
-        let req = format!(
-            "POST /v1/chat/completions HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            self.host,
-            bytes.len()
-        );
-        stream.write_all(req.as_bytes())?;
-        stream.write_all(&bytes)?;
-
-        let mut reader = BufReader::new(stream);
-        let status = read_http_headers_cancellable(&mut reader, cancel)?;
-        if status >= 400 {
-            let err_body = read_remaining_cancellable(&mut reader, cancel)?;
-            if let Ok(val) = serde_json::from_slice::<Value>(&err_body)
-                && let Some(msg) = val["error"]["message"].as_str()
-            {
-                bail!("{msg}");
-            }
-            bail!("HTTP {status} from /v1/chat/completions");
-        }
-
-        let mut reply = String::new();
-        let mut completion_tokens = 0u32;
-        let mut line = String::new();
-        loop {
-            if cancel.load(Ordering::Relaxed) {
-                bail!("generation cancelled");
-            }
-            line.clear();
-            match reader.read_line(&mut line) {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                    continue;
+        self.runtime.block_on(async {
+            let generation = async {
+                if model_id.is_empty() {
+                    body["model"] = self.http.model_for("text", None).await?.into();
                 }
-                Err(e) => return Err(e.into()),
-            }
-            let Some(data) = line.trim().strip_prefix("data:") else {
-                continue;
+                let (reply, stats) = self.http.stream_chat(&body, on_delta).await?;
+                Ok(ChatStreamResult {
+                    reply,
+                    completion_tokens: stats.completion_tokens,
+                })
             };
-            let trimmed = data.trim();
-            if trimmed == "[DONE]" {
-                break;
-            }
-            let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-                continue;
+            let cancelled = async {
+                while !cancel.load(Ordering::Relaxed) {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                bail!("generation cancelled")
             };
-            if let Some(err_msg) = val["error"]["message"].as_str() {
-                bail!("{err_msg}");
+            tokio::select! {
+                biased;
+                result = cancelled => result,
+                result = generation => result,
             }
-            if let Some(piece) = val["choices"][0]["delta"]["content"].as_str()
-                && !piece.is_empty()
-            {
-                reply.push_str(piece);
-                on_delta(piece);
-            }
-            if let Some(toks) = val["usage"]["completion_tokens"].as_u64() {
-                completion_tokens = toks as u32;
-            }
-        }
-        Ok(ChatStreamResult {
-            reply,
-            completion_tokens,
         })
     }
 
     pub fn run_image_job<F, J>(
         &self,
         params: &ImageJobParams,
-        mut on_job_id: J,
+        on_job_id: J,
         on_progress: F,
     ) -> anyhow::Result<CompletedMediaJob>
     where
@@ -405,18 +358,20 @@ impl StudioClient {
             "lora": params.lora,
             "async_job": true,
         });
-        let accepted = self.post_json(endpoint, &body)?;
-        let job_id = accepted["job_id"]
-            .as_str()
-            .ok_or_else(|| anyhow!("missing job_id: {accepted}"))?;
-        on_job_id(job_id.to_owned());
-        self.stream_media_job(job_id, on_progress)
+        let capability = (!encoded.is_empty()).then_some("image_edit");
+        self.run_media_job(
+            endpoint,
+            ("image", capability),
+            body,
+            on_job_id,
+            on_progress,
+        )
     }
 
     pub fn run_video_job<F, J>(
         &self,
         params: &VideoJobParams,
-        mut on_job_id: J,
+        on_job_id: J,
         on_progress: F,
     ) -> anyhow::Result<CompletedMediaJob>
     where
@@ -451,295 +406,102 @@ impl StudioClient {
             "lora": params.lora,
             "async_job": true,
         });
-        let accepted = self.post_json("/v1/videos/generations", &body)?;
-        let job_id = accepted["job_id"]
-            .as_str()
-            .ok_or_else(|| anyhow!("missing job_id: {accepted}"))?;
-        on_job_id(job_id.to_owned());
-        self.stream_media_job(job_id, on_progress)
+        let capability = if params.last_frame.is_some() {
+            Some("first_last_frame")
+        } else {
+            (params.first_frame.is_some() || !params.reference_frames.is_empty())
+                .then_some("image_to_video")
+        };
+        self.run_media_job(
+            "/v1/videos/generations",
+            ("video", capability),
+            body,
+            on_job_id,
+            on_progress,
+        )
     }
 
     pub fn cancel_job(&self, job_id: &str) -> anyhow::Result<()> {
-        let _ = self.post_json(&format!("/v1/jobs/{job_id}/cancel"), &json!({}))?;
+        self.runtime.block_on(
+            self.http
+                .request_json::<Value>(&format!("/v1/jobs/{job_id}/cancel"), Some(&json!({}))),
+        )?;
         Ok(())
     }
 
     pub fn download_artifact(&self, path: &str) -> anyhow::Result<Vec<u8>> {
-        let mut stream = self.connect()?;
-        let req = format!(
-            "GET {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
-            self.host
-        );
-        stream.write_all(req.as_bytes())?;
-        let (status, payload) = read_response(stream)?;
-        if status >= 400 {
-            bail!("HTTP {status} fetching {path}");
-        }
-        Ok(payload)
+        self.runtime.block_on(self.http.download(path))
     }
 
-    fn stream_media_job<F>(
+    fn run_media_job(
         &self,
-        job_id: &str,
-        mut on_progress: F,
-    ) -> anyhow::Result<CompletedMediaJob>
-    where
-        F: FnMut(JobProgressUpdate),
-    {
-        let mut stream = TcpStream::connect(&self.addr)
-            .with_context(|| format!("connect to {}", self.base_url))?;
-        let req = format!(
-            "GET /v1/jobs/{job_id}/events HTTP/1.1\r\nHost: {}\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n",
-            self.host
-        );
-        stream.write_all(req.as_bytes())?;
-        let mut reader = BufReader::new(stream);
-        let mut line = String::new();
-        loop {
-            line.clear();
-            let n = reader.read_line(&mut line)?;
-            if n == 0 || line == "\r\n" || line == "\n" {
-                break;
+        endpoint: &str,
+        (kind, capability): (&str, Option<&str>),
+        mut body: Value,
+        mut on_job_id: impl FnMut(String),
+        mut on_progress: impl FnMut(JobProgressUpdate),
+    ) -> anyhow::Result<CompletedMediaJob> {
+        self.runtime.block_on(async {
+            if body["model"].as_str() == Some("") {
+                body["model"] = self.http.model_for(kind, capability).await?.into();
             }
-        }
-        while {
-            line.clear();
-            reader.read_line(&mut line)? > 0
-        } {
-            let Some(data) = line.trim().strip_prefix("data:") else {
-                continue;
-            };
-            let Ok(val) = serde_json::from_str::<Value>(data.trim()) else {
-                continue;
-            };
-            if let Some(p) = val.get("progress").and_then(|v| v.as_object()) {
-                let preview_png = p
-                    .get("preview_b64")
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| BASE64.decode(s).ok());
-                on_progress(JobProgressUpdate {
-                    stage: p
-                        .get("stage")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_owned(),
-                    step: p.get("step").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
-                    total_steps: p.get("total_steps").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
-                    vram_mib: p.get("vram_used_mib").and_then(|v| v.as_u64()).unwrap_or(0),
-                    vram_total_mib: p
-                        .get("vram_total_mib")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0),
-                    elapsed_ms: p.get("elapsed_ms").and_then(|v| v.as_u64()).unwrap_or(0),
-                    message: p
-                        .get("message")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_owned(),
-                    preview_png,
-                });
-            }
-            match val["status"].as_str() {
-                Some("completed") => {
-                    let frames = val["frames"].as_u64().unwrap_or(1) as u32;
-                    let artifact_url = val["artifact_url"].as_str().unwrap_or("").to_owned();
-                    let audio_url = val["audio_artifact_url"].as_str().map(str::to_owned);
-                    let preview_png = val["preview_artifact_url"]
-                        .as_str()
-                        .and_then(|u| self.download_artifact(u).ok());
-                    let avi_bytes = if frames > 1 && !artifact_url.is_empty() {
-                        self.download_artifact(&artifact_url).ok()
-                    } else {
-                        None
-                    };
-                    let wav_bytes = audio_url
-                        .as_deref()
-                        .and_then(|u| self.download_artifact(u).ok());
-                    return Ok(CompletedMediaJob {
-                        job_id: job_id.to_owned(),
-                        model_id: val["model_id"].as_str().unwrap_or("").to_owned(),
-                        artifact_id: val["artifact_id"].as_str().unwrap_or("").to_owned(),
-                        artifact_url,
-                        audio_url,
-                        preview_png,
-                        avi_bytes,
-                        wav_bytes,
-                        width: val["width"].as_u64().unwrap_or(0) as u32,
-                        height: val["height"].as_u64().unwrap_or(0) as u32,
-                        frames,
-                        fps: val["fps"].as_u64().unwrap_or(24) as u32,
-                        seed: val["seed"].as_u64(),
-                        elapsed_ms: val["elapsed_ms"].as_u64().unwrap_or(0),
+            let accepted: Value = self.http.request_json(endpoint, Some(&body)).await?;
+            let job_id = accepted["job_id"]
+                .as_str()
+                .ok_or_else(|| anyhow!("missing job_id: {accepted}"))?;
+            on_job_id(job_id.to_owned());
+            let value = self
+                .http
+                .watch_job(job_id, |progress| {
+                    on_progress(JobProgressUpdate {
+                        stage: progress["stage"].as_str().unwrap_or("").to_owned(),
+                        step: progress["step"].as_u64().unwrap_or(0) as u32,
+                        total_steps: progress["total_steps"].as_u64().unwrap_or(0) as u32,
+                        vram_mib: progress["vram_used_mib"].as_u64().unwrap_or(0),
+                        vram_total_mib: progress["vram_total_mib"].as_u64().unwrap_or(0),
+                        elapsed_ms: progress["elapsed_ms"].as_u64().unwrap_or(0),
+                        message: progress["message"].as_str().unwrap_or("").to_owned(),
+                        preview_png: progress["preview_b64"]
+                            .as_str()
+                            .and_then(|s| BASE64.decode(s).ok()),
                     });
-                }
-                Some("failed") | Some("cancelled") => {
-                    bail!("{}", val["error"].as_str().unwrap_or("generation stopped"));
-                }
-                _ => {}
-            }
-        }
-        bail!("SSE stream ended before job completed")
+                })
+                .await?;
+            let frames = value["frames"].as_u64().unwrap_or(1) as u32;
+            let artifact_url = value["artifact_url"]
+                .as_str()
+                .context("job finished without artifact_url")?
+                .to_owned();
+            let audio_url = value["audio_artifact_url"].as_str().map(str::to_owned);
+            let preview_png = match value["preview_artifact_url"].as_str() {
+                Some(path) => Some(self.http.download(path).await?),
+                None => None,
+            };
+            let avi_bytes = if frames > 1 {
+                Some(self.http.download(&artifact_url).await?)
+            } else {
+                None
+            };
+            let wav_bytes = match &audio_url {
+                Some(path) => Some(self.http.download(path).await?),
+                None => None,
+            };
+            Ok(CompletedMediaJob {
+                job_id: job_id.to_owned(),
+                model_id: value["model_id"].as_str().unwrap_or("").to_owned(),
+                artifact_id: value["artifact_id"].as_str().unwrap_or("").to_owned(),
+                artifact_url,
+                audio_url,
+                preview_png,
+                avi_bytes,
+                wav_bytes,
+                width: value["width"].as_u64().unwrap_or(0) as u32,
+                height: value["height"].as_u64().unwrap_or(0) as u32,
+                frames,
+                fps: value["fps"].as_u64().unwrap_or(24) as u32,
+                seed: value["seed"].as_u64(),
+                elapsed_ms: value["elapsed_ms"].as_u64().unwrap_or(0),
+            })
+        })
     }
-
-    fn connect(&self) -> anyhow::Result<TcpStream> {
-        self.connect_within(GENERATION_READ_TIMEOUT)
-    }
-
-    fn connect_within(&self, read_timeout: Duration) -> anyhow::Result<TcpStream> {
-        let stream = TcpStream::connect(&self.addr)
-            .with_context(|| format!("connect to {}", self.base_url))?;
-        let _ = stream.set_read_timeout(Some(read_timeout));
-        Ok(stream)
-    }
-
-    fn get_json(&self, path: &str) -> anyhow::Result<Value> {
-        self.get_json_within(path, GENERATION_READ_TIMEOUT)
-    }
-
-    fn get_json_within(&self, path: &str, read_timeout: Duration) -> anyhow::Result<Value> {
-        let mut stream = self.connect_within(read_timeout)?;
-        let req = format!(
-            "GET {path} HTTP/1.1
-Host: {}
-Connection: close
-
-",
-            self.host
-        );
-        stream.write_all(req.as_bytes())?;
-        let (status, payload) = read_response(stream)?;
-        if status == 404 {
-            bail!("this server has no {path} (update `ion serve`)");
-        }
-        let val: Value = serde_json::from_slice(&payload)?;
-        if status >= 400 {
-            bail!(
-                "{}",
-                val["error"]["message"].as_str().unwrap_or(&val.to_string())
-            );
-        }
-        Ok(val)
-    }
-
-    fn post_json(&self, path: &str, body: &Value) -> anyhow::Result<Value> {
-        let mut stream = self.connect()?;
-        let bytes = serde_json::to_vec(body)?;
-        let req = format!(
-            "POST {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            self.host,
-            bytes.len()
-        );
-        stream.write_all(req.as_bytes())?;
-        stream.write_all(&bytes)?;
-        let (status, payload) = read_response(stream)?;
-        let val: Value = serde_json::from_slice(&payload)?;
-        if status >= 400 {
-            bail!(
-                "{}",
-                val["error"]["message"].as_str().unwrap_or(&val.to_string())
-            );
-        }
-        Ok(val)
-    }
-}
-
-fn read_http_headers_cancellable(
-    reader: &mut BufReader<TcpStream>,
-    cancel: &AtomicBool,
-) -> anyhow::Result<u16> {
-    let mut status = 200u16;
-    let mut first_line = true;
-    let mut line = String::new();
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            bail!("generation cancelled");
-        }
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(_) => {
-                if first_line {
-                    status = line
-                        .split_whitespace()
-                        .nth(1)
-                        .and_then(|s| s.parse::<u16>().ok())
-                        .unwrap_or(500);
-                    first_line = false;
-                }
-                if line == "\r\n" || line == "\n" {
-                    break;
-                }
-            }
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                continue;
-            }
-            Err(e) => return Err(e.into()),
-        }
-    }
-    Ok(status)
-}
-
-fn read_remaining_cancellable(
-    reader: &mut BufReader<TcpStream>,
-    cancel: &AtomicBool,
-) -> anyhow::Result<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut buf = [0u8; 4096];
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            bail!("generation cancelled");
-        }
-        match reader.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => out.extend_from_slice(&buf[..n]),
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                continue;
-            }
-            Err(e) => return Err(e.into()),
-        }
-    }
-    Ok(out)
-}
-
-fn read_response(mut stream: TcpStream) -> anyhow::Result<(u16, Vec<u8>)> {
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw)?;
-    let split = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| anyhow!("malformed HTTP response"))?;
-    let headers = std::str::from_utf8(&raw[..split])?;
-    let status = headers
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(500);
-    let body = &raw[split + 4..];
-    if headers
-        .to_ascii_lowercase()
-        .contains("transfer-encoding: chunked")
-    {
-        Ok((status, decode_chunked(body)?))
-    } else {
-        Ok((status, body.to_vec()))
-    }
-}
-
-fn decode_chunked(mut src: &[u8]) -> anyhow::Result<Vec<u8>> {
-    let mut out = Vec::new();
-    while let Some(pos) = src.windows(2).position(|w| w == b"\r\n") {
-        let hex = std::str::from_utf8(&src[..pos])?.trim();
-        let len = usize::from_str_radix(hex.split(';').next().unwrap_or("0"), 16)?;
-        src = &src[pos + 2..];
-        if len == 0 {
-            break;
-        }
-        if src.len() < len {
-            bail!("truncated chunked body");
-        }
-        out.extend_from_slice(&src[..len]);
-        src = &src[(len + 2).min(src.len())..];
-    }
-    Ok(out)
 }

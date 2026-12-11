@@ -1,9 +1,3 @@
-//! Autonomous chat-loop benchmark suite against a running `ion serve` instance.
-//!
-//! Runs a realistic variety of chat workloads (cold short, repeated long system
-//! prompt for hybrid prefix cache hit/speedup, multi-turn conversation, and
-//! concurrent chat burst) while collecting exact per-case and server telemetry.
-
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -23,9 +17,7 @@ pub struct BenchCaseResult {
     pub gen_tokens: u32,
     pub ttft_ms: f64,
     pub p95_ttft_ms: f64,
-    /// Post-first-token decode rate (`(gen - 1) / decode_secs`, aggregate across streams).
     pub decode_tok_s: f64,
-    /// End-to-end request throughput including prefill (`gen / wall_secs`, aggregate).
     pub e2e_tok_s: f64,
     pub cached_prompt_tokens: Option<u32>,
 }
@@ -35,25 +27,21 @@ pub struct ServerBenchReport {
     pub before: ServerStatusSnapshot,
     pub after: ServerStatusSnapshot,
     pub cases: Vec<BenchCaseResult>,
-    /// Verified cold-miss to warm-hit TTFT speedup (`None` unless request-scoped telemetry
-    /// confirms cold `cached_prompt_tokens == 0` and warm `cached_prompt_tokens > 0`).
     pub prefix_speedup: Option<f64>,
 }
 
-/// Runs the autonomous `ion chat` benchmark suite against `client`.
 pub async fn run_server_bench_suite(
     client: &IonClient,
     gen_tokens: u32,
     concurrency: u32,
 ) -> anyhow::Result<ServerBenchReport> {
-    let before = client.status().await?;
+    let before = client.benchmark_status().await?;
     let model = before.model_id.clone();
     let max_ctx = before.max_context.max(128);
     let gen_short = gen_tokens.min((max_ctx / 4) as u32).clamp(16, 128);
     let burst_c = concurrency.max(1).min(before.max_batch.max(1) as u32);
     let mut cases = Vec::new();
 
-    // 1. Cold short single-turn chat (baseline latency & decode throughput).
     let short_prompt = "Explain sparse attention in two concise sentences.";
     let (_, short_stats) = run_single_chat(
         client,
@@ -67,9 +55,6 @@ pub async fn run_server_bench_suite(
     .await?;
     cases.push(single_case("cold-short", &short_stats));
 
-    // 2 & 3. Repeated long system prompt (cold vs warm hybrid prefix cache hit & speedup, R5).
-    // Stamp a unique per-run nonce at the front so repeated runs against a long-lived server
-    // start cold, and send the exact same request twice so cold/warm work is identical.
     let chars_per_tok =
         (short_prompt.len() as f64 / short_stats.prompt_tokens.max(1) as f64).clamp(1.0, 4.0);
     let max_prefix_tok = max_ctx.saturating_sub(gen_short as usize + 192).max(96);
@@ -95,8 +80,6 @@ pub async fn run_server_bench_suite(
     let (_, warm_sys) = run_single_chat(client, &model, pair_messages, gen_short).await?;
     cases.push(single_case("prefix-warm", &warm_sys));
 
-    // Publish TTFT speedup only when explicit request-scoped telemetry proves
-    // cold `Some(0)` -> warm `Some(> 0)` (missing telemetry stays unverified, R5).
     let prefix_speedup = if cold_sys.cached_prompt_tokens == Some(0)
         && warm_sys.cached_prompt_tokens.is_some_and(|c| c > 0)
         && cold_sys.ttft_ms > 0.0
@@ -107,7 +90,6 @@ pub async fn run_server_bench_suite(
         None
     };
 
-    // 4. Autonomous 3-turn chat dialogue (reuses prior conversation turns cleanly).
     let turn_gen = gen_short.clamp(16, 48);
     let mut history = vec![ChatTurnMessage {
         role: "system".to_owned(),
@@ -170,7 +152,6 @@ pub async fn run_server_bench_suite(
         cached_prompt_tokens: mt_cached_tok,
     });
 
-    // 5. Concurrent chat burst (exercises continuous batching up to `min(concurrency, max_batch)`).
     if burst_c > 1 {
         let burst_prompts = [
             "Explain CUDA Graph replay overhead reduction in one paragraph.",
@@ -291,7 +272,6 @@ const REPRESENTATIVE_PROMPTS: [(&str, &str); 5] = [
     ),
 ];
 
-/// Measures interactive generation on fresh conversations, one request at a time.
 pub async fn run_prompt_suite(
     client: &IonClient,
     max_tokens: u32,
@@ -344,7 +324,7 @@ pub async fn run_prompt_suite(
             (prompts, Some(crate::ReasoningEffort::Off), 0.0, 1, 1.0)
         }
     };
-    let before = client.status().await?;
+    let before = client.benchmark_status().await?;
     let mut cases = Vec::with_capacity(prompts.len());
     for (name, prompt) in prompts {
         let request = ChatRequestOptions {
@@ -454,7 +434,6 @@ fn build_long_system_prompt(target_chars: usize, run_nonce: u64) -> String {
     out
 }
 
-/// Renders a crisp terminal summary suitable for CLI `ion bench` and `/bench` in `ion chat`.
 pub fn format_bench_report(report: &ServerBenchReport) -> String {
     let a = &report.after;
     let b = &report.before;
