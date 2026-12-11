@@ -265,7 +265,9 @@ pub(super) fn parse(raw: &Value, layers: u32) -> Result<Option<Vec<RoutedLayerFo
             )));
         }
     };
-    if !matches!(family, Family::Ggml) && m.layer_formats.iter().any(Option::is_none) {
+    if !matches!(family, Family::Ggml | Family::ExactTc(IqFormat::W2W3NeuronSplitV3))
+        && m.layer_formats.iter().any(Option::is_none)
+    {
         return Err(ModelError::InvalidConfig(
             "split FP8 routed layers require the ggml_blocks manifest".into(),
         ));
