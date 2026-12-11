@@ -4,7 +4,12 @@
 //! sequence length, `shift_terminal = 0.02`) and `MiniMax-H3` (fixed shift
 //! schedules: `video = 12.0`, `audio = 3.0`).
 
+use ion_hal::Stream;
+use ion_kernels::ops::{MediaStep, MediaStepArgs};
 use serde::{Deserialize, Serialize};
+
+use crate::error::Result;
+use crate::media::streaming::GpuBuffer;
 
 /// Configuration for a rectified-flow discrete Euler schedule.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -402,11 +407,6 @@ pub fn blend_true_cfg(v_pos: &[f32], v_neg: &[f32], guidance: f32, channels: usi
     }
     out
 }
-use ion_hal::Stream;
-use ion_kernels::ops::{MediaStep, MediaStepArgs};
-
-use crate::error::Result;
-use crate::media::streaming::GpuBuffer;
 
 pub(super) struct GpuFlowSampler {
     pub sample: GpuBuffer,
