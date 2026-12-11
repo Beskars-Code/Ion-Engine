@@ -3,7 +3,7 @@ use std::ffi::c_void;
 
 use ion_hal::{DevicePtr, DiscreteVramArena, LaunchConfig, MemoryBackend, Module, Region, Stream};
 
-use super::LinearWeights;
+use super::{LinearLayout, LinearWeights};
 use crate::{Result, images};
 
 pub(super) const MAX_ROWS: usize = 16;
@@ -29,8 +29,10 @@ impl ResidualFp4 {
     }
 
     pub fn supports(weights: &LinearWeights, tokens: usize) -> bool {
-        weights.layout == super::LinearLayout::RowMajor
-            && (5..=MAX_ROWS).contains(&tokens)
+        matches!(
+            weights.layout,
+            LinearLayout::RowMajor | LinearLayout::Nvfp4TilePlanes
+        ) && (5..=MAX_ROWS).contains(&tokens)
             && weights.in_features == 2048
             && matches!(weights.out_features, 4096 | 8192)
     }
@@ -132,13 +134,7 @@ impl ResidualFp4 {
         let width = weights.in_features as u32;
         let outputs = weights.out_features as u32;
         let weight_scales = weights.scales.expect("NVFP4 linear requires block scales");
-        let block_threads: u32 = if width <= 512 {
-            64
-        } else if outputs <= 1024 {
-            256
-        } else {
-            128
-        };
+        let block_threads = 128;
         let mut project = [
             (&raw const weights.data.0).cast_mut().cast::<c_void>(),
             (&raw const weight_scales.0).cast_mut().cast(),
@@ -153,10 +149,11 @@ impl ResidualFp4 {
             (&raw const width).cast_mut().cast(),
         ];
         let use_m16 = rows > 8;
-        let fn_name = if use_m16 {
-            c"ion_dense_a4r_m16"
-        } else {
-            c"ion_dense_a4r"
+        let fn_name = match (use_m16, weights.layout == LinearLayout::Nvfp4TilePlanes) {
+            (true, true) => c"ion_dense_a4r_m16_planes",
+            (true, false) => c"ion_dense_a4r_m16",
+            (false, true) => c"ion_dense_a4r_planes",
+            (false, false) => c"ion_dense_a4r",
         };
         unsafe {
             self.module.function(fn_name)?.launch(

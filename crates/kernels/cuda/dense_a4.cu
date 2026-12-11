@@ -1,8 +1,24 @@
 #include "pack_a4.cuh"
 
-// Apply both FP4 activation components using the original FP4 weights.
-// Grid: (n / 16, ceil(m / 8), 1) so both M<=8 linear blocks and M<=16 trees run natively.
-template<bool Residual>
+static __device__ __forceinline__ void dense_a4_tiled_weight(
+    const unsigned* w, const unsigned* sc, unsigned tile, unsigned j, unsigned chunks,
+    unsigned lane, unsigned& a, unsigned& b, unsigned& c, unsigned& d, unsigned& sa) {
+    const size_t pair = (size_t(tile) * chunks + j) * 2u;
+    const auto* values = reinterpret_cast<const uint2*>(w) + pair * 32u + lane;
+    const uint2 first = __ldg(values);
+    const uint2 second = __ldg(values + 32u);
+    a = first.x;
+    b = first.y;
+    c = second.x;
+    d = second.y;
+    const unsigned part = lane & 3u;
+    const unsigned* scales = sc + pair * 8u + (lane >> 2);
+    sa = part < 2u
+        ? __byte_perm(__ldg(scales), __ldg(scales + 8u), 0x6420u + part * 0x1111u)
+        : 0u;
+}
+
+template<bool Tiled>
 static __device__ __forceinline__ void project(const unsigned* w,const unsigned* sc,float tlo,float thi,
     const unsigned* x, const unsigned* xs,const float* xt,__nv_bfloat16* y,unsigned m,unsigned n,unsigned k){
     unsigned tok0=blockIdx.y*8u;
@@ -19,10 +35,15 @@ static __device__ __forceinline__ void project(const unsigned* w,const unsigned*
     float sums[4]={};
     for(unsigned j=slice;j<chunks;j+=warps){
         unsigned index=j*8+part;
-        unsigned a=wl[index],b=wh[index],c=wl[index+4],d=wh[index+4];
-        unsigned sa=part<2?ws[j]:0;
+        unsigned a,b,c,d,sa;
+        if constexpr (Tiled) {
+            dense_a4_tiled_weight(w,sc,blockIdx.x,j,chunks,lane,a,b,c,d,sa);
+        } else {
+            a=wl[index]; b=wh[index]; c=wl[index+4]; d=wh[index+4];
+            sa=part<2?ws[j]:0;
+        }
         #pragma unroll
-        for(unsigned pass=0;pass<(Residual?2:1);++pass){
+        for(unsigned pass=0;pass<2;++pass){
             unsigned off=pass*m*kw+index;
             unsigned b0=active_grp?xb[off]:0,b1=active_grp?xb[off+4]:0;
             unsigned sx=part==0 && active_grp?sb[pass*m*chunks+j]:0;
@@ -52,7 +73,7 @@ static __device__ __forceinline__ void project(const unsigned* w,const unsigned*
 }
 // Single-pass weight-reusing dense FP4xFP4 projection for 9..=16 rows (`gridY = 1`):
 // reads each NVFP4 weight tile ONCE from DRAM and computes both 8-row halves in registers.
-template<bool Residual>
+template<bool Tiled>
 static __device__ __forceinline__ void project_m16(
     const unsigned* __restrict__ w, const unsigned* __restrict__ sc, float tlo, float thi,
     const unsigned* __restrict__ x, const unsigned* __restrict__ xs, const float* __restrict__ xt,
@@ -73,13 +94,18 @@ static __device__ __forceinline__ void project_m16(
     float sums1[4] = {};
     for (unsigned j = slice; j < chunks; j += warps) {
         const unsigned index = j * 8u + part;
-        const unsigned a = __ldg(wl + index);
-        const unsigned b = __ldg(wh + index);
-        const unsigned c = __ldg(wl + index + 4u);
-        const unsigned d = __ldg(wh + index + 4u);
-        const unsigned sa = (part < 2u) ? __ldg(ws + j) : 0u;
+        unsigned a, b, c, d, sa;
+        if constexpr (Tiled) {
+            dense_a4_tiled_weight(w, sc, blockIdx.x, j, chunks, lane, a, b, c, d, sa);
+        } else {
+            a = __ldg(wl + index);
+            b = __ldg(wh + index);
+            c = __ldg(wl + index + 4u);
+            d = __ldg(wh + index + 4u);
+            sa = (part < 2u) ? __ldg(ws + j) : 0u;
+        }
         #pragma unroll
-        for (unsigned pass = 0u; pass < (Residual ? 2u : 1u); ++pass) {
+        for (unsigned pass = 0u; pass < 2u; ++pass) {
             const unsigned off = pass * m * kw + index;
             const unsigned soff = pass * m * chunks + j;
             const unsigned b0_lo = __ldg(xb0 + off);
@@ -126,8 +152,10 @@ static __device__ __forceinline__ void project_m16(
     }
 }
 #define PROJ_ARGS const unsigned* w,const unsigned* sc,float lo,float hi,const unsigned* x,const unsigned* xs,const float* xt,__nv_bfloat16* y,unsigned m,unsigned n,unsigned k
-extern "C" __global__ void ion_dense_a4r(PROJ_ARGS) { project<true>(w,sc,lo,hi,x,xs,xt,y,m,n,k); }
-extern "C" __global__ void ion_dense_a4r_m16(PROJ_ARGS) { project_m16<true>(w,sc,lo,hi,x,xs,xt,y,m,n,k); }
+extern "C" __global__ void ion_dense_a4r(PROJ_ARGS) { project<false>(w,sc,lo,hi,x,xs,xt,y,m,n,k); }
+extern "C" __global__ void ion_dense_a4r_m16(PROJ_ARGS) { project_m16<false>(w,sc,lo,hi,x,xs,xt,y,m,n,k); }
+extern "C" __global__ void ion_dense_a4r_planes(PROJ_ARGS) { project<true>(w,sc,lo,hi,x,xs,xt,y,m,n,k); }
+extern "C" __global__ void ion_dense_a4r_m16_planes(PROJ_ARGS) { project_m16<true>(w,sc,lo,hi,x,xs,xt,y,m,n,k); }
 
 // 2D-tiled shared-memory Blackwell NVFP4 Tensor-Core GEMM (64x64x128 tile, 2-pass residual FP4
 // activations from `ion_pack_a4r`, optional hardware nibble swap for ComfyUI NVFP4-AWQ).

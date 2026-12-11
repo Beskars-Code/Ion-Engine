@@ -1311,9 +1311,6 @@ extern "C" __global__ void tc_down_ns_v3_tiled(NS_V3_TILED_ARGS) {
                                  num_routes);
 }
 
-// Compacted M=16 verify kernel for neuron-split W2/W3 experts: 4-warp K-split keeps
-// register pressure <= 48 regs/thread for full Blackwell occupancy while halving empty
-// CTAs via a bounded Y-grid stride loop (`grid.y = 64`) and `__ldg` read-only loads.
 template <bool GateUp, bool V3 = false>
 static __device__ __forceinline__ void routed_ns_m16_compact(
     const unsigned long long *__restrict__ data,
@@ -1333,6 +1330,7 @@ static __device__ __forceinline__ void routed_ns_m16_compact(
     if (blockIdx.y >= num_tiles)
         return;
 
+    constexpr bool fixed_down = V3 && !GateUp;
     constexpr unsigned K = GateUp ? 2048u : 512u;
     constexpr unsigned N = GateUp ? 1024u : 2048u;
     constexpr unsigned M = GateUp ? 16u : 128u;
@@ -1341,7 +1339,7 @@ static __device__ __forceinline__ void routed_ns_m16_compact(
 
     const unsigned lane = threadIdx.x & 31u;
     const unsigned slice = threadIdx.x >> 5;
-    const unsigned warps = blockDim.x >> 5;
+    const unsigned warps = fixed_down ? 4u : blockDim.x >> 5;
     const unsigned grp = lane >> 2;
     const unsigned part = lane & 3u;
     const unsigned row0 = blockIdx.x * 16u + grp;
@@ -1381,8 +1379,6 @@ static __device__ __forceinline__ void routed_ns_m16_compact(
             }
         } else {
             s = __ldg(splits + expert);
-            if constexpr (V3)
-                b_scale = __ldg(bank_scales + expert);
         }
         const unsigned *__restrict__ w3_b = w;
         const unsigned char *__restrict__ sc3 =
@@ -1394,7 +1390,10 @@ static __device__ __forceinline__ void routed_ns_m16_compact(
 
         float sums_lo[4] = {};
         float sums_hi[4] = {};
-        for (unsigned j = slice; j < chunks; j += warps) {
+        for (unsigned position = slice, step = 0u;
+             fixed_down ? step < chunks / 4u : position < chunks;
+             position += warps, ++step) {
+            const unsigned j = fixed_down ? slice + step * 4u : position;
             const unsigned tile_k = j * 8u + part;
             unsigned a, b, c, d, sa;
             if constexpr (GateUp) {
@@ -1464,6 +1463,8 @@ static __device__ __forceinline__ void routed_ns_m16_compact(
         }
 
         if (slice == 0u) {
+            if constexpr (fixed_down)
+                b_scale = __ldg(bank_scales + expert);
 #pragma unroll
             for (unsigned i = 0u; i < 2u; ++i) {
                 const unsigned slot = part * 2u + i;

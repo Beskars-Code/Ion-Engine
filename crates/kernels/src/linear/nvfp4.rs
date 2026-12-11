@@ -98,7 +98,6 @@ impl LinearBackend for Nvfp4Gemv {
         if let Some(residual) = &self.residual
             && ResidualFp4::supports(weights, tokens)
         {
-            // SAFETY: `ResidualFp4::supports` checked row-major layout, `M <= 16`, and divisibility.
             return unsafe { residual.forward(stream, weights, x, y, tokens) };
         }
         let module = self.module()?;

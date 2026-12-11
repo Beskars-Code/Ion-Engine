@@ -393,7 +393,12 @@ static __device__ __forceinline__ void mma_bf16_16x8(float (&sum)[4], unsigned a
 // and one 128-column FP8 scaling group. The BF16 operands represent the FP8
 // codes exactly, so a single FP32 scale applies to each completed group.
 __device__ __forceinline__ unsigned hc_pair(unsigned fp8) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+#if defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && (__CUDA_ARCH__ >= 1200) && \
+    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 4))
+    const auto pair = __nv_cvt_fp8x2_to_bf162raw(
+        static_cast<__nv_fp8x2_storage_t>(fp8), __NV_E4M3);
+    return reinterpret_cast<const unsigned&>(pair);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     const __half2_raw h2 = __nv_cvt_fp8x2_to_halfraw2(
         static_cast<__nv_fp8x2_storage_t>(fp8 & 0xFFFFu),
         __NV_E4M3

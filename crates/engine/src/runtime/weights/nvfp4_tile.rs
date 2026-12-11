@@ -11,10 +11,7 @@ pub(super) fn layout(
     if rows % 16 != 0 || cols % 32 != 0 {
         return LinearLayout::RowMajor;
     }
-    // Keep shapes handled by `ResidualFp4` (`ion_dense_a4r_m16`) in row-major layout;
-    // tile every other aligned NVFP4 matrix (`lm_head`, `out_proj`, `o_proj`, `k/v_proj`,
-    // `shared_expert`, `ple.value_proj`) for coalesced `uint2` + `uint16_t` loads.
-    if dense_fp4_residual_m8 && cols == 2048 && matches!(rows, 4096 | 8192) {
+    if dense_fp4_residual_m8 && cols == 2048 && rows == 4096 {
         return LinearLayout::RowMajor;
     }
     if !dense_fp4_residual_m8
