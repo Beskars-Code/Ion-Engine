@@ -18,6 +18,7 @@ pub use cublaslt::CublasLt;
 pub use device::prefetch_readonly_rows;
 pub use device::{
     DeviceProfile, MemoryKind, SmVersion, available_host_memory_bytes, host_memory_bytes,
+    release_resident_pages,
 };
 pub use error::{HalError, Result};
 pub use graph::{CudaGraph, GraphCapture};
