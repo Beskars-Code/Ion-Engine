@@ -173,10 +173,7 @@ impl HardwarePlanner {
 
         let mtp_bytes = weights.bytes_of(WeightClass::Mtp);
         let speculation_depth = if input.dflash_checkpoint.is_some() {
-            input
-                .speculation_depth
-                .unwrap_or(31)
-                .min(MAX_SPECULATION_DEPTH)
+            input.speculation_depth.unwrap_or(7).min(7)
         } else {
             let auto_depth = if device.memory == MemoryKind::UnifiedCoherent && mtp_bytes > 0 {
                 input.model.mtp_depth.min(4)
@@ -274,7 +271,7 @@ impl HardwarePlanner {
                     && format == WeightFormat::Nvfp4
                     && input.model.architecture == "Qwen4Moe"
                     && input.dflash_checkpoint.is_some()
-                    && speculation_depth >= 7
+                    && speculation_depth == 7
                     && input.max_batch == 1,
                 fp8_hyperconn,
                 fp8_hc_saved_bytes,

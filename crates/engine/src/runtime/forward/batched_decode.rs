@@ -90,9 +90,10 @@ impl Qwen4Runtime {
             ) => {
                 let qkv_dim = (2 * qk_heads + v_heads) * head_dim;
                 let v_dim = v_heads * head_dim;
-                let ring = self.spec_ring.as_ref().filter(|ring| {
-                    record_spec_snapshots && (batch <= 8 || !ring.replay.is_empty())
-                });
+                let ring = self
+                    .spec_ring
+                    .as_ref()
+                    .filter(|_| record_spec_snapshots && batch <= 8);
                 let replay = ring
                     .and_then(|r| r.replay.get(layer_idx))
                     .and_then(Option::as_ref);

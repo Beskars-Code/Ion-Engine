@@ -217,16 +217,8 @@ pub struct HybridDraftSource {
 
 impl HybridDraftSource {
     fn dflash_sam(&mut self, ctx: &DraftContext<'_>, depth: usize) -> Option<Vec<DraftToken>> {
-        let short_depth = depth.min(7);
-        let greedy = ctx.sampling.temperature <= 0.0 || ctx.sampling.top_k == 1;
-        let long_copy = depth >= 16 && greedy && ctx.runtime.tree_verify_enabled();
-        let query_depth = if long_copy { depth } else { short_depth };
-        let (matched, mut rows) = self.sam.query(ctx, query_depth);
-        if long_copy && matched >= 8 && rows.len() >= 16 {
-            return Some(rows);
-        }
-        rows.truncate(short_depth);
-        (matched >= 4 && rows.len() >= short_depth.min(4)).then_some(rows)
+        let (matched, rows) = self.sam.query(ctx, depth);
+        (matched >= 4 && rows.len() >= depth.min(4)).then_some(rows)
     }
 
     pub fn new(small_draft: Option<SmallDraftModelSource>) -> Self {
@@ -241,11 +233,7 @@ impl HybridDraftSource {
 impl DraftSource for HybridDraftSource {
     fn draft_block(&mut self, ctx: &mut DraftContext<'_>, depth: usize) -> Result<DraftBlock> {
         if ctx.runtime.has_dflash() {
-            let sam_rows = match self.dflash_sam(ctx, depth) {
-                Some(rows) if rows.len() > 7 => return Ok(DraftBlock::Tokens(rows)),
-                rows => rows,
-            };
-            let depth = depth.min(7);
+            let sam_rows = self.dflash_sam(ctx, depth);
             if ctx.runtime.tree_verify_enabled()
                 && depth >= 7
                 && !(ctx.runtime.stochastic_dflash_enabled()
