@@ -148,10 +148,14 @@ impl Qwen4Runtime {
         let full_dflash_block = self.dflash.is_some()
             && slot == 0
             && greedy_only
-            && self
-                .spec_ring
-                .as_ref()
-                .is_some_and(|ring| ring.steps.len() == n);
+            && self.spec_ring.as_ref().is_some_and(|ring| {
+                let graph_rows = if self.tree_verify_enabled() {
+                    ring.steps.len()
+                } else {
+                    ring.steps.len().min(8)
+                };
+                graph_rows == n
+            });
         let kv_staged = !self.slots[slot].all_kv_hot(base_pos + n);
         let stage_idx = usize::from(kv_staged);
         if full_dflash_block && self.graphs.verify_warmed {

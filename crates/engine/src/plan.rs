@@ -274,7 +274,7 @@ impl HardwarePlanner {
                     && format == WeightFormat::Nvfp4
                     && input.model.architecture == "Qwen4Moe"
                     && input.dflash_checkpoint.is_some()
-                    && speculation_depth == 7
+                    && speculation_depth >= 7
                     && input.max_batch == 1,
                 fp8_hyperconn,
                 fp8_hc_saved_bytes,
