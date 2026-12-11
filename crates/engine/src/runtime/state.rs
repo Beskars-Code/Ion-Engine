@@ -97,7 +97,6 @@ impl StateMemoryLayout {
             0
         };
         let replay_gdn = dflash
-            && effective_spec_depth <= 7
             && config.layers.iter().all(|layer| {
                 !matches!(layer.mixer,
                 ion_model::MixerSpec::GatedDeltaNet { head_dim, .. } if head_dim != 128)

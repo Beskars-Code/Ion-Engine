@@ -343,7 +343,7 @@ struct RuntimeArgs {
     preload_ple: bool,
     #[arg(
         long,
-        help = "Draft tokens per step. DFlash2 defaults to seven (its maximum). Zero disables speculation"
+        help = "Maximum draft tokens per step. DFlash2 defaults to 31 with a long suffix match and seven otherwise. Zero disables speculation"
     )]
     speculate: Option<u32>,
     #[arg(

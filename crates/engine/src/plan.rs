@@ -170,7 +170,10 @@ impl HardwarePlanner {
 
         let mtp_bytes = weights.bytes_of(WeightClass::Mtp);
         let speculation_depth = if input.dflash_checkpoint.is_some() {
-            input.speculation_depth.unwrap_or(7).min(7)
+            input
+                .speculation_depth
+                .unwrap_or(31)
+                .min(MAX_SPECULATION_DEPTH)
         } else {
             let auto_depth = if device.memory == MemoryKind::UnifiedCoherent && mtp_bytes > 0 {
                 input.model.mtp_depth.min(4)
