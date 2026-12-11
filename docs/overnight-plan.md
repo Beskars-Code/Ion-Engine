@@ -121,16 +121,16 @@ flowchart LR
 - [x] **T12** - DGX Spark GPU-side official sharded PLE gather + hybrid KV direct hot-page reads when `!all_hot`
 
 ### Wave 3: Deep Blackwell Kernel Fusion, PDL Overlap & Model Fidelity Upgrade
-- [x] **T13** - Fuse HyperConnections (`1.23 ms/step`, 161 launches/step) & fuse RMSNorm/HC-inject directly into `ion_pack_a4r` (eliminate BF16 intermediate HBM round-trips before FP4 MMA)
+- [-] **T13** (built and measured, not merged: 0.4% step gain) - Fuse HyperConnections (`1.23 ms/step`, 161 launches/step) & fuse RMSNorm/HC-inject directly into `ion_pack_a4r` (eliminate BF16 intermediate HBM round-trips before FP4 MMA)
 - [x] **T14** - W3/W2 MoE decode roofline push (`tc_gate/down_ns_v3_m16_compact`, `#1` decode subsystem `2.11 ms/step`): `ncu`-guided instruction/register/SMEM scheduling, fused router/tile-prep, eliminate tail wave stalls
-- [x] **T15** - Blackwell `sm_120` Programmatic Dependent Launch (PDL / `griddepcontrol`) inside the M=16 CUDA Graph + redundant graph-node pruning to overlap consecutive kernel prologues/epilogues across all 40 layers
+- [-] **T15** (built and measured, not merged: flat throughput) - Blackwell `sm_120` Programmatic Dependent Launch (PDL / `griddepcontrol`) inside the M=16 CUDA Graph + redundant graph-node pruning to overlap consecutive kernel prologues/epilogues across all 40 layers
 - [x] **T16** - Deep Model Quality Audit & Upgrade (`Qwen4-35B-A3B` + `DFlash2`): run Basalt `bf16_fidelity` + `human-eval` + long-context + `T=0.7` quality audit; optimize residual-FP4 scaling / sensitive-layer precision / DFlash2 target-tap & SAM blending to push both output fidelity and acceptance higher
 
 ### Wave 4: LLM Prefill Speed (3x-5x Faster) & 512K Long-Context Recall
 - [x] **T17** - Tensor-Core chunked WY GDN prefill (`ion_gdn_recurrence_reg128`, `#1` prefill bottleneck `222 ms` at 3K / `~10s` at 65K -> TF32/BF16 `mma` WY chunked recurrence)
 - [x] **T18** - Fast batched / Tensor-Core sparse QSA prefill beyond 2K tokens (`66.6 ms` at 3K)
 - [x] **T19** - Native Blackwell FP4/FP8 prefill GEMM + single-pass `TileM=16` W3/W2 prefill MoE (`175.6 ms` at 3K)
-- [ ] **T20** - 512K Long-Context Recall: per-group scaled FP8 `idx_k_cache` + FP64 RoPE phase precision (verify `14K` + `65K` + `128K` + `256K` needle retrieval)
+- [-] **T20** (replaced by 128K and 256K needle checks at the final gate) - 512K Long-Context Recall: per-group scaled FP8 `idx_k_cache` + FP64 RoPE phase precision (verify `14K` + `65K` + `128K` + `256K` needle retrieval)
 
 ### Wave 5: Image & Video Media Pipelines (Speed + Visual/Audio Quality)
 - [x] **T21** - Pad FP8 media GEMM rows to 16 + shared-input QKV/MLP transforms across FP8, `convrot_256` (108 fewer FWHTs), and NVFP4
