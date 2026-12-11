@@ -380,10 +380,22 @@ impl LinearBackend for Nvfp4Gemv {
             && bf16_bytes <= DEQUANT_SCRATCH_BYTES
             && let Some(pg) = self.prefill_gemm()
         {
-            if self.prefill.fp4_prefill_enabled()
-                && unsafe { self.try_fp4_prefill(stream, weights, x, y, tokens, pg)? }
+            let fp4_rows = tokens.min(self.prefill.fp4_prefill_rows());
+            if fp4_rows > 0 && unsafe { self.try_fp4_prefill(stream, weights, x, y, fp4_rows, pg)? }
             {
-                return Ok(());
+                if fp4_rows == tokens {
+                    return Ok(());
+                }
+                let _bf16_tail = self.prefill.scope_fp4_prefill(0);
+                return unsafe {
+                    self.forward(
+                        stream,
+                        weights,
+                        x.offset(fp4_rows * weights.in_features * size_of::<u16>()),
+                        y.offset(fp4_rows * weights.out_features * size_of::<u16>()),
+                        tokens - fp4_rows,
+                    )
+                };
             }
             let (deq_name, cfg) = if tiled && n % 16 == 0 && k % 32 == 0 {
                 let k_tiles = k >> 5;

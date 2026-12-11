@@ -305,11 +305,13 @@ impl Qwen4Runtime {
             draft_skip,
             replay_layers,
         } = chunk;
-        let _fp4_prefill = self
-            .linear
-            .shared_gemm
-            .scope_fp4_prefill(matches!(output, PrefillOutput::State));
         let t = tokens.len();
+        let fp4_rows = match output {
+            PrefillOutput::State => t,
+            PrefillOutput::LastLogits => t.saturating_sub(1),
+            PrefillOutput::AllHidden | PrefillOutput::AllLogits => 0,
+        };
+        let _fp4_prefill = self.linear.shared_gemm.scope_fp4_prefill(fp4_rows);
         let t_u32 = t as u32;
         let h = self.config.hidden_size;
         let b = self.config.hyper_branches;
