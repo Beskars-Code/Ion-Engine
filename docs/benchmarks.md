@@ -77,6 +77,51 @@ The same A/B measured 117.1 tok/s for RTN and 116.9 tok/s for GPTQ without specu
 
 In the separate ten-layer all-W3 A/B, wide multilingual KL went from 0.490 to 0.421, at a cost of 406 MiB and 7.1% decode throughput. Sources are the [01:56 execution log](overnight-plan.md#execution-log) and `Z:/ion-overnight/t16/report.md`. The merged runtime milestone with RTN recorded the same Basalt smoke results as the base, with 841/960 top-1 and 0.3612 grouped KL. [02:55 execution log](overnight-plan.md#execution-log)
 
+### Serving fidelity and task quality
+
+The original Basalt command captures logits from 32-row prefill chunks. The separate `--decode` mode scores top-1 from undrafted single-token decode. The 16-row tree replay uses the DFlash2 target kernels, prefills unscored gaps, and commits up to eight teacher tokens per tree. Both logit comparisons use the same scored Basalt positions and the default GPTQ `ion-v1` pack.
+
+| Basalt set | Prefill top-1 | Tree top-1 | Prefill grouped KL | Tree grouped KL |
+| --- | ---: | ---: | ---: | ---: |
+| Smoke, 960 positions | 0.87604 | 0.87500 | 0.28364 | 0.30100 |
+| Wide, 9,856 positions | 0.90016 | 0.89894 | 0.21672 | 0.21612 |
+
+The three repeated runs at `c89f99d` returned identical scores per conversation. The checks after rebasing onto `d751620` reproduced both paths exactly. Tree verification lost one top-1 match on smoke and 12 on wide. Smoke grouped KL rose by 0.01736 nats. The Polish smoke conversation accounted for 0.01414 nats of that increase, and wide grouped KL fell by 0.00059 nats.
+
+The smoke tree baseline was 87.50% top-1 / 0.30100 KL overall, 74.48% / 0.78060 for multilingual, and 83.33% / 0.32990 for chat. Each cell below shows top-1 percentage points gained and grouped KL nats reduced by one override. Positive values indicate recovery.
+
+| `--precision` override | Overall Δ top-1 / KL | Multilingual Δ top-1 / KL | Chat Δ top-1 / KL |
+| --- | ---: | ---: | ---: |
+| `dense-bf16-activations` | +0.104 / +0.00422 | +0.521 / +0.02642 | +0.000 / +0.01084 |
+| `routed-bf16-activations` | -0.417 / +0.00408 | -0.521 / -0.01378 | -2.083 / +0.01046 |
+| `bf16-dense-weights` | +1.146 / +0.05250 | +2.083 / +0.11094 | +0.521 / +0.06756 |
+| `bf16-expert-weights`, layer 0 | +0.521 / +0.01321 | +2.083 / +0.06273 | -0.521 / +0.00493 |
+| `bf16-expert-weights`, layer 39 | +0.104 / -0.00114 | +1.562 / +0.00923 | +0.000 / +0.01093 |
+| `bf16-head` | -0.104 / -0.00065 | +0.521 / -0.00227 | +0.000 / +0.00245 |
+| `bf16-hyperconnections` | +0.208 / -0.01215 | +1.042 / +0.01354 | +0.000 / -0.00068 |
+| `fp8-kv` | -0.833 / -0.00835 | -2.083 / +0.00529 | -0.521 / -0.00636 |
+| `bf16-kv` | -0.313 / +0.00276 | +0.000 / +0.02540 | -0.521 / -0.02477 |
+
+Switching either dense or routed tree activations from residual FP4 to BF16 recovered about 0.004 nats of smoke KL. Dense BF16 activations also recovered one top-1 match. The largest measured recovery came from restoring 250 original BF16 dense matrices in the mixers and shared experts. Exact fused BF16 routed weights at layer 0 recovered 0.06273 nats of multilingual KL, compared with 0.00923 at layer 39. Each run kept all 10,240 experts resident.
+
+| Wide tree replay | Overall top-1 / KL | Multilingual top-1 / KL | Chat top-1 / KL |
+| --- | ---: | ---: | ---: |
+| Native | 0.89894 / 0.21612 | 0.85400 / 0.42499 | 0.82422 / 0.35934 |
+| BF16 dense activations | 0.89894 / 0.21664 | 0.85596 / 0.42311 | 0.82080 / 0.36292 |
+| Original BF16 dense weights | 0.91021 / 0.18623 | 0.86621 / 0.37420 | 0.83984 / 0.32485 |
+
+Restoring the dense weights recovered 0.02989 nats overall on wide, with a 95% paired conversation-bootstrap interval of 0.02074 to 0.03949 nats. The interval for changing dense activations was -0.00454 to +0.00349 nats. The wide layer 0 trial reached its time limit when the batch moved on to the task evaluations.
+
+The task comparison used one `ion serve` session per pack with DFlash2, a 32,768-token context, and exact acceptance. Both packs received the same greedy prompts on the build based on `d751620`. HumanEval used the body-only prompt with reasoning off, then ran the official tests in WASI. The 16-item panel used the frozen math prompts and QuickJS coding grader. The 48 GSM8K holdout rows came from [quality-compression.json](quality-compression.json).
+
+| Greedy task results | GPTQ `ion-v1` | RTN `ion-v1-rtn` |
+| --- | ---: | ---: |
+| HumanEval | 144/164 | 141/164 |
+| GSM8K holdout | 45/48 | 45/48 |
+| Frozen panel | 14/16 | 13/16 |
+
+GPTQ alone passed 12 HumanEval cases and RTN alone passed nine. Both passed the same 45 GSM8K items. On the panel, both passed 11/12 math items and GPTQ passed one more JavaScript task, `code-decodeFields`. Reproduction commands are in the [fidelity README](../scripts/fidelity/README.md) and `Z:/ion-overnight/w10q/metrics.md`.
+
 ### Media
 
 Warm FP8 rows compare BF16 and FP8 packs on one binary. The other rows compare code changes with each row's matched baseline.
