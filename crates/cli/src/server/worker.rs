@@ -16,10 +16,20 @@ use self::engine::{WorkerStartup, init_worker, run_worker_thread};
 use super::metrics::ServerMetrics;
 use super::reasoning::{ChatPrompt, ReasoningEffort};
 use super::telemetry::Recorder;
+use super::tool_calls::{CALL_CLOSE, CALL_OPEN, Tool};
 use super::types::ChatMessageInput;
 use crate::RuntimeArgs;
 
 const MAX_INFLIGHT_REQUESTS: usize = 256;
+
+fn tool_token_ids(tokenizer: &Tokenizer) -> impl Iterator<Item = u32> + use<> {
+    [
+        tokenizer.special_token_id(CALL_OPEN),
+        tokenizer.special_token_id(CALL_CLOSE),
+    ]
+    .into_iter()
+    .flatten()
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ActiveJobStatus {
@@ -137,6 +147,7 @@ pub struct GenerationJob {
     pub max_tokens: u32,
     pub sampling: SamplingParams,
     pub stop_strings: Vec<String>,
+    pub preserve_tool_calls: bool,
     pub event_tx: mpsc::Sender<StreamEvent>,
 }
 
@@ -237,9 +248,16 @@ impl WorkerHandle {
         &self,
         messages: Vec<ChatMessageInput>,
         effort: Option<ReasoningEffort>,
+        tools: Option<&[Tool]>,
     ) -> Result<Vec<u32>, String> {
         let previous = self.chat_prompt.lock().expect("chat prompt lock").clone();
-        let prompt = ChatPrompt::encode(&self.tokenizer, messages, effort, previous.as_deref())?;
+        let prompt = ChatPrompt::encode(
+            &self.tokenizer,
+            messages,
+            effort,
+            tools,
+            previous.as_deref(),
+        )?;
         let tokens = prompt.tokens().to_vec();
         if tokens.len() < self.max_context {
             *self.chat_prompt.lock().expect("chat prompt lock") = Some(Arc::new(prompt));
@@ -247,14 +265,27 @@ impl WorkerHandle {
         Ok(tokens)
     }
 
-    pub fn stream_channel(&self, capacity: usize) -> (mpsc::Sender<StreamEvent>, StreamReceiver) {
+    pub fn stream_channel(
+        &self,
+        capacity: usize,
+        preserve_tool_calls: bool,
+    ) -> (mpsc::Sender<StreamEvent>, StreamReceiver) {
         let (tx, rx) = mpsc::channel(capacity);
+        let preserve_special_tokens = if preserve_tool_calls {
+            self.preserve_special_tokens
+                .iter()
+                .copied()
+                .chain(tool_token_ids(&self.tokenizer))
+                .collect()
+        } else {
+            Arc::clone(&self.preserve_special_tokens)
+        };
         (
             tx,
             StreamReceiver {
                 rx,
                 tokenizer: Arc::clone(&self.tokenizer),
-                preserve_special_tokens: Arc::clone(&self.preserve_special_tokens),
+                preserve_special_tokens,
                 pending_utf8: Vec::new(),
             },
         )

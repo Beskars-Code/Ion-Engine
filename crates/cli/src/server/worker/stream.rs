@@ -17,6 +17,7 @@ pub(super) struct LiveJob {
     pub(super) cached_prompt_tokens: u32,
     max_new_tokens: u32,
     stop_strings: Vec<String>,
+    tool_tokens: Vec<u32>,
     event_tx: mpsc::Sender<StreamEvent>,
     pending_out: VecDeque<StreamEvent>,
     pending_utf8: Vec<u8>,
@@ -35,6 +36,7 @@ impl LiveJob {
         prompt_tokens: Vec<u32>,
         max_new_tokens: u32,
         stop_strings: Vec<String>,
+        tool_tokens: Vec<u32>,
         event_tx: mpsc::Sender<StreamEvent>,
         permit: OwnedSemaphorePermit,
     ) -> Self {
@@ -43,6 +45,7 @@ impl LiveJob {
             cached_prompt_tokens: 0,
             max_new_tokens,
             stop_strings,
+            tool_tokens,
             event_tx,
             pending_out: VecDeque::new(),
             pending_utf8: Vec::new(),
@@ -267,7 +270,7 @@ fn decode_until_stop(
         let piece = state.tokenizer.decode_stream_step(
             &mut job.pending_utf8,
             token,
-            !state.preserve_special_tokens.contains(&token),
+            !state.preserve_special_tokens.contains(&token) && !job.tool_tokens.contains(&token),
         );
         match push_with_stop_holdback(&mut job.holdback, &piece, &job.stop_strings) {
             HoldbackAction::Emit(out) => text.push_str(&out),

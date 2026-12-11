@@ -1,6 +1,9 @@
 use std::borrow::Cow;
 
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+
+use super::tool_calls::{ToolCall, ToolCallDelta, ToolChoice};
 
 #[derive(Deserialize)]
 pub struct ChatCompletionRequest {
@@ -8,6 +11,8 @@ pub struct ChatCompletionRequest {
     pub model: Option<String>,
     pub messages: Vec<ChatMessageInput>,
     pub reasoning_effort: Option<super::ReasoningEffort>,
+    pub tools: Option<Vec<Box<RawValue>>>,
+    pub tool_choice: Option<ToolChoice>,
     #[serde(default)]
     pub max_tokens: Option<u32>,
     #[serde(default)]
@@ -34,6 +39,9 @@ pub struct ChatMessageInput {
     #[serde(default, deserialize_with = "read_reasoning_content")]
     pub reasoning_content: Option<MessageContent>,
     pub reasoning: Option<MessageContent>,
+    #[serde(default)]
+    pub tool_calls: Option<Vec<ToolCall>>,
+    pub tool_call_id: Option<String>,
 }
 
 fn read_reasoning_content<'de, D: serde::Deserializer<'de>>(
@@ -360,7 +368,9 @@ pub struct ChatChoice {
 #[derive(Serialize)]
 pub struct ChatMessageOutput {
     pub role: &'static str,
-    pub content: String,
+    pub content: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCall>,
 }
 
 #[derive(Serialize)]
@@ -381,12 +391,14 @@ pub struct ChatChunkChoice {
     pub finish_reason: Option<&'static str>,
 }
 
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 pub struct ChatDelta {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCallDelta>,
 }
 
 #[derive(Serialize)]

@@ -528,6 +528,11 @@ fn submit_job(
             job.prompt_tokens,
             max_new_tokens,
             job.stop_strings,
+            if job.preserve_tool_calls {
+                super::tool_token_ids(&state.tokenizer).collect()
+            } else {
+                Vec::new()
+            },
             job.event_tx,
             permit,
         ),

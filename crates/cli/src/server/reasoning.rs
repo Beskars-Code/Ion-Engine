@@ -5,6 +5,8 @@ use clap::ValueEnum;
 use ion_model::{PromptEncoding, Tokenizer};
 use serde::{Deserialize, Serialize};
 
+use super::tool_calls::Tool;
+use super::tool_prompt;
 use super::types::ChatMessageInput;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Deserialize, Serialize)]
@@ -15,6 +17,17 @@ pub enum ReasoningEffort {
     Low,
     High,
     Xhigh,
+}
+
+impl ReasoningEffort {
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Low => "low",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+        }
+    }
 }
 
 pub(super) struct ChatPrompt {
@@ -29,8 +42,20 @@ impl ChatPrompt {
         tokenizer: &Arc<Tokenizer>,
         messages: Vec<ChatMessageInput>,
         effort: Option<ReasoningEffort>,
+        tools: Option<&[Tool]>,
         previous: Option<&Self>,
     ) -> Result<Self, String> {
+        if let Some(tools) = tools {
+            let text =
+                tool_prompt::render(&messages, effort.unwrap_or(ReasoningEffort::High), tools)?;
+            return Ok(Self {
+                messages: Vec::new(),
+                effort,
+                message_ends: Vec::new(),
+                encoding: tokenizer
+                    .encode_with_prefix(text, previous.map(|prompt| &prompt.encoding)),
+            });
+        }
         let same_template = previous.filter(|prompt| prompt.effort == effort);
         let shared = same_template.map_or(0, |prompt| {
             messages
@@ -47,12 +72,9 @@ impl ChatPrompt {
                 )
             } else {
                 let header = effort.map_or_else(String::new, |effort| {
-                    let name = effort
-                        .to_possible_value()
-                        .expect("all effort variants are visible");
                     format!(
                         "<|im_start|>system\nReasoning effort is set to {}.<|im_end|>\n",
-                        name.get_name()
+                        effort.name()
                     )
                 });
                 (header, Vec::new())
@@ -91,7 +113,7 @@ fn render_message(
         let role = match message.role.as_str() {
             "developer" => "system",
             "system" | "assistant" | "tool" | "user" => message.role.as_str(),
-            _ => return Err(message.role.clone()),
+            role => return Err(format!("Unsupported Qwen4 message role: {role}")),
         };
         let _ = writeln!(out, "<|im_start|>{role}");
         match role {

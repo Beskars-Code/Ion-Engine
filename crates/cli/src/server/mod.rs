@@ -7,6 +7,8 @@ pub use reasoning::ReasoningEffort;
 mod metrics;
 mod sse;
 mod telemetry;
+mod tool_calls;
+mod tool_prompt;
 mod types;
 mod worker;
 
