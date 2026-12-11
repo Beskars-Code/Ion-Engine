@@ -1,11 +1,12 @@
 //! `MiniMaxH3VideoVAE`: 3D Causal CNN encoder (for FL2VA first/last frames) and
 //! 36-layer `ViT3DDecoder` (layer-streamed in BF16/FP16 to stay well inside 16 GB VRAM).
 
+use std::cell::RefCell;
 use std::path::PathBuf;
 
 use ion_hal::{DevicePtr, Stream};
 use ion_kernels::KernelOps;
-use ion_kernels::linear::{MediaLinearRunner, MediaLinearWeight, MediaWeightEncoding};
+use ion_kernels::linear::{LoraBranch, MediaLinearRunner, MediaLinearWeight, MediaWeightEncoding};
 use ion_kernels::ops::{
     AttentionMaskMode, Conv3dArgs, DenseSdpaArgs, GroupNorm3dArgs, LayerNormArgs, RmsNormArgs,
     RopeTableArgs,
@@ -24,6 +25,7 @@ const VIT_HEADS: usize = 32;
 const VIT_HEAD_DIM: usize = 64;
 const VIT_FFN_DIM: usize = 8192;
 const VIT_LAYERS: usize = 36;
+const VIT_WORKSPACE_RESERVE_BYTES: u64 = 1_300_000_000;
 const VIT_PATCH_T: usize = 4;
 const VIT_PATCH_S: usize = 16;
 const TILE_LATENT: usize = 16; // 256 px spatial tiles matching `vae_tile_size = 256`
@@ -33,12 +35,19 @@ const CLIP_LATENTS: usize = 5; // 5 latent frames = 20 raw frames (17 after 3-fr
 pub struct MiniMaxH3VideoVae {
     cfg: MiniMaxH3VideoVaeConfig,
     weights: WeightIndex,
+    decoder_heads: RefCell<Option<VitDecoderHeads>>,
+    resident_blocks: RefCell<Vec<ResidentVitBlock>>,
 }
 
 impl MiniMaxH3VideoVae {
     pub fn open(cfg: MiniMaxH3VideoVaeConfig, weight_paths: &[PathBuf]) -> Result<Self> {
         let weights = WeightIndex::open_files(weight_paths)?;
-        Ok(Self { cfg, weights })
+        Ok(Self {
+            cfg,
+            weights,
+            decoder_heads: RefCell::new(None),
+            resident_blocks: RefCell::new(Vec::new()),
+        })
     }
 
     pub fn config(&self) -> &MiniMaxH3VideoVaeConfig {
@@ -154,9 +163,6 @@ impl MiniMaxH3VideoVae {
     /// Decodes normalized video latents `[lt, lh, lw, 24]` (row-major tokens) into
     /// RGBA8 video frames (`4 * lt - vae_token_drop` frames, `lw * 16 x lh * 16`).
     ///
-    /// Keeps all 36 `ViT3D` decoder blocks (~4.5 GiB) resident across all tiles and
-    /// temporal clips when `free_vram >= 5.8 GiB`, falling back to double-buffered
-    /// async pinned-host streaming when VRAM is tighter.
     #[allow(clippy::too_many_arguments)]
     pub fn decode_clip(
         &self,
@@ -173,22 +179,61 @@ impl MiniMaxH3VideoVae {
         let out_h = lh * VIT_PATCH_S;
         let out_w = lw * VIT_PATCH_S;
 
-        // Preload small fixed decoder heads once across all tiles/clips (~15 MiB).
-        let heads = self.load_vit_heads(c)?;
-        // Preload all 36 ViT3D blocks (~4.5 GiB) once when VRAM comfortably allows.
-        let mut backend = if free_vram >= 5_800_000_000 {
-            let mut blocks = Vec::with_capacity(VIT_LAYERS);
-            for i in 0..VIT_LAYERS {
-                blocks.push(self.load_vit_block_resident(i)?);
-            }
-            VitDecoderBackend::Resident(blocks)
+        let mut heads = self.decoder_heads.borrow_mut();
+        if heads.is_none() {
+            *heads = Some(self.load_vit_heads(ops, stream, c)?);
+        }
+        let mut blocks = self.resident_blocks.borrow_mut();
+        let slot_bytes = (blocks.len()..VIT_LAYERS)
+            .map(|idx| self.estimate_vit_block_bytes(idx))
+            .max()
+            .unwrap_or(1);
+        let remaining = VIT_LAYERS - blocks.len();
+        let needed = (slot_bytes as u64).saturating_mul(remaining as u64);
+        let resident_count = if needed <= free_vram.saturating_sub(VIT_WORKSPACE_RESERVE_BYTES) {
+            VIT_LAYERS
         } else {
-            let slot_bytes = (0..VIT_LAYERS)
-                .map(|idx| self.estimate_vit_block_bytes(idx))
-                .max()
-                .unwrap_or(0);
-            VitDecoderBackend::Streaming(Box::new(DoubleBufferedStaging::new(slot_bytes)?))
+            blocks.len()
         };
+        let mut staging = if blocks.len() < VIT_LAYERS {
+            Some(DoubleBufferedStaging::new(slot_bytes)?)
+        } else {
+            None
+        };
+        if resident_count > blocks.len() {
+            let uploader = staging.as_mut().unwrap();
+            let buffers = (blocks.len()..resident_count)
+                .map(|_| GpuBuffer::alloc(slot_bytes))
+                .collect::<Result<Vec<_>>>()?;
+            for (slot, storage) in buffers.into_iter().enumerate() {
+                let layer = blocks.len();
+                let staged = self.stage_vit_block(uploader.begin_pack(slot)?, layer)?;
+                uploader.commit_copy(slot)?;
+                uploader.begin_compute(slot, stream)?;
+                unsafe {
+                    storage
+                        .ptr()
+                        .copy_from_device_async(staged.n1, slot_bytes, stream)?;
+                }
+                uploader.end_compute(slot, stream)?;
+                let mut weights = staged.relocated(storage.ptr());
+                for weight in [
+                    &mut weights.qkv_w,
+                    &mut weights.out_w,
+                    &mut weights.w1,
+                    &mut weights.w2,
+                ] {
+                    convert_linear_to_bf16(ops, stream, weight)?;
+                }
+                blocks.push(ResidentVitBlock {
+                    weights,
+                    _storage: storage,
+                });
+            }
+            if blocks.len() == VIT_LAYERS {
+                staging = None;
+            }
+        }
 
         let y_tiles = split_latent_tiles(lh, TILE_LATENT, OVERLAP_LATENT);
         let x_tiles = split_latent_tiles(lw, TILE_LATENT, OVERLAP_LATENT);
@@ -219,8 +264,9 @@ impl MiniMaxH3VideoVae {
                         ops,
                         linear,
                         stream,
-                        &heads,
-                        &mut backend,
+                        heads.as_ref().unwrap(),
+                        &blocks,
+                        staging.as_mut(),
                         &tile_lat,
                         ct,
                         th,
@@ -296,9 +342,14 @@ impl MiniMaxH3VideoVae {
         Ok(all_frames)
     }
 
-    fn load_vit_heads(&self, c: usize) -> Result<VitDecoderHeads> {
+    fn load_vit_heads(
+        &self,
+        ops: &KernelOps,
+        stream: &Stream,
+        c: usize,
+    ) -> Result<VitDecoderHeads> {
         let post_w = load_1x1_as_linear(&self.weights, "post_quant_conv", c, c)?;
-        let x_embed = LoadedLinear::load_checked(&self.weights, "decoder.x_embedder", VIT_DIM, c)?;
+        let x_embed = self.load_resident_linear(ops, stream, "decoder.x_embedder", VIT_DIM, c)?;
         let reg_bytes =
             load_fp16_as_bf16_bytes_multiple(&self.weights, "decoder.register_tokens", VIT_DIM)?;
         let num_reg = reg_bytes.len() / (VIT_DIM * 2);
@@ -313,8 +364,7 @@ impl MiniMaxH3VideoVae {
             "decoder.norm_out.bias",
             VIT_DIM,
         )?)?;
-        let proj_out =
-            LoadedLinear::load_checked(&self.weights, "decoder.proj_out", 3072, VIT_DIM)?;
+        let proj_out = self.load_resident_linear(ops, stream, "decoder.proj_out", 3072, VIT_DIM)?;
         Ok(VitDecoderHeads {
             post_w,
             x_embed,
@@ -326,58 +376,18 @@ impl MiniMaxH3VideoVae {
         })
     }
 
-    fn load_vit_block_resident(&self, layer_idx: usize) -> Result<ResidentVitBlock> {
-        let p = format!("decoder.transformer_blocks.{layer_idx}");
-        let n1 = GpuBuffer::from_bytes(&load_fp16_as_bf16_bytes_checked(
-            &self.weights,
-            &format!("{p}.norm1.weight"),
-            VIT_DIM,
-        )?)?;
-        let s1 = GpuBuffer::from_bytes(&load_fp16_as_bf16_bytes_checked(
-            &self.weights,
-            &format!("{p}.scale1"),
-            VIT_DIM,
-        )?)?;
-        let qkv_w = LoadedLinear::load_checked(
-            &self.weights,
-            &format!("{p}.attn.to_qkv"),
-            3 * VIT_DIM,
-            VIT_DIM,
-        )?;
-        let out_w = LoadedLinear::load_checked(
-            &self.weights,
-            &format!("{p}.attn.to_out"),
-            VIT_DIM,
-            VIT_DIM,
-        )?;
-        let n2 = GpuBuffer::from_bytes(&load_fp16_as_bf16_bytes_checked(
-            &self.weights,
-            &format!("{p}.norm2.weight"),
-            VIT_DIM,
-        )?)?;
-        let s2 = GpuBuffer::from_bytes(&load_fp16_as_bf16_bytes_checked(
-            &self.weights,
-            &format!("{p}.scale2"),
-            VIT_DIM,
-        )?)?;
-        let w1 = LoadedLinear::load_checked(
-            &self.weights,
-            &format!("{p}.ff.w1"),
-            2 * VIT_FFN_DIM,
-            VIT_DIM,
-        )?;
-        let w2 =
-            LoadedLinear::load_checked(&self.weights, &format!("{p}.ff.w2"), VIT_DIM, VIT_FFN_DIM)?;
-        Ok(ResidentVitBlock {
-            n1,
-            s1,
-            qkv_w,
-            out_w,
-            n2,
-            s2,
-            w1,
-            w2,
-        })
+    fn load_resident_linear(
+        &self,
+        ops: &KernelOps,
+        stream: &Stream,
+        prefix: &str,
+        out_features: usize,
+        in_features: usize,
+    ) -> Result<LoadedLinear> {
+        let mut linear =
+            LoadedLinear::load_checked(&self.weights, prefix, out_features, in_features)?;
+        convert_linear_to_bf16(ops, stream, &mut linear.weight)?;
+        Ok(linear)
     }
 
     fn estimate_vit_block_bytes(&self, layer_idx: usize) -> usize {
@@ -458,7 +468,8 @@ impl MiniMaxH3VideoVae {
         linear: &MediaLinearRunner,
         stream: &Stream,
         heads: &VitDecoderHeads,
-        backend: &mut VitDecoderBackend,
+        resident: &[ResidentVitBlock],
+        staging: Option<&mut DoubleBufferedStaging>,
         latents_thwc: &[f32],
         lt: usize,
         lh: usize,
@@ -533,68 +544,60 @@ impl MiniMaxH3VideoVae {
         let ffn_gu = GpuBuffer::alloc(total_tokens * 2 * VIT_FFN_DIM * 2)?;
         let ffn_act = GpuBuffer::alloc(total_tokens * VIT_FFN_DIM * 2)?;
 
-        match backend {
-            VitDecoderBackend::Resident(blocks) => {
-                for blk in blocks.iter() {
-                    let view = blk.as_staged();
-                    dispatch_vit_decoder_block(
-                        ops,
-                        linear,
-                        stream,
-                        &view,
-                        total_tokens,
-                        &hidden,
-                        &norm_buf,
-                        &qkv_buf,
-                        &q_buf,
-                        &k_buf,
-                        &v_buf,
-                        &attn_buf,
-                        &proj_buf,
-                        &ffn_gu,
-                        &ffn_act,
-                        cos_gpu.ptr(),
-                        sin_gpu.ptr(),
-                    )?;
-                }
-            }
-            VitDecoderBackend::Streaming(staging) => {
-                let mut cur_blk = {
-                    let slot = staging.begin_pack(0)?;
-                    let w = self.stage_vit_block(slot, 0)?;
-                    staging.commit_copy(0)?;
-                    w
-                };
-                for i in 0..VIT_LAYERS {
-                    let cur_slot = i & 1;
-                    staging.begin_compute(cur_slot, stream)?;
-                    dispatch_vit_decoder_block(
-                        ops,
-                        linear,
-                        stream,
-                        &cur_blk,
-                        total_tokens,
-                        &hidden,
-                        &norm_buf,
-                        &qkv_buf,
-                        &q_buf,
-                        &k_buf,
-                        &v_buf,
-                        &attn_buf,
-                        &proj_buf,
-                        &ffn_gu,
-                        &ffn_act,
-                        cos_gpu.ptr(),
-                        sin_gpu.ptr(),
-                    )?;
-                    staging.end_compute(cur_slot, stream)?;
-                    if i + 1 < VIT_LAYERS {
-                        let next_slot = cur_slot ^ 1;
-                        let slot = staging.begin_pack(next_slot)?;
-                        let next_blk = self.stage_vit_block(slot, i + 1)?;
-                        staging.commit_copy(next_slot)?;
-                        cur_blk = next_blk;
-                    }
+        for block in resident {
+            dispatch_vit_decoder_block(
+                ops,
+                linear,
+                stream,
+                &block.weights,
+                total_tokens,
+                &hidden,
+                &norm_buf,
+                &qkv_buf,
+                &q_buf,
+                &k_buf,
+                &v_buf,
+                &attn_buf,
+                &proj_buf,
+                &ffn_gu,
+                &ffn_act,
+                cos_gpu.ptr(),
+                sin_gpu.ptr(),
+            )?;
+        }
+        if let Some(staging) = staging {
+            let first_layer = resident.len();
+            let slot = staging.begin_pack(0)?;
+            let mut block = self.stage_vit_block(slot, first_layer)?;
+            staging.commit_copy(0)?;
+            for i in first_layer..VIT_LAYERS {
+                let cur_slot = (i - first_layer) & 1;
+                staging.begin_compute(cur_slot, stream)?;
+                dispatch_vit_decoder_block(
+                    ops,
+                    linear,
+                    stream,
+                    &block,
+                    total_tokens,
+                    &hidden,
+                    &norm_buf,
+                    &qkv_buf,
+                    &q_buf,
+                    &k_buf,
+                    &v_buf,
+                    &attn_buf,
+                    &proj_buf,
+                    &ffn_gu,
+                    &ffn_act,
+                    cos_gpu.ptr(),
+                    sin_gpu.ptr(),
+                )?;
+                staging.end_compute(cur_slot, stream)?;
+                if i + 1 < VIT_LAYERS {
+                    let next_slot = cur_slot ^ 1;
+                    let slot = staging.begin_pack(next_slot)?;
+                    block = self.stage_vit_block(slot, i + 1)?;
+                    staging.commit_copy(next_slot)?;
                 }
             }
         }
@@ -1007,29 +1010,8 @@ struct VitDecoderHeads {
 }
 
 struct ResidentVitBlock {
-    n1: GpuBuffer,
-    s1: GpuBuffer,
-    qkv_w: LoadedLinear,
-    out_w: LoadedLinear,
-    n2: GpuBuffer,
-    s2: GpuBuffer,
-    w1: LoadedLinear,
-    w2: LoadedLinear,
-}
-
-impl ResidentVitBlock {
-    fn as_staged(&self) -> StagedVitBlock {
-        StagedVitBlock {
-            n1: self.n1.ptr(),
-            s1: self.s1.ptr(),
-            qkv_w: self.qkv_w.weight,
-            out_w: self.out_w.weight,
-            n2: self.n2.ptr(),
-            s2: self.s2.ptr(),
-            w1: self.w1.weight,
-            w2: self.w2.weight,
-        }
-    }
+    weights: StagedVitBlock,
+    _storage: GpuBuffer,
 }
 
 struct StagedVitBlock {
@@ -1043,9 +1025,56 @@ struct StagedVitBlock {
     w2: MediaLinearWeight,
 }
 
-enum VitDecoderBackend {
-    Resident(Vec<ResidentVitBlock>),
-    Streaming(Box<DoubleBufferedStaging>),
+impl StagedVitBlock {
+    fn relocated(self, destination: DevicePtr) -> Self {
+        let offset = |ptr: DevicePtr| destination.offset((ptr.0 - self.n1.0) as usize);
+        let linear = |mut weight: MediaLinearWeight| {
+            weight.data = offset(weight.data);
+            weight.bias_bf16 = weight.bias_bf16.map(offset);
+            weight.bias_f32 = weight.bias_f32.map(offset);
+            weight.encoding = match weight.encoding {
+                MediaWeightEncoding::Int8Channelwise {
+                    scales,
+                    convrot_256,
+                } => MediaWeightEncoding::Int8Channelwise {
+                    scales: offset(scales),
+                    convrot_256,
+                },
+                MediaWeightEncoding::Nvfp4 {
+                    scales,
+                    tensor_scale,
+                    nibble_swap,
+                    input_scale,
+                    svd_branch,
+                } => MediaWeightEncoding::Nvfp4 {
+                    scales: offset(scales),
+                    tensor_scale,
+                    nibble_swap,
+                    input_scale: input_scale.map(|(ptr, multiply)| (offset(ptr), multiply)),
+                    svd_branch: svd_branch.map(|branch| LoraBranch {
+                        a: offset(branch.a),
+                        b: offset(branch.b),
+                        ..branch
+                    }),
+                },
+                dense @ (MediaWeightEncoding::Bf16
+                | MediaWeightEncoding::Fp16
+                | MediaWeightEncoding::F32
+                | MediaWeightEncoding::Fp8Tensorwise { .. }) => dense,
+            };
+            weight
+        };
+        Self {
+            n1: destination,
+            s1: offset(self.s1),
+            qkv_w: linear(self.qkv_w),
+            out_w: linear(self.out_w),
+            n2: offset(self.n2),
+            s2: offset(self.s2),
+            w1: linear(self.w1),
+            w2: linear(self.w2),
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1160,20 +1189,13 @@ fn dispatch_vit_decoder_block(
             tokens,
             &[],
         )?;
-        ops.channel_scale_bf16(
-            stream,
-            proj_buf.ptr(),
-            blk.s1,
-            proj_buf.ptr(),
-            tokens as u32,
-            VIT_DIM as u32,
-            false,
-        )?;
-        ops.add_inplace(
+        ops.scaled_residual_add_bf16(
             stream,
             hidden.ptr(),
             proj_buf.ptr(),
-            (tokens * VIT_DIM) as u32,
+            blk.s1,
+            tokens as u32,
+            VIT_DIM as u32,
         )?;
 
         ops.rmsnorm(
@@ -1213,21 +1235,27 @@ fn dispatch_vit_decoder_block(
             tokens,
             &[],
         )?;
-        ops.channel_scale_bf16(
-            stream,
-            proj_buf.ptr(),
-            blk.s2,
-            proj_buf.ptr(),
-            tokens as u32,
-            VIT_DIM as u32,
-            false,
-        )?;
-        ops.add_inplace(
+        ops.scaled_residual_add_bf16(
             stream,
             hidden.ptr(),
             proj_buf.ptr(),
-            (tokens * VIT_DIM) as u32,
+            blk.s2,
+            tokens as u32,
+            VIT_DIM as u32,
         )?;
+    }
+    Ok(())
+}
+
+fn convert_linear_to_bf16(
+    ops: &KernelOps,
+    stream: &Stream,
+    weight: &mut MediaLinearWeight,
+) -> Result<()> {
+    if matches!(weight.encoding, MediaWeightEncoding::Fp16) {
+        let elements = (weight.out_features as u64) * (weight.in_features as u64);
+        unsafe { ops.fp16_to_bf16(stream, weight.data, weight.data, elements)? };
+        weight.encoding = MediaWeightEncoding::Bf16;
     }
     Ok(())
 }

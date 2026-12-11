@@ -31,25 +31,51 @@ const VAE_TILE_OVERLAP: usize = 8;
 struct VaeScratch {
     col_buf: Option<GpuBuffer>,
     y_buf: Option<GpuBuffer>,
+    retired: Vec<GpuBuffer>,
+    activations: Vec<Rc<GpuBuffer>>,
 }
 
 impl VaeScratch {
+    fn reserve_tile(&mut self, elements: [usize; 3]) -> Result<()> {
+        for (slot, elements) in elements.into_iter().enumerate() {
+            let bytes = elements * 4;
+            if let Some(buffer) = self.activations.get_mut(slot) {
+                if buffer.bytes() < bytes {
+                    *buffer = Rc::new(GpuBuffer::alloc(bytes)?);
+                }
+            } else {
+                self.activations.push(Rc::new(GpuBuffer::alloc(bytes)?));
+            }
+        }
+        Ok(())
+    }
+
+    fn activation(&mut self, bytes: usize) -> Result<Rc<GpuBuffer>> {
+        if let Some(buffer) = self
+            .activations
+            .iter()
+            .filter(|buffer| Rc::strong_count(buffer) == 1 && buffer.bytes() >= bytes)
+            .min_by_key(|buffer| buffer.bytes())
+        {
+            return Ok(Rc::clone(buffer));
+        }
+        let buffer = Rc::new(GpuBuffer::alloc(bytes)?);
+        self.activations.push(Rc::clone(&buffer));
+        Ok(buffer)
+    }
+
     fn ensure_col_and_y(
         &mut self,
         col_bytes: usize,
         y_bytes: usize,
-        stream: &Stream,
     ) -> Result<(DevicePtr, DevicePtr)> {
-        let grow_col = self.col_buf.as_ref().is_none_or(|b| b.bytes() < col_bytes);
-        let grow_y = self.y_buf.as_ref().is_none_or(|b| b.bytes() < y_bytes);
-        if (grow_col && self.col_buf.is_some()) || (grow_y && self.y_buf.is_some()) {
-            stream.synchronize()?;
+        if self.col_buf.as_ref().is_none_or(|b| b.bytes() < col_bytes) {
+            let buffer = GpuBuffer::alloc(col_bytes.max(64 << 20))?;
+            self.retired.extend(self.col_buf.replace(buffer));
         }
-        if grow_col {
-            self.col_buf = Some(GpuBuffer::alloc(col_bytes)?);
-        }
-        if grow_y {
-            self.y_buf = Some(GpuBuffer::alloc(y_bytes)?);
+        if self.y_buf.as_ref().is_none_or(|b| b.bytes() < y_bytes) {
+            let buffer = GpuBuffer::alloc(y_bytes.max(64 << 20))?;
+            self.retired.extend(self.y_buf.replace(buffer));
         }
         Ok((
             self.col_buf.as_ref().unwrap().ptr(),
@@ -58,7 +84,6 @@ impl VaeScratch {
     }
 }
 
-/// GPU-accelerated RGB encoder/decoder for `FLUX.2` / `FLUX.2-klein`.
 pub struct Flux2Vae {
     cfg: Flux2VaeConfig,
     weights: WeightIndex,
@@ -177,6 +202,40 @@ impl Flux2Vae {
         Ok(buf)
     }
 
+    fn prepare_weights(&self, prefix: &str, quant_conv: Option<&str>) -> Result<()> {
+        for (key, info) in self.weights.iter() {
+            let Some((layer, tensor)) = key.rsplit_once('.') else {
+                continue;
+            };
+            if !key.starts_with(prefix) && Some(layer) != quant_conv {
+                continue;
+            }
+            if !self.cfg.mid_block_add_attention && layer.contains(".attentions.") {
+                continue;
+            }
+            let elements = info.shape.iter().map(|&dim| dim as usize).product();
+            match tensor {
+                "bias" => {
+                    self.get_f32_tensor(key, elements)?;
+                }
+                "weight" => {
+                    let cout = info.shape.first().copied().unwrap_or(0) as usize;
+                    if info.shape.len() > 1
+                        && cout >= 8
+                        && cout % 8 == 0
+                        && (elements / cout) % 8 == 0
+                    {
+                        self.get_bf16_tensor(key, elements)?;
+                    } else {
+                        self.get_f32_tensor(key, elements)?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     /// Encodes an RGBA8 image (`W x H`, divisible by 16) into BN-normalized packed
     /// `[128, H/16, W/16]` F32 latents (CHW layout).
     pub fn encode(
@@ -186,6 +245,7 @@ impl Flux2Vae {
         stream: &Stream,
         img: &ImageBuffer,
     ) -> Result<Vec<f32>> {
+        self.prepare_weights("encoder.", self.cfg.use_quant_conv.then_some("quant_conv"))?;
         let scale = self.cfg.total_scale_factor();
         let lh = (img.height as usize) / scale;
         let lw = (img.width as usize) / scale;
@@ -268,139 +328,8 @@ impl Flux2Vae {
         stream: &Stream,
         img: &ImageBuffer,
     ) -> Result<Vec<f32>> {
-        let mut cur_h = img.height as usize;
-        let mut cur_w = img.width as usize;
-        let input_rgb = rgba_to_rgb_chw_f32(img);
-        let mut x = GpuBuffer::from_f32(&input_rgb)?;
-        let mut ch = self.cfg.in_channels;
-
-        let first_ch = self.cfg.block_out_channels[0];
-        x = self.conv2d(
-            ops,
-            linear,
-            stream,
-            &x,
-            "encoder.conv_in",
-            ch,
-            first_ch,
-            cur_h,
-            cur_w,
-            cur_h,
-            cur_w,
-            3,
-            1,
-            1,
-        )?;
-        ch = first_ch;
-
-        let num_stages = self.cfg.block_out_channels.len();
-        for (stage, &out_ch) in self.cfg.block_out_channels.iter().enumerate() {
-            for r in 0..self.cfg.layers_per_block {
-                let prefix = format!("encoder.down_blocks.{stage}.resnets.{r}");
-                let in_c = if r == 0 { ch } else { out_ch };
-                x = self.resblock(ops, linear, stream, &x, &prefix, in_c, out_ch, cur_h, cur_w)?;
-            }
-            ch = out_ch;
-            if stage + 1 < num_stages {
-                let nh = cur_h / 2;
-                let nw = cur_w / 2;
-                let ds = format!("encoder.down_blocks.{stage}.downsamplers.0.conv");
-                // `pad = 0` in `im2col_2d_f32_to_bf16` zero-pads out-of-bounds right/bottom pixels,
-                // matching Diffusers `F.pad(x, (0, 1, 0, 1))` + `Conv2d(k=3, stride=2, padding=0)`.
-                x = self.conv2d(
-                    ops, linear, stream, &x, &ds, ch, ch, cur_h, cur_w, nh, nw, 3, 2, 0,
-                )?;
-                cur_h = nh;
-                cur_w = nw;
-            }
-        }
-
-        x = self.resblock(
-            ops,
-            linear,
-            stream,
-            &x,
-            "encoder.mid_block.resnets.0",
-            ch,
-            ch,
-            cur_h,
-            cur_w,
-        )?;
-        if self.cfg.mid_block_add_attention {
-            x = self.mid_attention(
-                ops,
-                linear,
-                stream,
-                &x,
-                "encoder.mid_block.attentions.0",
-                ch,
-                cur_h,
-                cur_w,
-            )?;
-        }
-        x = self.resblock(
-            ops,
-            linear,
-            stream,
-            &x,
-            "encoder.mid_block.resnets.1",
-            ch,
-            ch,
-            cur_h,
-            cur_w,
-        )?;
-
-        x = self.groupnorm(
-            ops,
-            stream,
-            &x,
-            "encoder.conv_norm_out",
-            ch,
-            cur_h,
-            cur_w,
-            true,
-        )?;
-        let z2 = self.cfg.latent_channels * 2;
-        x = self.conv2d(
-            ops,
-            linear,
-            stream,
-            &x,
-            "encoder.conv_out",
-            ch,
-            z2,
-            cur_h,
-            cur_w,
-            cur_h,
-            cur_w,
-            3,
-            1,
-            1,
-        )?;
-        if self.cfg.use_quant_conv {
-            x = self.conv2d(
-                ops,
-                linear,
-                stream,
-                &x,
-                "quant_conv",
-                z2,
-                z2,
-                cur_h,
-                cur_w,
-                cur_h,
-                cur_w,
-                1,
-                1,
-                0,
-            )?;
-        }
-
-        stream.synchronize()?;
-        let moments = x.read_f32(z2 * cur_h * cur_w)?;
-        // Take first `latent_channels` (mean), patchify 2x2 -> `[128, H/16, W/16]`, normalize with BN.
-        let z_mean = &moments[..self.cfg.latent_channels * cur_h * cur_w];
-        let mut packed = patchify_latents(z_mean, self.cfg.latent_channels, cur_h, cur_w);
+        let (z_mean, cur_h, cur_w) = self.encode_tile_moments(ops, linear, stream, img)?;
+        let mut packed = patchify_latents(&z_mean, self.cfg.latent_channels, cur_h, cur_w);
         let ph = cur_h / 2;
         let pw = cur_w / 2;
         let spatial = ph * pw;
@@ -424,13 +353,16 @@ impl Flux2Vae {
         stream: &Stream,
         img: &ImageBuffer,
     ) -> Result<Vec<f32>> {
+        self.prepare_weights("encoder.", self.cfg.use_quant_conv.then_some("quant_conv"))?;
         let scale = self.cfg.vae_scale_factor();
         let lat_h = (img.height as usize) / scale;
         let lat_w = (img.width as usize) / scale;
         let tile_lat = VAE_TILE_PACKED * 2; // 128 -> 1024px
         let ov_lat = VAE_TILE_OVERLAP * 2; // 16 -> 128px
         if lat_h <= tile_lat && lat_w <= tile_lat {
-            return self.encode_tile_raw_32ch(ops, linear, stream, img);
+            return self
+                .encode_tile_moments(ops, linear, stream, img)
+                .map(|(z, _, _)| z);
         }
         let full_w = img.width as usize;
         let z_ch = self.cfg.latent_channels;
@@ -458,7 +390,7 @@ impl Flux2Vae {
                         .copy_from_slice(&img.rgba[src_off..src_off + tile_w_px * 4]);
                 }
                 let tile_img = ImageBuffer::new(tile_w_px as u32, tile_h_px as u32, tile_rgba)?;
-                let tile_lat_z = self.encode_tile_raw_32ch(ops, linear, stream, &tile_img)?;
+                let tile_lat_z = self.encode_tile_moments(ops, linear, stream, &tile_img)?.0;
                 for (dy, &fy) in wy.iter().enumerate() {
                     let gy = y0 + dy;
                     for (dx, &fx) in wx.iter().enumerate() {
@@ -485,17 +417,27 @@ impl Flux2Vae {
         Ok(accum_lat)
     }
 
-    fn encode_tile_raw_32ch(
+    fn encode_tile_moments(
         &self,
         ops: &KernelOps,
         linear: &MediaLinearRunner,
         stream: &Stream,
         img: &ImageBuffer,
-    ) -> Result<Vec<f32>> {
+    ) -> Result<(Vec<f32>, usize, usize)> {
         let mut cur_h = img.height as usize;
         let mut cur_w = img.width as usize;
         let input_rgb = rgba_to_rgb_chw_f32(img);
-        let mut x = GpuBuffer::from_f32(&input_rgb)?;
+        let mut x = Rc::new(GpuBuffer::from_f32(&input_rgb)?);
+        let mut area = cur_h * cur_w;
+        let mut largest = 0;
+        for &channels in &self.cfg.block_out_channels {
+            largest = largest.max(channels * area);
+            area /= 4;
+        }
+        if self.cfg.mid_block_add_attention {
+            largest = largest.max(12 * self.cfg.block_out_channels.last().unwrap() * area);
+        }
+        self.scratch.borrow_mut().reserve_tile([largest; 3])?;
         let mut ch = self.cfg.in_channels;
 
         let first_ch = self.cfg.block_out_channels[0];
@@ -618,8 +560,9 @@ impl Flux2Vae {
             )?;
         }
         stream.synchronize()?;
-        let moments = x.read_f32(z2 * cur_h * cur_w)?;
-        Ok(moments[..self.cfg.latent_channels * cur_h * cur_w].to_vec())
+        self.scratch.borrow_mut().retired.clear();
+        let mean = x.read_f32(self.cfg.latent_channels * cur_h * cur_w)?;
+        Ok((mean, cur_h, cur_w))
     }
 
     /// Decodes raw `[latent_channels, lat_h, lat_w]` F32 latents (after caller-applied
@@ -636,6 +579,11 @@ impl Flux2Vae {
         lat_w: usize,
         cancel: Option<&AtomicBool>,
     ) -> Result<ImageBuffer> {
+        check_cancelled(cancel)?;
+        self.prepare_weights(
+            "decoder.",
+            self.cfg.use_post_quant_conv.then_some("post_quant_conv"),
+        )?;
         let tile_lat = VAE_TILE_PACKED * 2; // 128 -> 1024px
         let ov_lat = VAE_TILE_OVERLAP * 2; // 16 -> 128px
         if lat_h <= tile_lat && lat_w <= tile_lat {
@@ -711,7 +659,28 @@ impl Flux2Vae {
         let mut cur_h = lat_h;
         let mut cur_w = lat_w;
         let mut ch = self.cfg.latent_channels;
-        let mut x = GpuBuffer::from_f32(z_32ch)?;
+        let mut x = Rc::new(GpuBuffer::from_f32(z_32ch)?);
+
+        let rev_channels: Vec<usize> = self.cfg.block_out_channels.iter().copied().rev().collect();
+        let top_ch = rev_channels[0];
+        let mut area = lat_h * lat_w;
+        let mut large = (if self.cfg.mid_block_add_attention {
+            3
+        } else {
+            1
+        }) * top_ch
+            * area;
+        let mut small = top_ch * area;
+        for (stage, &channels) in rev_channels.iter().enumerate() {
+            small = small.max(channels * area);
+            if stage + 1 < rev_channels.len() {
+                area *= 4;
+                large = large.max(channels * area);
+            }
+        }
+        self.scratch
+            .borrow_mut()
+            .reserve_tile([large, large, small])?;
 
         if self.cfg.use_post_quant_conv {
             x = self.conv2d(
@@ -732,8 +701,6 @@ impl Flux2Vae {
             )?;
         }
 
-        let rev_channels: Vec<usize> = self.cfg.block_out_channels.iter().copied().rev().collect();
-        let top_ch = rev_channels[0];
         x = self.conv2d(
             ops,
             linear,
@@ -799,7 +766,7 @@ impl Flux2Vae {
             if stage + 1 < num_stages {
                 let nh = cur_h * 2;
                 let nw = cur_w * 2;
-                let up = GpuBuffer::alloc(ch * nh * nw * 4)?;
+                let up = self.scratch.borrow_mut().activation(ch * nh * nw * 4)?;
                 unsafe {
                     ops.upsample_nearest_3d_f32(
                         stream,
@@ -814,7 +781,7 @@ impl Flux2Vae {
                         2,
                     )?;
                 }
-                stream.synchronize()?;
+                drop(x);
                 cur_h = nh;
                 cur_w = nw;
                 let us = format!("decoder.up_blocks.{stage}.upsamplers.0.conv");
@@ -852,6 +819,7 @@ impl Flux2Vae {
         )?;
 
         stream.synchronize()?;
+        self.scratch.borrow_mut().retired.clear();
         let rgb_chw = x.read_f32(self.cfg.out_channels * cur_h * cur_w)?;
         Ok((rgb_chw, cur_w, cur_h))
     }
@@ -869,6 +837,11 @@ impl Flux2Vae {
         lw: usize,
         cancel: Option<&AtomicBool>,
     ) -> Result<ImageBuffer> {
+        check_cancelled(cancel)?;
+        self.prepare_weights(
+            "decoder.",
+            self.cfg.use_post_quant_conv.then_some("post_quant_conv"),
+        )?;
         if lh <= VAE_TILE_PACKED && lw <= VAE_TILE_PACKED {
             check_cancelled(cancel)?;
             let (pixels, w, h) = self.decode_tile(ops, linear, stream, packed_latents, lh, lw)?;
@@ -965,152 +938,7 @@ impl Flux2Vae {
         }
 
         let unpacked = unpatchify_latents(&denorm, self.cfg.latent_channels, lh, lw);
-        let mut cur_h = lh * 2;
-        let mut cur_w = lw * 2;
-        let mut ch = self.cfg.latent_channels;
-        let mut x = GpuBuffer::from_f32(&unpacked)?;
-
-        if self.cfg.use_post_quant_conv {
-            x = self.conv2d(
-                ops,
-                linear,
-                stream,
-                &x,
-                "post_quant_conv",
-                ch,
-                ch,
-                cur_h,
-                cur_w,
-                cur_h,
-                cur_w,
-                1,
-                1,
-                0,
-            )?;
-        }
-
-        let rev_channels: Vec<usize> = self.cfg.block_out_channels.iter().copied().rev().collect();
-        let top_ch = rev_channels[0];
-        x = self.conv2d(
-            ops,
-            linear,
-            stream,
-            &x,
-            "decoder.conv_in",
-            ch,
-            top_ch,
-            cur_h,
-            cur_w,
-            cur_h,
-            cur_w,
-            3,
-            1,
-            1,
-        )?;
-        ch = top_ch;
-
-        x = self.resblock(
-            ops,
-            linear,
-            stream,
-            &x,
-            "decoder.mid_block.resnets.0",
-            ch,
-            ch,
-            cur_h,
-            cur_w,
-        )?;
-        if self.cfg.mid_block_add_attention {
-            x = self.mid_attention(
-                ops,
-                linear,
-                stream,
-                &x,
-                "decoder.mid_block.attentions.0",
-                ch,
-                cur_h,
-                cur_w,
-            )?;
-        }
-        x = self.resblock(
-            ops,
-            linear,
-            stream,
-            &x,
-            "decoder.mid_block.resnets.1",
-            ch,
-            ch,
-            cur_h,
-            cur_w,
-        )?;
-
-        let num_stages = rev_channels.len();
-        let resnets_per_up = self.cfg.layers_per_block + 1;
-        for (stage, &out_ch) in rev_channels.iter().enumerate() {
-            for r in 0..resnets_per_up {
-                let prefix = format!("decoder.up_blocks.{stage}.resnets.{r}");
-                let in_c = if r == 0 { ch } else { out_ch };
-                x = self.resblock(ops, linear, stream, &x, &prefix, in_c, out_ch, cur_h, cur_w)?;
-            }
-            ch = out_ch;
-            if stage + 1 < num_stages {
-                let nh = cur_h * 2;
-                let nw = cur_w * 2;
-                let up = GpuBuffer::alloc(ch * nh * nw * 4)?;
-                unsafe {
-                    ops.upsample_nearest_3d_f32(
-                        stream,
-                        x.ptr(),
-                        up.ptr(),
-                        ch as u32,
-                        1,
-                        cur_h as u32,
-                        cur_w as u32,
-                        1,
-                        2,
-                        2,
-                    )?;
-                }
-                stream.synchronize()?;
-                cur_h = nh;
-                cur_w = nw;
-                let us = format!("decoder.up_blocks.{stage}.upsamplers.0.conv");
-                x = self.conv2d(
-                    ops, linear, stream, &up, &us, ch, ch, cur_h, cur_w, cur_h, cur_w, 3, 1, 1,
-                )?;
-            }
-        }
-
-        x = self.groupnorm(
-            ops,
-            stream,
-            &x,
-            "decoder.conv_norm_out",
-            ch,
-            cur_h,
-            cur_w,
-            true,
-        )?;
-        x = self.conv2d(
-            ops,
-            linear,
-            stream,
-            &x,
-            "decoder.conv_out",
-            ch,
-            self.cfg.out_channels,
-            cur_h,
-            cur_w,
-            cur_h,
-            cur_w,
-            3,
-            1,
-            1,
-        )?;
-
-        stream.synchronize()?;
-        let rgb_chw = x.read_f32(self.cfg.out_channels * cur_h * cur_w)?;
-        Ok((rgb_chw, cur_w, cur_h))
+        self.decode_tile_raw_32ch(ops, linear, stream, &unpacked, lh * 2, lw * 2)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1125,7 +953,7 @@ impl Flux2Vae {
         out_ch: usize,
         h: usize,
         w: usize,
-    ) -> Result<GpuBuffer> {
+    ) -> Result<Rc<GpuBuffer>> {
         let mut h_buf = self.groupnorm(
             ops,
             stream,
@@ -1199,7 +1027,6 @@ impl Flux2Vae {
                 (out_ch * h * w) as u64,
             )?;
         }
-        stream.synchronize()?;
         Ok(h_buf)
     }
 
@@ -1214,7 +1041,7 @@ impl Flux2Vae {
         ch: usize,
         h: usize,
         w: usize,
-    ) -> Result<GpuBuffer> {
+    ) -> Result<Rc<GpuBuffer>> {
         let hw = h * w;
         let norm = self.groupnorm(
             ops,
@@ -1228,7 +1055,7 @@ impl Flux2Vae {
         )?;
 
         // Project Q, K, V directly into contiguous `[3 * ch, hw]` F32 for `spatial_attn_f32`.
-        let qkv = GpuBuffer::alloc(3 * ch * hw * 4)?;
+        let qkv = self.scratch.borrow_mut().activation(3 * ch * hw * 4)?;
         let plane_bytes = ch * hw * 4;
         self.conv2d_into(
             ops,
@@ -1282,11 +1109,50 @@ impl Flux2Vae {
             0,
         )?;
 
-        let attn_out = GpuBuffer::alloc(ch * hw * 4)?;
-        unsafe {
-            ops.spatial_attn_f32(stream, qkv.ptr(), attn_out.ptr(), ch as u32, hw as u32)?;
+        drop(norm);
+        let attn_out = self.scratch.borrow_mut().activation(ch * hw * 4)?;
+        if ch % 8 == 0 && hw % 8 == 0 && hw >= 64 {
+            let plane_bytes = (hw * ch * 2).next_multiple_of(256);
+            let rows = hw.min(1024);
+            let score_bytes = (rows * hw * 2).next_multiple_of(256);
+            let (packed, scratch) = self
+                .scratch
+                .borrow_mut()
+                .ensure_col_and_y(3 * plane_bytes, score_bytes + rows * ch * 2)?;
+            let k = packed.offset(plane_bytes);
+            let vt = packed.offset(2 * plane_bytes);
+            let tile_out = scratch.offset(score_bytes);
+            let scale = 1.0 / (ch as f32).sqrt();
+            unsafe {
+                ops.pack_spatial_qkv_bf16(stream, qkv.ptr(), packed, ch as u32, hw as u32)?;
+                for first in (0..hw).step_by(rows) {
+                    let count = rows.min(hw - first);
+                    let q = packed.offset(first * ch * 2);
+                    linear
+                        .cublas()
+                        .gemm_bf16_tn(stream, hw, count, ch, k, q, scratch)?;
+                    ops.softmax_rows_bf16(stream, scratch, count as u32, hw as u32, scale)?;
+                    linear
+                        .cublas()
+                        .gemm_bf16_tn(stream, ch, count, hw, vt, scratch, tile_out)?;
+                    ops.bf16_hwc_to_chw_f32(
+                        stream,
+                        tile_out,
+                        attn_out.ptr(),
+                        ch as u32,
+                        hw as u32,
+                        first as u32,
+                        count as u32,
+                    )?;
+                }
+            }
+        } else {
+            unsafe {
+                ops.spatial_attn_f32(stream, qkv.ptr(), attn_out.ptr(), ch as u32, hw as u32)?;
+            }
         }
 
+        drop(qkv);
         let proj = self.conv2d(
             ops,
             linear,
@@ -1306,7 +1172,6 @@ impl Flux2Vae {
         unsafe {
             ops.add_f32(stream, proj.ptr(), x.ptr(), proj.ptr(), (ch * hw) as u64)?;
         }
-        stream.synchronize()?;
         Ok(proj)
     }
 
@@ -1321,30 +1186,31 @@ impl Flux2Vae {
         h: usize,
         w: usize,
         apply_silu: bool,
-    ) -> Result<GpuBuffer> {
+    ) -> Result<Rc<GpuBuffer>> {
         let weight = self.get_f32_tensor(&format!("{prefix}.weight"), ch)?;
         let bias = self.get_f32_tensor(&format!("{prefix}.bias"), ch)?;
-        let out = GpuBuffer::alloc(ch * h * w * 4)?;
-        unsafe {
-            ops.groupnorm_3d_f32(
-                stream,
-                &GroupNorm3dArgs {
-                    x: x.ptr(),
-                    weight: Some(weight.ptr()),
-                    bias: Some(bias.ptr()),
-                    out: out.ptr(),
-                    c: ch as u32,
-                    t: 1,
-                    h: h as u32,
-                    w: w as u32,
-                    groups: self.cfg.norm_num_groups as u32,
-                    eps: VAE_GN_EPS,
-                    t_isolated: false,
-                    apply_silu,
-                },
-            )?;
+        let out = self.scratch.borrow_mut().activation(ch * h * w * 4)?;
+        let args = GroupNorm3dArgs {
+            x: x.ptr(),
+            weight: Some(weight.ptr()),
+            bias: Some(bias.ptr()),
+            out: out.ptr(),
+            c: ch as u32,
+            t: 1,
+            h: h as u32,
+            w: w as u32,
+            groups: self.cfg.norm_num_groups as u32,
+            eps: VAE_GN_EPS,
+            t_isolated: false,
+            apply_silu,
+        };
+        if h * w >= 4096 {
+            let bytes = KernelOps::spatial_groupnorm_scratch_bytes(&args);
+            let (scratch, _) = self.scratch.borrow_mut().ensure_col_and_y(bytes, 0)?;
+            unsafe { ops.spatial_groupnorm_f32(stream, &args, scratch)? };
+        } else {
+            unsafe { ops.groupnorm_3d_f32(stream, &args)? };
         }
-        stream.synchronize()?;
         Ok(out)
     }
 
@@ -1365,8 +1231,11 @@ impl Flux2Vae {
         k: usize,
         stride: usize,
         pad: usize,
-    ) -> Result<GpuBuffer> {
-        let out = GpuBuffer::alloc(cout * hout * wout * 4)?;
+    ) -> Result<Rc<GpuBuffer>> {
+        let out = self
+            .scratch
+            .borrow_mut()
+            .activation(cout * hout * wout * 4)?;
         self.conv2d_into(
             ops,
             linear,
@@ -1384,7 +1253,6 @@ impl Flux2Vae {
             stride,
             pad,
         )?;
-        stream.synchronize()?;
         Ok(out)
     }
 
@@ -1426,11 +1294,10 @@ impl Flux2Vae {
             };
             let max_chunk_bytes = 64usize << 20;
             let pix_chunk = (max_chunk_bytes / (k_dim.max(cout) * 2)).clamp(1, out_hw);
-            let (col_ptr, y_ptr) = self.scratch.borrow_mut().ensure_col_and_y(
-                pix_chunk * k_dim * 2,
-                pix_chunk * cout * 2,
-                stream,
-            )?;
+            let (col_ptr, y_ptr) = self
+                .scratch
+                .borrow_mut()
+                .ensure_col_and_y(pix_chunk * k_dim * 2, pix_chunk * cout * 2)?;
 
             let mut pix_off = 0usize;
             while pix_off < out_hw {

@@ -15,7 +15,8 @@ use crate::error::{EngineError, Result};
 use crate::media::ImageBuffer;
 use crate::media::codec::resize_image;
 use crate::media::streaming::{
-    GpuBuffer, LoadedLinear, bf16_bytes_to_f32, f32_to_bf16_bytes, load_bf16_vec_checked,
+    DoubleBufferedStaging, GpuBuffer, LoadedLinear, StagingSlot, bf16_bytes_to_f32,
+    estimate_staged_bytes, f32_to_bf16_bytes, load_bf16_vec_checked,
 };
 
 #[derive(Clone, Copy, serde::Deserialize)]
@@ -169,20 +170,36 @@ pub(super) fn encode_image_vit_with_normalization(
     // Reusable block scratch buffers.
     let norm_buf = GpuBuffer::alloc(num_patches * d * 2)?;
     let qkv_buf = GpuBuffer::alloc(num_patches * 3 * d * 2)?;
-    let q_buf = GpuBuffer::alloc(num_patches * d * 2)?;
-    let k_buf = GpuBuffer::alloc(num_patches * d * 2)?;
-    let v_buf = GpuBuffer::alloc(num_patches * d * 2)?;
-    let attn_out = GpuBuffer::alloc(num_patches * d * 2)?;
+    let attention_dim = if head_dim == 72 {
+        cfg.num_heads * 128
+    } else {
+        d
+    };
+    let q_buf = GpuBuffer::alloc(num_patches * attention_dim * 2)?;
+    let k_buf = GpuBuffer::alloc(num_patches * attention_dim * 2)?;
+    let v_buf = GpuBuffer::alloc(num_patches * attention_dim * 2)?;
+    let attn_out = GpuBuffer::alloc(num_patches * attention_dim * 2)?;
     let proj_out = GpuBuffer::alloc(num_patches * d * 2)?;
     let mlp_mid = GpuBuffer::alloc(num_patches * cfg.intermediate_size * 2)?;
 
+    let blocks = (0..cfg.depth)
+        .map(|layer| VisionBlockKeys::new(&format!("{prefix}blocks.{layer}")))
+        .collect::<Vec<_>>();
+    let slot_bytes = blocks
+        .iter()
+        .map(|block| estimate_staged_bytes(weights, &block.linears, &block.norms))
+        .max()
+        .unwrap_or(0);
+    let mut staging = DoubleBufferedStaging::new(slot_bytes)?;
     let mut deepstack_bf16 = Vec::new();
-    for layer_idx in 0..cfg.depth {
-        run_vit_block(
+    for (layer_idx, keys) in blocks.iter().enumerate() {
+        let slot = layer_idx & 1;
+        let block = keys.stage(staging.begin_pack(slot)?, weights, d, cfg.intermediate_size)?;
+        staging.commit_copy(slot)?;
+        staging.begin_compute(slot, stream)?;
+        let computed = run_vit_block(
             cfg,
-            weights,
-            prefix,
-            layer_idx,
+            &block,
             ops,
             linear,
             stream,
@@ -198,7 +215,9 @@ pub(super) fn encode_image_vit_with_normalization(
             &mlp_mid,
             cos_gpu.ptr(),
             sin_gpu.ptr(),
-        )?;
+        );
+        staging.end_compute(slot, stream)?;
+        computed?;
         if let Some(ds_idx) = cfg
             .deepstack_visual_indexes
             .iter()
@@ -242,12 +261,58 @@ pub(super) fn encode_image_vit_with_normalization(
     })
 }
 
+struct VisionBlockKeys {
+    linears: [String; 4],
+    norms: [String; 4],
+}
+
+impl VisionBlockKeys {
+    fn new(prefix: &str) -> Self {
+        Self {
+            linears: ["attn.qkv", "attn.proj", "mlp.linear_fc1", "mlp.linear_fc2"]
+                .map(|name| format!("{prefix}.{name}")),
+            norms: ["norm1.weight", "norm1.bias", "norm2.weight", "norm2.bias"]
+                .map(|name| format!("{prefix}.{name}")),
+        }
+    }
+
+    fn stage(
+        &self,
+        slot: &mut StagingSlot,
+        weights: &WeightIndex,
+        dim: usize,
+        intermediate: usize,
+    ) -> Result<StagedVisionBlock> {
+        let [qkv, proj, fc1, fc2] = &self.linears;
+        let [n1_w, n1_b, n2_w, n2_b] = &self.norms;
+        Ok(StagedVisionBlock {
+            qkv: slot.stage_linear_checked(weights, qkv, 3 * dim, dim)?,
+            proj: slot.stage_linear_checked(weights, proj, dim, dim)?,
+            fc1: slot.stage_linear_checked(weights, fc1, intermediate, dim)?,
+            fc2: slot.stage_linear_checked(weights, fc2, dim, intermediate)?,
+            n1_w: slot.stage_bf16_vec_checked(weights, n1_w, dim)?,
+            n1_b: slot.stage_bf16_vec_checked(weights, n1_b, dim)?,
+            n2_w: slot.stage_bf16_vec_checked(weights, n2_w, dim)?,
+            n2_b: slot.stage_bf16_vec_checked(weights, n2_b, dim)?,
+        })
+    }
+}
+
+struct StagedVisionBlock {
+    qkv: MediaLinearWeight,
+    proj: MediaLinearWeight,
+    fc1: MediaLinearWeight,
+    fc2: MediaLinearWeight,
+    n1_w: DevicePtr,
+    n1_b: DevicePtr,
+    n2_w: DevicePtr,
+    n2_b: DevicePtr,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_vit_block(
     cfg: &Qwen3VlVisionConfig,
-    weights: &WeightIndex,
-    prefix: &str,
-    layer_idx: usize,
+    block: &StagedVisionBlock,
     ops: &KernelOps,
     linear: &MediaLinearRunner,
     stream: &Stream,
@@ -264,21 +329,16 @@ fn run_vit_block(
     cos_ptr: DevicePtr,
     sin_ptr: DevicePtr,
 ) -> Result<()> {
-    let blk = format!("{prefix}blocks.{layer_idx}");
     let d = cfg.hidden_size;
     let head_dim = d / cfg.num_heads;
-
-    let (n1_w, n1_b) = load_norm_pair(weights, &format!("{blk}.norm1"), d)?;
-    let qkv_w = LoadedLinear::load_checked(weights, &format!("{blk}.attn.qkv"), 3 * d, d)?;
-    let proj_w = LoadedLinear::load_checked(weights, &format!("{blk}.attn.proj"), d, d)?;
 
     unsafe {
         ops.layernorm_bf16(
             stream,
             &LayerNormArgs {
                 x: hidden.ptr(),
-                weight: Some(n1_w.ptr()),
-                bias: Some(n1_b.ptr()),
+                weight: Some(block.n1_w),
+                bias: Some(block.n1_b),
                 out: norm_buf.ptr(),
                 rows: num_patches as u32,
                 dim: d as u32,
@@ -288,62 +348,74 @@ fn run_vit_block(
         linear.forward(
             ops,
             stream,
-            &qkv_w.weight,
+            &block.qkv,
             norm_buf.ptr(),
             qkv_buf.ptr(),
             num_patches,
             &[],
         )?;
-        // Split interleaved `[num_patches, 3 * d]` into Q, K, V `[num_patches, d]` directly on GPU.
-        ops.split_qkv_rows_bf16(
-            stream,
-            qkv_buf.ptr(),
-            q_buf.ptr(),
-            k_buf.ptr(),
-            v_buf.ptr(),
-            num_patches as u32,
-            d as u32,
-        )?;
-    }
+        let attention = if head_dim == 72 {
+            ops.vision_attention_d72_bf16(
+                stream,
+                qkv_buf.ptr(),
+                [q_buf.ptr(), k_buf.ptr(), v_buf.ptr(), attn_out.ptr()],
+                cos_ptr,
+                sin_ptr,
+                norm_buf.ptr(),
+                num_patches as u32,
+                cfg.num_heads as u32,
+            )?;
+            norm_buf.ptr()
+        } else {
+            ops.split_qkv_rows_bf16(
+                stream,
+                qkv_buf.ptr(),
+                q_buf.ptr(),
+                k_buf.ptr(),
+                v_buf.ptr(),
+                num_patches as u32,
+                d as u32,
+            )?;
 
-    let rope_args_q = RopeTableArgs {
-        x: q_buf.ptr(),
-        cos_table: cos_ptr,
-        sin_table: sin_ptr,
-        tokens: num_patches as u32,
-        heads: cfg.num_heads as u32,
-        head_dim: head_dim as u32,
-        rot_half: (head_dim / 2) as u32,
-        interleaved: false,
-    };
-    let rope_args_k = RopeTableArgs {
-        x: k_buf.ptr(),
-        ..rope_args_q
-    };
-    unsafe {
-        ops.rope_table_bf16(stream, &rope_args_q)?;
-        ops.rope_table_bf16(stream, &rope_args_k)?;
-        ops.dense_sdpa_bf16(
-            stream,
-            &DenseSdpaArgs {
-                q: q_buf.ptr(),
-                k: k_buf.ptr(),
-                v: v_buf.ptr(),
-                out: attn_out.ptr(),
-                q_len: num_patches as u32,
-                kv_len: num_patches as u32,
-                q_heads: cfg.num_heads as u32,
-                kv_heads: cfg.num_heads as u32,
+            let rope_args_q = RopeTableArgs {
+                x: q_buf.ptr(),
+                cos_table: cos_ptr,
+                sin_table: sin_ptr,
+                tokens: num_patches as u32,
+                heads: cfg.num_heads as u32,
                 head_dim: head_dim as u32,
-                scale: 1.0 / (head_dim as f32).sqrt(),
-                mask: AttentionMaskMode::Bidirectional,
-            },
-        )?;
+                rot_half: (head_dim / 2) as u32,
+                interleaved: false,
+            };
+            let rope_args_k = RopeTableArgs {
+                x: k_buf.ptr(),
+                ..rope_args_q
+            };
+            ops.rope_table_bf16(stream, &rope_args_q)?;
+            ops.rope_table_bf16(stream, &rope_args_k)?;
+            ops.dense_sdpa_bf16(
+                stream,
+                &DenseSdpaArgs {
+                    q: q_buf.ptr(),
+                    k: k_buf.ptr(),
+                    v: v_buf.ptr(),
+                    out: attn_out.ptr(),
+                    q_len: num_patches as u32,
+                    kv_len: num_patches as u32,
+                    q_heads: cfg.num_heads as u32,
+                    kv_heads: cfg.num_heads as u32,
+                    head_dim: head_dim as u32,
+                    scale: 1.0 / (head_dim as f32).sqrt(),
+                    mask: AttentionMaskMode::Bidirectional,
+                },
+            )?;
+            attn_out.ptr()
+        };
         linear.forward(
             ops,
             stream,
-            &proj_w.weight,
-            attn_out.ptr(),
+            &block.proj,
+            attention,
             proj_out.ptr(),
             num_patches,
             &[],
@@ -356,26 +428,13 @@ fn run_vit_block(
         )?;
     }
 
-    let (n2_w, n2_b) = load_norm_pair(weights, &format!("{blk}.norm2"), d)?;
-    let fc1_w = LoadedLinear::load_checked(
-        weights,
-        &format!("{blk}.mlp.linear_fc1"),
-        cfg.intermediate_size,
-        d,
-    )?;
-    let fc2_w = LoadedLinear::load_checked(
-        weights,
-        &format!("{blk}.mlp.linear_fc2"),
-        d,
-        cfg.intermediate_size,
-    )?;
     unsafe {
         ops.layernorm_bf16(
             stream,
             &LayerNormArgs {
                 x: hidden.ptr(),
-                weight: Some(n2_w.ptr()),
-                bias: Some(n2_b.ptr()),
+                weight: Some(block.n2_w),
+                bias: Some(block.n2_b),
                 out: norm_buf.ptr(),
                 rows: num_patches as u32,
                 dim: d as u32,
@@ -385,7 +444,7 @@ fn run_vit_block(
         linear.forward(
             ops,
             stream,
-            &fc1_w.weight,
+            &block.fc1,
             norm_buf.ptr(),
             mlp_mid.ptr(),
             num_patches,
@@ -399,7 +458,7 @@ fn run_vit_block(
         linear.forward(
             ops,
             stream,
-            &fc2_w.weight,
+            &block.fc2,
             mlp_mid.ptr(),
             proj_out.ptr(),
             num_patches,
@@ -412,7 +471,6 @@ fn run_vit_block(
             (num_patches * d) as u32,
         )?;
     }
-    stream.synchronize()?;
     Ok(())
 }
 

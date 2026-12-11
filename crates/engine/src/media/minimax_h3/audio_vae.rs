@@ -19,6 +19,7 @@ use crate::error::{EngineError, Result};
 use crate::media::AudioBuffer;
 use crate::media::streaming::GpuBuffer;
 
+const STEREO_CHANNELS: usize = 2;
 const UPSAMPLE_RATES: [usize; 7] = [5, 5, 2, 2, 2, 2, 2];
 const UPSAMPLE_KERNELS: [usize; 7] = [9, 9, 4, 4, 4, 4, 4];
 const RESBLOCK_KERNELS: [usize; 3] = [3, 7, 11];
@@ -70,13 +71,11 @@ impl MiniMaxH3AudioVae {
         right_tc: &[f32],
         steps: usize,
     ) -> Result<AudioBuffer> {
-        let left = self.decode_channel(ops, stream, left_tc, steps)?;
-        let right = self.decode_channel(ops, stream, right_tc, steps)?;
-        let len = left.len().min(right.len());
-        let mut samples = Vec::with_capacity(len * 2);
-        for i in 0..len {
-            samples.push(left[i]);
-            samples.push(right[i]);
+        let planar = self.decode_batch(ops, stream, [left_tc, right_tc], steps)?;
+        let (left, right) = planar.split_at(planar.len() / STEREO_CHANNELS);
+        let mut samples = Vec::with_capacity(planar.len());
+        for (&l, &r) in left.iter().zip(right) {
+            samples.extend_from_slice(&[l, r]);
         }
         Ok(AudioBuffer {
             sample_rate: self.cfg.sample_rate,
@@ -85,23 +84,28 @@ impl MiniMaxH3AudioVae {
         })
     }
 
-    fn decode_channel(
+    fn decode_batch(
         &self,
         ops: &KernelOps,
         stream: &Stream,
-        latents_tc: &[f32],
+        latents_tc: [&[f32]; STEREO_CHANNELS],
         steps: usize,
     ) -> Result<Vec<f32>> {
         let c_lat = self.cfg.latent_channels;
-        let mut x_cl = vec![0f32; c_lat * steps];
-        for t in 0..steps {
-            for c in 0..c_lat {
-                x_cl[c * steps + t] =
-                    latents_tc[t * c_lat + c] * self.cfg.latents_std[c] + self.cfg.latents_mean[c];
+        let mut planar = vec![0f32; STEREO_CHANNELS * c_lat * steps];
+        for (input, output) in latents_tc
+            .into_iter()
+            .zip(planar.chunks_exact_mut(c_lat * steps))
+        {
+            for t in 0..steps {
+                for c in 0..c_lat {
+                    output[c * steps + t] =
+                        input[t * c_lat + c] * self.cfg.latents_std[c] + self.cfg.latents_mean[c];
+                }
             }
         }
 
-        let mut x = GpuBuffer::from_f32(&x_cl)?;
+        let mut x = GpuBuffer::from_f32(&planar)?;
         let mut ch = c_lat;
         let mut len = steps;
         let mut retired = Vec::new();
@@ -155,7 +159,7 @@ impl MiniMaxH3AudioVae {
             len = new_len;
 
             // Average across the 3 parallel residual blocks entirely on GPU.
-            let elems = ch * len;
+            let elems = STEREO_CHANNELS * ch * len;
             let sum_gpu = GpuBuffer::alloc(elems * 4)?;
             unsafe {
                 sum_gpu.ptr().zero_async(elems * 4, stream)?;
@@ -202,7 +206,7 @@ impl MiniMaxH3AudioVae {
         retired.push(post);
         stream.synchronize()?;
         retired.clear();
-        out.read_f32(len)
+        out.read_f32(STEREO_CHANNELS * len)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -217,7 +221,7 @@ impl MiniMaxH3AudioVae {
         k: usize,
         retired: &mut Vec<GpuBuffer>,
     ) -> Result<GpuBuffer> {
-        let elems = ch * len;
+        let elems = STEREO_CHANNELS * ch * len;
         let cur = GpuBuffer::alloc(elems * 4)?;
         unsafe {
             cur.ptr()
@@ -260,10 +264,10 @@ impl MiniMaxH3AudioVae {
         let b = self.get_f32(&format!("{prefix}.act.beta"), ch)?;
         let up_f = self.get_optional_f32(&format!("{prefix}.upsample.filter"), 12)?;
         let dn_f = self.get_optional_f32(&format!("{prefix}.downsample.lowpass.filter"), 12)?;
-        let out = GpuBuffer::alloc(ch * len * 4)?;
+        let out = GpuBuffer::alloc(STEREO_CHANNELS * ch * len * 4)?;
         unsafe {
             if let (Some(uf), Some(df)) = (&up_f, &dn_f) {
-                let needed = ch * len * 2 * 4;
+                let needed = STEREO_CHANNELS * ch * len * 2 * 4;
                 let mut scratch_ref = self.up_scratch.borrow_mut();
                 if scratch_ref.as_ref().is_none_or(|buf| buf.bytes() < needed) {
                     if scratch_ref.is_some() {
@@ -272,7 +276,7 @@ impl MiniMaxH3AudioVae {
                     *scratch_ref = Some(GpuBuffer::alloc(needed)?);
                 }
                 let scratch_ptr = scratch_ref.as_ref().unwrap().ptr();
-                ops.antialias_snake_beta_f32(
+                ops.antialias_snake_beta_batch_f32(
                     stream,
                     x.ptr(),
                     uf.ptr(),
@@ -283,9 +287,10 @@ impl MiniMaxH3AudioVae {
                     out.ptr(),
                     ch as u32,
                     len as u32,
+                    STEREO_CHANNELS as u32,
                 )?;
             } else {
-                ops.snake_beta_f32(
+                ops.snake_beta_batch_f32(
                     stream,
                     x.ptr(),
                     a.ptr(),
@@ -293,6 +298,7 @@ impl MiniMaxH3AudioVae {
                     out.ptr(),
                     ch as u32,
                     len as u32,
+                    STEREO_CHANNELS as u32,
                 )?;
             }
         }
@@ -324,9 +330,9 @@ impl MiniMaxH3AudioVae {
         let w = self.get_f32(&format!("{prefix}.weight"), expected_w)?;
         let b = self.get_optional_f32(&format!("{prefix}.bias"), cout)?;
         let lout = (lin + 2 * pad - dilation * (k - 1) - 1) / stride + 1;
-        let out = GpuBuffer::alloc(cout * lout * 4)?;
+        let out = GpuBuffer::alloc(STEREO_CHANNELS * cout * lout * 4)?;
         unsafe {
-            ops.conv1d_f32(
+            ops.conv1d_batch_f32(
                 stream,
                 &Conv1dArgs {
                     x: x.ptr(),
@@ -342,6 +348,7 @@ impl MiniMaxH3AudioVae {
                     pad: pad as u32,
                     dilation: dilation as u32,
                 },
+                STEREO_CHANNELS as u32,
             )?;
         }
         Ok(out)
@@ -371,9 +378,9 @@ impl MiniMaxH3AudioVae {
             })?;
         let w = self.get_f32(&format!("{prefix}.weight"), expected_w)?;
         let b = self.get_optional_f32(&format!("{prefix}.bias"), cout)?;
-        let out = GpuBuffer::alloc(cout * lout * 4)?;
+        let out = GpuBuffer::alloc(STEREO_CHANNELS * cout * lout * 4)?;
         unsafe {
-            ops.conv_transpose1d_f32(
+            ops.conv_transpose1d_batch_f32(
                 stream,
                 &Conv1dArgs {
                     x: x.ptr(),
@@ -389,6 +396,7 @@ impl MiniMaxH3AudioVae {
                     pad: pad as u32,
                     dilation: 1,
                 },
+                STEREO_CHANNELS as u32,
             )?;
         }
         Ok(out)
