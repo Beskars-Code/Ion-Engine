@@ -1,5 +1,37 @@
 # Benchmarks
 
+## Head-to-head against llama.cpp on RTX 5080 (2026-12-11, `3a7d4a3`)
+
+RTX 5080 16 GB (driver 621.01), i7-14700KF, 64 GB RAM, Windows 11 with desktop applications open. Ion serves `ion-v1` (NVFP4 dense weights, 2 to 3-bit GPTQ experts, 15.1 GB without the embedding table) with DFlash2 at seven draft tokens. `llama.cpp b13171` (Windows CUDA 13.5) serves the Unsloth dynamic GGUFs `UD-IQ2_S` (14.0 GB), `UD-Q3_K_XL` (19.4 GB, the publisher's pick for a 16 GB card) and `UD-Q4_K_M` (23.7 GB). Both run `/v1/chat/completions` with streaming, driven by the same script.
+
+The prompt set is six prompts with thinking off: an LRU cache class, an explanation of TCP congestion control, a 600-word story, a four-sentence answer, a refactor of a 1,856-token module and a ten-point summary of an 8,653-token document. Each engine gets one warm-up request, two greedy passes and two sampled passes (temperature 0.7, top_p 0.8, top_k 20). Decode speed pools tokens across the six prompts and the better pass is shown. First-token times come from the first pass. llama.cpp runs its fastest of 35 tested configurations per pack: MTP draft at depth 4 for `UD-IQ2_S`, MTP draft at depth 3 with `--cpu-moe --moe-cache-mib 9500` for the other two.
+
+| Measure | Ion | llama.cpp `UD-IQ2_S` | llama.cpp `UD-Q3_K_XL` | llama.cpp `UD-Q4_K_M` |
+| --- | ---: | ---: | ---: | ---: |
+| Decode, greedy, 32K context | 476.5 tok/s | 166.2 | 111.1 | 86.2 |
+| Decode, sampled, 32K context | 457.0 tok/s | 153.0 | 113.4 | 87.4 |
+| Decode, greedy, 131K context | 484.4 tok/s | 106.9 | 77.4 | not run |
+| Decode, greedy, 512K context | 487.9 tok/s | not run | not run | not run |
+| First token, short prompts (median of 4) | 49 ms | 178 ms | 500 ms | 586 ms |
+| First token, 8,653-token document | 1.47 s | 3.37 s | 14.38 s | 16.34 s |
+| 12,061-token needle, full answer | 2.08 s | 6.39 s | 11.42 s | not run |
+| 48,061-token needle, full answer | 7.80 s | 22.19 s | 41.84 s | not run |
+| 96,061-token needle, full answer | 15.41 s | 43.87 s | 98.85 s | not run |
+| HumanEval, 164 body-only tasks | 144 | 138 | 139 | 137 |
+| GSM8K holdout, 48 rows, thinking on | 45 | 46 | 45 | not run |
+| Panel, 16 items, thinking on | 14 | 14 | 14 | not run |
+| Generation time for those 64 answers | 15.4 s | 54.9 s | 90.7 s | not run |
+
+Notes:
+
+- The quality sets are small. A gap of 5 to 7 tasks out of 164 is one to two standard errors, so these rows show no loss against the GGUF packs rather than a gain. Token-level fidelity against the original model was not compared across engines.
+- At a 512K context the engine plans 14.63 GiB of VRAM. With 1.6 GB held by desktop applications the total passed 16 GB, Windows moved GPU memory to system RAM and decode fell to 70 to 79 tok/s. With 0.8 GB held by the desktop the same run read 487.9 tok/s. The 131K context plans 13.93 GiB and was unaffected.
+- The command on the model page (`-ot per_layer_token_embd=CPU`) disables llama.cpp's automatic fitting. With the 19.4 GB pack on this card that gave 10 tok/s, so it was not used. llama.cpp's DFlash drafter was slower than its MTP head at every depth tried.
+- The long-prompt rows for `UD-Q3_K_XL` use `-c 131072` with automatic fitting (12K and 48K rows) and with `--cpu-moe --moe-cache-mib 8000` (96K row).
+- An earlier session measured a different 2-bit pack (ISTA-DASLab GSQ-RCO IQ2_S on `b13104`) at 210 tok/s pooled greedy on another prompt set; see the older comparison below. It was not rerun.
+
+Raw outputs, commands and the chart are under `Z:/llm-compare/` (`RESULTS.md`, `runs/`, `chart/`).
+
 ## Overnight 2026-12-11
 
 RTX 5080, batch one for Qwen4-35B-A3B. TTFT is time to first token. Each pair uses the baseline and settings of the cited run. Media wall times, model-kernel times, and complete live requests use different timing windows.
