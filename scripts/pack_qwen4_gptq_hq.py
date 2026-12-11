@@ -168,6 +168,39 @@ def write_checkpoint(source, destination, tapes, splits):
         stage.rename(destination)
 
 
+def prepare_layers(args, source, capture, evidence, tapes, scores, pending):
+    teacher = Teacher(args.teacher, evidence)
+    with (TemporaryDirectory(dir=evidence) as temp,
+          closing(Encoder(build_encoder(Path(temp)))) as encoder,
+          closing(teacher.prefetch(pending)) as staged,
+          ThreadPoolExecutor(max_workers=args.threads) as pool):
+        for layer, files in staged:
+            if args.pause_file and args.pause_file.is_file():
+                print(f"Paused before layer {layer}", flush=True)
+                return False
+            words = load_layer(files)
+            fit = capture.layer(layer, encoder)
+            stride = max(1, (capture.tokens + 8191) // 8192)
+            pooled = gram(fit[0][::stride], np.sqrt(fit[2][::stride]))
+            pooled /= pooled.trace() / HIDDEN
+            worker = partial(prepare_expert, banks=source.layer(layer), words=words, fit=fit, pooled=pooled, encoder=encoder)
+            with TemporaryDirectory(dir=evidence) as staging:
+                partial_tape = Path(staging) / tapes[layer].name
+                partial_scores = Path(staging) / scores[layer].name
+                ranking = np.empty((EXPERTS, 2, CHUNKS), dtype=np.float64)
+                with partial_tape.open("xb") as tape:
+                    for expert, (benefit, upgrades) in enumerate(pool.map(worker, range(EXPERTS))):
+                        ranking[expert] = benefit
+                        for upgrade in upgrades:
+                            tape.write(upgrade)
+                np.save(partial_scores, ranking)
+                partial_tape.replace(tapes[layer])
+                partial_scores.replace(scores[layer])
+            del worker, words
+            print(f"Prepared layer {layer}", flush=True)
+    return True
+
+
 def repack(args):
     source = Checkpoint(args.source.resolve())
     destination, evidence = args.destination.resolve(), args.evidence.resolve()
@@ -177,37 +210,35 @@ def repack(args):
         raise ValueError("Choose an evidence directory outside both checkpoints")
     evidence.mkdir(parents=True, exist_ok=True)
     capture = Capture(args.fit)
+    inputs = [[str(path.resolve()), path.stat().st_size, path.stat().st_mtime_ns] for path in (source.path, capture.path)]
+    state = evidence / "pack-inputs.json"
+    if state.is_file() and json.loads(state.read_bytes()) != inputs:
+        raise ValueError("Calibration inputs differ from the staged W3 weights")
+    state.write_text(json.dumps(inputs, indent=2) + "\n", encoding="utf-8")
     original = np.stack([source.layer(layer).splits for layer in range(LAYERS)])
-    scores = np.empty((LAYERS, EXPERTS, 2, CHUNKS), dtype=np.float64)
-    teacher = Teacher(args.teacher, evidence)
-    with (TemporaryDirectory(dir=evidence) as temp,
-          closing(Encoder(build_encoder(Path(temp)))) as encoder,
-          closing(teacher.prefetch(list(range(LAYERS)))) as staged,
-          ThreadPoolExecutor(max_workers=args.threads) as pool):
-        tapes = [Path(temp) / f"layer-{layer}.bin" for layer in range(LAYERS)]
-        for layer, files in staged:
-            words = load_layer(files)
-            fit = capture.layer(layer, encoder)
-            stride = max(1, (capture.tokens + 8191) // 8192)
-            pooled = gram(fit[0][::stride], np.sqrt(fit[2][::stride]))
-            pooled /= pooled.trace() / HIDDEN
-            worker = partial(prepare_expert, banks=source.layer(layer), words=words, fit=fit, pooled=pooled, encoder=encoder)
-            with tapes[layer].open("xb") as tape:
-                for expert, (benefit, upgrades) in enumerate(pool.map(worker, range(EXPERTS))):
-                    scores[layer, expert] = benefit
-                    for upgrade in upgrades:
-                        tape.write(upgrade)
-            del worker, words
-            print(f"Prepared layer {layer}", flush=True)
-        splits = original.copy()
-        splits[:, :, :2] = allocate(scores, original[:, :, :2], args.extra_mib * (1 << 20) // CHUNK_WEIGHT_BYTES)
-        promoted = (splits - original).sum(axis=1)
-        chunk = np.arange(CHUNKS)
-        selected = (chunk >= original[:, :, :2, None]) & (chunk < splits[:, :, :2, None])
+    tapes = [evidence / f"layer-{layer}.bin" for layer in range(LAYERS)]
+    score_files = [evidence / f"layer-{layer}.npy" for layer in range(LAYERS)]
+    pending = [layer for layer, (tape, scores) in enumerate(zip(tapes, score_files, strict=True))
+               if not tape.is_file() or not scores.is_file()
+               or tape.stat().st_size != int((CHUNKS - original[layer, :, :2]).sum()) * W3_CHUNK_BYTES]
+    if pending and not prepare_layers(args, source, capture, evidence, tapes, score_files, pending):
+        return
+    if args.pause_file and args.pause_file.is_file():
+        print("Paused before checkpoint assembly", flush=True)
+        return
+    scores = np.stack([np.load(path) for path in score_files])
+    splits = original.copy()
+    splits[:, :, :2] = allocate(scores, original[:, :, :2], args.extra_mib * (1 << 20) // CHUNK_WEIGHT_BYTES)
+    promoted = (splits - original).sum(axis=1)
+    chunk = np.arange(CHUNKS)
+    selected = (chunk >= original[:, :, :2, None]) & (chunk < splits[:, :, :2, None])
+    if not args.prepare_only:
         write_checkpoint(source, destination, tapes, splits)
-        (evidence / "allocation.json").write_text(json.dumps({"chunks": promoted.tolist(),
-            "estimated_output_error_reduction": float(scores[selected].sum()),
-            "additional_routed_bytes": int(promoted.sum()) * CHUNK_WEIGHT_BYTES}, indent=2) + "\n", encoding="utf-8")
+        for path in (*tapes, *score_files):
+            path.unlink()
+    (evidence / "allocation.json").write_text(json.dumps({"chunks": promoted.tolist(),
+        "estimated_output_error_reduction": float(scores[selected].sum()),
+        "additional_routed_bytes": int(promoted.sum()) * CHUNK_WEIGHT_BYTES}, indent=2) + "\n", encoding="utf-8")
 
 
 def main():
@@ -219,6 +250,8 @@ def main():
     parser.add_argument("evidence", type=Path)
     parser.add_argument("--extra-mib", type=int, default=896)
     parser.add_argument("--threads", type=int, default=12)
+    parser.add_argument("--prepare-only", action="store_true")
+    parser.add_argument("--pause-file", type=Path)
     args = parser.parse_args()
     if args.extra_mib <= 0 or not 1 <= args.threads <= 12:
         parser.error("extra-mib must be positive and threads must be 1 to 12")
