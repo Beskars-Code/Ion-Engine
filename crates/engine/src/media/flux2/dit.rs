@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 use ion_hal::{DevicePtr, Stream};
 use ion_kernels::KernelOps;
@@ -11,11 +12,12 @@ use ion_kernels::ops::{
 use ion_model::{Dtype, Flux2TransformerConfig, WeightIndex};
 
 use crate::error::{EngineError, Result};
+use crate::media::check_cancelled;
 use crate::media::ideogram46::lora::{BlockLora, DiTLora};
 use crate::media::ideogram46::workspace::allocate_workspace;
 use crate::media::streaming::{
     DoubleBufferedStaging, GpuBuffer, LoadedLinear, StagingSlot, estimate_staged_bytes,
-    f32_to_bf16_bytes, load_bf16_vec_checked,
+    f32_to_bf16_bytes, load_bf16_vec_checked, load_resident_blocks,
 };
 
 const MLP_TOKEN_CHUNK: usize = 4096;
@@ -288,22 +290,13 @@ impl Flux2DiT {
         let resident_bytes = global_bytes + all_blocks_bytes + ACT_RESERVE_FULL;
         let fully_fits = free_vram_bytes >= resident_bytes;
 
-        let mut resident_double = Vec::new();
-        let mut resident_single = Vec::new();
-
-        if fully_fits {
-            for i in 0..cfg.num_layers {
-                resident_double.push(load_resident_double_block(&weights, &cfg, i)?);
-            }
-            for i in 0..cfg.num_single_layers {
-                resident_single.push(load_resident_single_block(&weights, &cfg, i)?);
-            }
+        let mut budget = if fully_fits {
+            u64::MAX
         } else {
             check_streamable_transformer(&weights, resident_bytes, free_vram_bytes)?;
             let single_stage_pair = 2 * single_slot_bytes;
             let double_stage_pair = 2 * double_slot_bytes.max(single_slot_bytes);
             const ACT_RESERVE_STREAM: u64 = 2_700_000_000;
-
             let can_pin_all_double = free_vram_bytes
                 > global_bytes + all_double_bytes + single_stage_pair + ACT_RESERVE_STREAM;
             let stage_reserve = if can_pin_all_double {
@@ -311,30 +304,35 @@ impl Flux2DiT {
             } else {
                 double_stage_pair
             };
-            let mut budget =
-                free_vram_bytes.saturating_sub(global_bytes + stage_reserve + ACT_RESERVE_STREAM);
+            free_vram_bytes.saturating_sub(global_bytes + stage_reserve + ACT_RESERVE_STREAM)
+        };
 
-            for (i, &block_bytes) in double_block_bytes.iter().enumerate() {
-                if budget >= block_bytes {
-                    let blk = load_resident_double_block(&weights, &cfg, i)?;
-                    budget -= block_bytes;
-                    resident_double.push(blk);
-                } else {
-                    break;
+        let resident_double =
+            load_resident_blocks(&weights, "transformer_blocks", cfg.num_layers, |i| {
+                let block_bytes = double_block_bytes[i];
+                if budget < block_bytes {
+                    return Ok(None);
                 }
-            }
-            if resident_double.len() == cfg.num_layers {
-                for (i, &block_bytes) in single_block_bytes.iter().enumerate() {
-                    if budget >= block_bytes {
-                        let blk = load_resident_single_block(&weights, &cfg, i)?;
-                        budget -= block_bytes;
-                        resident_single.push(blk);
-                    } else {
-                        break;
+                budget -= block_bytes;
+                load_resident_double_block(&weights, &cfg, i).map(Some)
+            })?;
+        let resident_single = if resident_double.len() == cfg.num_layers {
+            load_resident_blocks(
+                &weights,
+                "single_transformer_blocks",
+                cfg.num_single_layers,
+                |i| {
+                    let block_bytes = single_block_bytes[i];
+                    if budget < block_bytes {
+                        return Ok(None);
                     }
-                }
-            }
-        }
+                    budget -= block_bytes;
+                    load_resident_single_block(&weights, &cfg, i).map(Some)
+                },
+            )?
+        } else {
+            Vec::new()
+        };
 
         let need_stream_double = resident_double.len() < cfg.num_layers;
         let need_stream_single = resident_single.len() < cfg.num_single_layers;
@@ -557,15 +555,14 @@ impl Flux2DiT {
         linear: &MediaLinearRunner,
         stream: &Stream,
         img_latents: DevicePtr,
-        text: DevicePtr,
         timestep: DevicePtr,
         guidance: Option<DevicePtr>,
         ws: &ForwardWorkspace,
-        velocity: DevicePtr,
+        positive: (DevicePtr, DevicePtr),
+        negative: Option<(DevicePtr, DevicePtr)>,
+        cancel: Option<&AtomicBool>,
     ) -> Result<()> {
         let inner = self.cfg.inner_dim();
-        let mod_stride = inner * 2;
-        let target_tokens = ws.target_tokens;
 
         unsafe {
             linear.forward(
@@ -633,6 +630,26 @@ impl Flux2DiT {
             )?;
         }
 
+        self.forward_condition(ops, linear, stream, img_latents, ws, positive)?;
+        if let Some(negative) = negative {
+            check_cancelled(cancel)?;
+            self.forward_condition(ops, linear, stream, img_latents, ws, negative)?;
+        }
+        Ok(())
+    }
+
+    fn forward_condition(
+        &mut self,
+        ops: &KernelOps,
+        linear: &MediaLinearRunner,
+        stream: &Stream,
+        img_latents: DevicePtr,
+        ws: &ForwardWorkspace,
+        (text, velocity): (DevicePtr, DevicePtr),
+    ) -> Result<()> {
+        let inner = self.cfg.inner_dim();
+        let mod_stride = inner * 2;
+        let target_tokens = ws.target_tokens;
         let img_shift1 = ws.mod_img_buf;
         let img_scale1 = ws.mod_img_buf.offset(mod_stride);
         let img_gate1 = ws.mod_img_buf.offset(2 * mod_stride);

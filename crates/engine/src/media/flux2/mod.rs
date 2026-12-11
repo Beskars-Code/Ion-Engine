@@ -210,30 +210,47 @@ impl Flux2KleinPipeline {
                 );
                 let te_paths = self.manifest.component_weight_paths("text_encoder")?;
                 let te = Flux2TextEncoder::open(te_cfg, &tok_path, &te_paths)?;
-                let pos = match pos_opt {
-                    Some(p) => p,
-                    None => {
-                        let p = te.encode(&self.ops, &self.linear, &self.stream, &req.prompt)?;
-                        self.prompt_cache.insert(&req.prompt, p.clone());
-                        p
-                    }
-                };
-                check_cancelled(cancel)?;
-                let neg = if need_neg {
-                    match neg_opt {
-                        Some(n) => Some(n),
-                        None => {
-                            let n = te.encode(&self.ops, &self.linear, &self.stream, neg_str)?;
-                            self.prompt_cache.insert(neg_str, n.clone());
-                            Some(n)
-                        }
-                    }
+                let encoded = if pos_opt.is_none() && need_neg && neg_opt.is_none() {
+                    let (pos, neg) = te.encode_pair(
+                        &self.ops,
+                        &self.linear,
+                        &self.stream,
+                        &req.prompt,
+                        neg_str,
+                        cancel,
+                    )?;
+                    self.prompt_cache.insert(&req.prompt, pos.clone());
+                    self.prompt_cache.insert(neg_str, neg.clone());
+                    (pos, Some(neg))
                 } else {
-                    None
+                    let pos = match pos_opt {
+                        Some(p) => p,
+                        None => {
+                            let p =
+                                te.encode(&self.ops, &self.linear, &self.stream, &req.prompt)?;
+                            self.prompt_cache.insert(&req.prompt, p.clone());
+                            p
+                        }
+                    };
+                    check_cancelled(cancel)?;
+                    let neg = if need_neg {
+                        match neg_opt {
+                            Some(n) => Some(n),
+                            None => {
+                                let n =
+                                    te.encode(&self.ops, &self.linear, &self.stream, neg_str)?;
+                                self.prompt_cache.insert(neg_str, n.clone());
+                                Some(n)
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    (pos, neg)
                 };
                 drop(te);
                 self.ctx.synchronize()?;
-                (pos, neg)
+                encoded
             }
         };
         check_cancelled(cancel)?;
@@ -402,26 +419,15 @@ impl Flux2KleinPipeline {
                 &self.linear,
                 &self.stream,
                 image_gpu.ptr(),
-                text.ptr(),
                 timestep,
                 guidance.as_ref().map(GpuBuffer::ptr),
                 &workspace,
-                velocity_gpu.ptr(),
+                (text.ptr(), velocity_gpu.ptr()),
+                uncond
+                    .as_ref()
+                    .map(|(text, velocity)| (text.ptr(), velocity.ptr())),
+                cancel,
             )?;
-            if let Some((neg_text, neg_velocity)) = &uncond {
-                check_cancelled(cancel)?;
-                dit.forward(
-                    &self.ops,
-                    &self.linear,
-                    &self.stream,
-                    image_gpu.ptr(),
-                    neg_text.ptr(),
-                    timestep,
-                    guidance.as_ref().map(GpuBuffer::ptr),
-                    &workspace,
-                    neg_velocity.ptr(),
-                )?;
-            }
 
             let preview = preview_gpu.as_ref().filter(|_| {
                 step_idx == 0 || (step_idx + 1) % 2 == 0 || step_idx + 1 == schedule.steps()

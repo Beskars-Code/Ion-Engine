@@ -17,7 +17,7 @@ use crate::media::ideogram46::lora::{BlockLora, DiTLora};
 use crate::media::ideogram46::workspace::allocate_workspace;
 use crate::media::streaming::{
     DoubleBufferedStaging, GpuBuffer, LoadedLinear, StagingSlot, bf16_bytes_to_f32,
-    estimate_staged_bytes, f32_to_bf16_bytes, load_bf16_vec_checked,
+    estimate_staged_bytes, f32_to_bf16_bytes, load_bf16_vec_checked, load_resident_blocks,
 };
 
 pub const IMAGE_POSITION_OFFSET: i32 = 65_536;
@@ -188,26 +188,20 @@ impl Ideogram46DiT {
         let resident_bytes = global_bytes + all_blocks_bytes + ACT_RESERVE_FULL;
         let fully_fits = free_vram_bytes >= resident_bytes;
 
-        let mut resident_blocks = Vec::new();
-        if fully_fits {
-            for i in 0..cfg.num_layers {
-                resident_blocks.push(load_resident_block(&weights, &cfg, i)?);
-            }
+        let mut budget = if fully_fits {
+            u64::MAX
         } else {
             check_streamable_transformer(&weights, resident_bytes, free_vram_bytes)?;
-            let stage_pair = 2 * slot_bytes;
-            let mut budget =
-                free_vram_bytes.saturating_sub(global_bytes + stage_pair + ACT_RESERVE_STREAM);
-            for (i, &block_bytes) in block_sizes.iter().enumerate() {
-                if budget >= block_bytes {
-                    let blk = load_resident_block(&weights, &cfg, i)?;
-                    budget -= block_bytes;
-                    resident_blocks.push(blk);
-                } else {
-                    break;
-                }
+            free_vram_bytes.saturating_sub(global_bytes + 2 * slot_bytes + ACT_RESERVE_STREAM)
+        };
+        let resident_blocks = load_resident_blocks(&weights, "layers", cfg.num_layers, |i| {
+            let block_bytes = block_sizes[i];
+            if budget < block_bytes {
+                return Ok(None);
             }
-        }
+            budget -= block_bytes;
+            load_resident_block(&weights, &cfg, i).map(Some)
+        })?;
 
         let staging = if resident_blocks.len() < cfg.num_layers {
             Some(DoubleBufferedStaging::new(slot_bytes as usize)?)

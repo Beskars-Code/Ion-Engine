@@ -56,8 +56,12 @@ pub fn load_image_file(path: &Path) -> Result<ImageBuffer> {
 }
 
 pub fn encode_png_bytes(img: &ImageBuffer) -> Result<Vec<u8>> {
-    let rgba = RgbaImage::from_raw(img.width, img.height, img.rgba.clone())
-        .ok_or_else(|| EngineError::InvalidMediaRequest("invalid RGBA buffer dimensions".into()))?;
+    let rgba = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(
+        img.width,
+        img.height,
+        img.rgba.as_slice(),
+    )
+    .ok_or_else(|| EngineError::InvalidMediaRequest("invalid RGBA buffer dimensions".into()))?;
     let mut buf = Cursor::new(Vec::new());
     rgba.write_to(&mut buf, ImageFormat::Png)
         .map_err(|e| EngineError::InvalidMediaRequest(format!("PNG encode failed: {e}")))?;

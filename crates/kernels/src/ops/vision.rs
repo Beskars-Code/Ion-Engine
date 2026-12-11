@@ -780,10 +780,9 @@ impl KernelOps {
             (&raw mut pix_offset).cast::<c_void>(),
             (&raw mut pix_count).cast::<c_void>(),
         ];
-        let total = (pix_count as u64) * (cin as u64) * (k as u64) * (k as u64);
         let cfg = LaunchConfig {
-            grid: [total.div_ceil(BLOCK_1D as u64) as u32, 1, 1],
-            block: [BLOCK_1D, 1, 1],
+            grid: [pix_count.div_ceil(32), (cin * k * k).div_ceil(32), 1],
+            block: [32, 8, 1],
             shared_mem_bytes: 0,
         };
         unsafe { func.launch(stream, cfg, &mut params)? };
@@ -816,10 +815,9 @@ impl KernelOps {
             (&raw mut pix_offset).cast::<c_void>(),
             (&raw mut pix_count).cast::<c_void>(),
         ];
-        let total = (pix_count as u64) * (cout as u64);
         let cfg = LaunchConfig {
-            grid: [total.div_ceil(BLOCK_1D as u64) as u32, 1, 1],
-            block: [BLOCK_1D, 1, 1],
+            grid: [pix_count.div_ceil(32), cout.div_ceil(32), 1],
+            block: [32, 8, 1],
             shared_mem_bytes: 0,
         };
         unsafe { func.launch(stream, cfg, &mut params)? };

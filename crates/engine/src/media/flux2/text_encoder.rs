@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 use ion_hal::Stream;
 use ion_kernels::KernelOps;
@@ -7,7 +8,8 @@ use ion_kernels::linear::MediaLinearRunner;
 use ion_model::{Qwen3VlTextConfig, Tokenizer, WeightIndex};
 
 use crate::error::{EngineError, Result};
-use crate::media::qwen3::{Qwen3Text, user_turn};
+use crate::media::check_cancelled;
+use crate::media::qwen3::{Qwen3Text, TextSequence, user_turn};
 use crate::media::qwen3_vl::mrope::build_mrope_tables;
 
 pub const FLUX2_MAX_SEQ_LEN: usize = 512;
@@ -97,18 +99,58 @@ impl Flux2TextEncoder {
         stream: &Stream,
         prompt: &str,
     ) -> Result<Flux2PromptEmbeds> {
-        let mut formatted = user_turn(prompt, true);
-        formatted.push_str("<think>\n\n</think>\n\n");
-        let mut ids = self.tokenizer.encode(&formatted);
-        if ids.is_empty() {
-            ids.push(self.pad_token_id);
-        }
-        let real_len = ids.len().min(FLUX2_MAX_SEQ_LEN);
-        ids.truncate(FLUX2_MAX_SEQ_LEN);
-        ids.resize(FLUX2_MAX_SEQ_LEN, self.pad_token_id);
+        let mut embeds = self.encode_prompts(ops, linear, stream, &[prompt], None)?;
+        Ok(embeds.pop().expect("one prompt was encoded"))
+    }
 
+    pub(super) fn encode_pair(
+        &self,
+        ops: &KernelOps,
+        linear: &MediaLinearRunner,
+        stream: &Stream,
+        positive: &str,
+        negative: &str,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(Flux2PromptEmbeds, Flux2PromptEmbeds)> {
+        if positive == negative {
+            let mut embeds = self.encode_prompts(ops, linear, stream, &[positive], cancel)?;
+            let embeds = embeds.pop().expect("one prompt was encoded");
+            return Ok((embeds.clone(), embeds));
+        }
+        let mut embeds = self.encode_prompts(ops, linear, stream, &[positive, negative], cancel)?;
+        let negative = embeds.pop().expect("negative prompt was encoded");
+        let positive = embeds.pop().expect("positive prompt was encoded");
+        Ok((positive, negative))
+    }
+
+    fn encode_prompts(
+        &self,
+        ops: &KernelOps,
+        linear: &MediaLinearRunner,
+        stream: &Stream,
+        prompts: &[&str],
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<Flux2PromptEmbeds>> {
         let seq_len = FLUX2_MAX_SEQ_LEN;
         let h_dim = self.cfg.hidden_size;
+        let text = Qwen3Text {
+            cfg: &self.cfg,
+            weights: &self.weights,
+            prefix: "model.",
+        };
+        let mut inputs = Vec::with_capacity(prompts.len());
+        for prompt in prompts {
+            let mut formatted = user_turn(prompt, true);
+            formatted.push_str("<think>\n\n</think>\n\n");
+            let mut ids = self.tokenizer.encode(&formatted);
+            if ids.is_empty() {
+                ids.push(self.pad_token_id);
+            }
+            let attended_tokens = ids.len().min(seq_len);
+            ids.resize(seq_len, self.pad_token_id);
+            inputs.push((text.embed(None, stream, &ids)?, attended_tokens));
+        }
+
         let positions: Vec<_> = (0..seq_len).map(|i| [i as i32; 3]).collect();
         let rope = build_mrope_tables(
             &positions,
@@ -118,46 +160,55 @@ impl Flux2TextEncoder {
             false,
         );
         let layers = FLUX2_TAP_LAYERS[FLUX2_TAP_LAYERS.len() - 1] + 1;
-        let text = Qwen3Text {
-            cfg: &self.cfg,
-            weights: &self.weights,
-            prefix: "model.",
-        };
-        let mut hidden = text.embed(None, stream, &ids)?;
-        let mut taps = Vec::with_capacity(FLUX2_TAP_LAYERS.len());
+        let mut sequences: Vec<_> = inputs
+            .iter_mut()
+            .map(|(hidden, attended_tokens)| TextSequence {
+                hidden,
+                attended_tokens: *attended_tokens,
+            })
+            .collect();
+        let mut outputs: Vec<_> = (0..prompts.len())
+            .map(|_| Vec::with_capacity(FLUX2_TAP_LAYERS.len()))
+            .collect();
         text.run(
             ops,
             linear,
             stream,
-            &mut hidden,
+            &mut sequences,
             seq_len,
-            real_len,
             rope,
             layers,
             text.slot_bytes(1),
-            |idx, hidden| {
+            |idx, sequences| {
+                check_cancelled(cancel)?;
                 if FLUX2_TAP_LAYERS.contains(&idx) {
                     stream.synchronize()?;
-                    taps.push(hidden.read_to_vec(seq_len * h_dim * 2)?);
+                    for (taps, sequence) in outputs.iter_mut().zip(sequences) {
+                        taps.push(sequence.hidden.read_to_vec(seq_len * h_dim * 2)?);
+                    }
                 }
                 Ok(())
             },
         )?;
 
-        let num_taps = taps.len();
-        let row_bytes = h_dim * 2;
-        let mut out_bf16 = Vec::with_capacity(seq_len * num_taps * row_bytes);
-        for tok in 0..seq_len {
-            let start = tok * row_bytes;
-            for tap in &taps {
-                out_bf16.extend_from_slice(&tap[start..start + row_bytes]);
-            }
-        }
-
-        Ok(Flux2PromptEmbeds {
-            hidden_bf16: out_bf16,
-            seq_len,
-            joint_dim: num_taps * h_dim,
-        })
+        Ok(outputs
+            .into_iter()
+            .map(|taps| {
+                let num_taps = taps.len();
+                let row_bytes = h_dim * 2;
+                let mut out_bf16 = Vec::with_capacity(seq_len * num_taps * row_bytes);
+                for tok in 0..seq_len {
+                    let start = tok * row_bytes;
+                    for tap in &taps {
+                        out_bf16.extend_from_slice(&tap[start..start + row_bytes]);
+                    }
+                }
+                Flux2PromptEmbeds {
+                    hidden_bf16: out_bf16,
+                    seq_len,
+                    joint_dim: num_taps * h_dim,
+                }
+            })
+            .collect())
     }
 }

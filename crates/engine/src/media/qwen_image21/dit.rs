@@ -13,7 +13,7 @@ use ion_model::{Dtype, LoraAdapter, LoraTargetMapping, QwenImage21Config, Weight
 use crate::error::{EngineError, Result};
 use crate::media::streaming::{
     DoubleBufferedStaging, GpuBuffer, LoadedLinear, StagingSlot, WeightSink, bf16_bytes_to_f32,
-    estimate_staged_bytes, f32_to_bf16_bytes, load_bf16_vec_checked,
+    estimate_staged_bytes, f32_to_bf16_bytes, load_bf16_vec_checked, load_resident_blocks,
 };
 
 pub struct PrefixKvCache {
@@ -418,11 +418,12 @@ impl QwenImage21DiT {
                 lora.as_ref(),
             )?))
         } else {
-            let mut vec = Vec::with_capacity(cfg.num_layers);
-            for i in 0..cfg.num_layers {
-                vec.push(DiTBlock::load(&weights, &cfg, i)?);
-            }
-            BlockStore::Resident(vec)
+            BlockStore::Resident(load_resident_blocks(
+                &weights,
+                "transformer_blocks",
+                cfg.num_layers,
+                |i| DiTBlock::load(&weights, &cfg, i).map(Some),
+            )?)
         };
 
         Ok(Self {

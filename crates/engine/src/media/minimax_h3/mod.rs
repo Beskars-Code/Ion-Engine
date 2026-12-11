@@ -63,6 +63,7 @@ pub struct MiniMaxH3Pipeline {
     linear: MediaLinearRunner,
     prompt_cache: PromptCache,
     cached_dit: Option<(DitCacheKey, MiniMaxH3DiT)>,
+    video_vae: Option<MiniMaxH3VideoVae>,
     progress: VramProgress,
 }
 
@@ -79,6 +80,7 @@ impl MiniMaxH3Pipeline {
             linear,
             prompt_cache: PromptCache::new(8),
             cached_dit: None,
+            video_vae: None,
             progress: VramProgress::default(),
         };
         pipe.progress.sample(&pipe.ctx);
@@ -268,7 +270,13 @@ impl MiniMaxH3Pipeline {
         let lt = (req.frames as usize + timing.leading_frames).div_ceil(VIT_PATCH_T);
         let ph = lh / dit_cfg.patch_size[1];
         let pw = lw / dit_cfg.patch_size[2];
-        let vvae_weights = self.manifest.component_weight_paths("video_vae")?;
+        let vvae = match self.video_vae.take() {
+            Some(vae) => vae,
+            None => MiniMaxH3VideoVae::open(
+                vvae_cfg,
+                &self.manifest.component_weight_paths("video_vae")?,
+            )?,
+        };
 
         let mut keyframes = Vec::new();
         if req.first_frame.is_some() || req.last_frame.is_some() {
@@ -282,7 +290,6 @@ impl MiniMaxH3Pipeline {
                 "Keyframe VAE",
                 None,
             );
-            let vvae = MiniMaxH3VideoVae::open(vvae_cfg.clone(), &vvae_weights)?;
             if let Some(first) = &req.first_frame {
                 check_cancelled(cancel)?;
                 let aligned = resize_image(first, req.width, req.height)?;
@@ -303,8 +310,6 @@ impl MiniMaxH3Pipeline {
                     patches_f32: patchify_2x2(&lat, video_channels, lh, lw),
                 });
             }
-            drop(vvae);
-            self.ctx.synchronize()?;
         }
 
         check_cancelled(cancel)?;
@@ -391,7 +396,7 @@ impl MiniMaxH3Pipeline {
             &keyframes,
             audio_steps,
         )?;
-        let make_conditioning = |cond: &crate::media::qwen3_vl::Qwen3VlOutput| {
+        let mut make_conditioning = |cond: &crate::media::qwen3_vl::Qwen3VlOutput| {
             dit.conditioning(
                 &self.ops,
                 &self.linear,
@@ -565,7 +570,6 @@ impl MiniMaxH3Pipeline {
         );
         let latents_thwc = unpatchify_2x2(&vid_patches, lt, lh, lw, video_channels);
         let free_vram = self.ctx.memory_info().map(|(f, _)| f as u64).unwrap_or(0);
-        let vvae = MiniMaxH3VideoVae::open(vvae_cfg, &vvae_weights)?;
         let mut frames = vvae.decode_clip(
             &self.ops,
             &self.linear,
@@ -584,8 +588,8 @@ impl MiniMaxH3Pipeline {
             )));
         }
         frames.truncate(req.frames as usize);
-        drop(vvae);
-        self.ctx.synchronize()?;
+        vvae.release_decoder();
+        self.video_vae = Some(vvae);
 
         check_cancelled(cancel)?;
         let audio = if let Some(mut aud_latents) = aud_latents {

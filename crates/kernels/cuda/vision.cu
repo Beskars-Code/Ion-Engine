@@ -615,30 +615,41 @@ extern "C" __global__ void ion_im2col_2d_f32_to_bf16(
     uint32_t pix_offset,
     uint32_t pix_count
 ) {
+    __shared__ __nv_bfloat16 tile[32][33];
     uint32_t kk = k * k;
     uint32_t k_dim = cin * kk;
-    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    uint64_t total = static_cast<uint64_t>(pix_count) * k_dim;
-    if (idx >= total) return;
-
-    uint32_t local_p = static_cast<uint32_t>(idx / k_dim);
-    uint32_t col_k = static_cast<uint32_t>(idx % k_dim);
+    uint32_t pixel_base = blockIdx.x * 32;
+    uint32_t column_base = blockIdx.y * 32;
+    uint32_t local_p = pixel_base + threadIdx.x;
     uint32_t global_p = pix_offset + local_p;
-    uint32_t oy = global_p / wout;
-    uint32_t ox = global_p % wout;
+    int y = static_cast<int>((global_p / wout) * stride) - static_cast<int>(pad);
+    int x0 = static_cast<int>((global_p % wout) * stride) - static_cast<int>(pad);
 
-    uint32_t ic = col_k / kk;
-    uint32_t rem = col_k % kk;
-    uint32_t dh = rem / k;
-    uint32_t dw = rem % k;
-
-    int ih = static_cast<int>(oy * stride + dh) - static_cast<int>(pad);
-    int iw = static_cast<int>(ox * stride + dw) - static_cast<int>(pad);
-    float val = 0.0f;
-    if (ih >= 0 && ih < static_cast<int>(hin) && iw >= 0 && iw < static_cast<int>(win)) {
-        val = x[(static_cast<uint64_t>(ic) * hin + ih) * win + iw];
+    for (uint32_t off = 0; off < 32; off += 8) {
+        uint32_t row = threadIdx.y + off;
+        uint32_t col_k = column_base + row;
+        if (local_p < pix_count && col_k < k_dim) {
+            uint32_t ic = col_k / kk;
+            uint32_t rem = col_k % kk;
+            int ih = y + static_cast<int>(rem / k);
+            int iw = x0 + static_cast<int>(rem % k);
+            float value = 0.0f;
+            if (ih >= 0 && ih < static_cast<int>(hin) && iw >= 0 && iw < static_cast<int>(win)) {
+                value = x[(static_cast<uint64_t>(ic) * hin + ih) * win + iw];
+            }
+            tile[row][threadIdx.x] = __float2bfloat16(value);
+        }
     }
-    col[idx] = __float2bfloat16(val);
+    __syncthreads();
+
+    uint32_t col_k = column_base + threadIdx.x;
+    for (uint32_t off = 0; off < 32; off += 8) {
+        uint32_t row = threadIdx.y + off;
+        uint32_t pixel = pixel_base + row;
+        if (pixel < pix_count && col_k < k_dim) {
+            col[static_cast<uint64_t>(pixel) * k_dim + col_k] = tile[threadIdx.x][row];
+        }
+    }
 }
 
 extern "C" __global__ void ion_bf16_hwc_to_chw_f32(
@@ -649,14 +660,29 @@ extern "C" __global__ void ion_bf16_hwc_to_chw_f32(
     uint32_t pix_offset,
     uint32_t pix_count
 ) {
-    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    uint64_t total = static_cast<uint64_t>(pix_count) * cout;
-    if (idx >= total) return;
+    __shared__ __nv_bfloat16 tile[32][33];
+    uint32_t pixel_base = blockIdx.x * 32;
+    uint32_t channel_base = blockIdx.y * 32;
+    uint32_t channel = channel_base + threadIdx.x;
 
-    uint32_t local_p = static_cast<uint32_t>(idx / cout);
-    uint32_t oc = static_cast<uint32_t>(idx % cout);
-    uint64_t dst_idx = static_cast<uint64_t>(oc) * total_hw + (pix_offset + local_p);
-    dst[dst_idx] = __bfloat162float(src[idx]);
+    for (uint32_t off = 0; off < 32; off += 8) {
+        uint32_t row = threadIdx.y + off;
+        uint32_t pixel = pixel_base + row;
+        if (pixel < pix_count && channel < cout) {
+            tile[row][threadIdx.x] = src[static_cast<uint64_t>(pixel) * cout + channel];
+        }
+    }
+    __syncthreads();
+
+    uint32_t pixel = pixel_base + threadIdx.x;
+    for (uint32_t off = 0; off < 32; off += 8) {
+        uint32_t row = threadIdx.y + off;
+        uint32_t out_channel = channel_base + row;
+        if (pixel < pix_count && out_channel < cout) {
+            uint64_t out_idx = static_cast<uint64_t>(out_channel) * total_hw + pix_offset + pixel;
+            dst[out_idx] = __bfloat162float(tile[threadIdx.x][row]);
+        }
+    }
 }
 
 extern "C" __global__ void ion_pack_spatial_qkv_bf16(

@@ -346,6 +346,11 @@ impl MiniMaxH3VideoVae {
         Ok(all_frames)
     }
 
+    pub(super) fn release_decoder(&self) {
+        self.decoder_heads.borrow_mut().take();
+        self.resident_blocks.borrow_mut().clear();
+    }
+
     fn load_vit_heads(
         &self,
         ops: &KernelOps,
@@ -396,23 +401,21 @@ impl MiniMaxH3VideoVae {
 
     fn estimate_vit_block_bytes(&self, layer_idx: usize) -> usize {
         let p = format!("decoder.transformer_blocks.{layer_idx}");
-        let linears = vec![
-            format!("{p}.attn.to_qkv"),
-            format!("{p}.attn.to_out"),
-            format!("{p}.ff.w1"),
-            format!("{p}.ff.w2"),
-        ];
         let extras = vec![
             format!("{p}.norm1.weight"),
             format!("{p}.scale1"),
             format!("{p}.norm2.weight"),
             format!("{p}.scale2"),
         ];
-        estimate_staged_bytes(&self.weights, &linears, &extras)
+        estimate_staged_bytes(&self.weights, &decoder_projections(&p), &extras)
     }
 
     fn stage_vit_block(&self, slot: &mut StagingSlot, layer_idx: usize) -> Result<StagedVitBlock> {
         let p = format!("decoder.transformer_blocks.{layer_idx}");
+        let names = decoder_projections(&p);
+        #[cfg(windows)]
+        crate::media::streaming::prefetch_linear_weights(&self.weights, &names);
+        let [qkv, out, w1, w2] = names;
         let n1 = slot.stage_bytes(&load_fp16_as_bf16_bytes_checked(
             &self.weights,
             &format!("{p}.norm1.weight"),
@@ -423,18 +426,8 @@ impl MiniMaxH3VideoVae {
             &format!("{p}.scale1"),
             VIT_DIM,
         )?)?;
-        let qkv_w = slot.stage_linear_checked(
-            &self.weights,
-            &format!("{p}.attn.to_qkv"),
-            3 * VIT_DIM,
-            VIT_DIM,
-        )?;
-        let out_w = slot.stage_linear_checked(
-            &self.weights,
-            &format!("{p}.attn.to_out"),
-            VIT_DIM,
-            VIT_DIM,
-        )?;
+        let qkv_w = slot.stage_linear_checked(&self.weights, &qkv, 3 * VIT_DIM, VIT_DIM)?;
+        let out_w = slot.stage_linear_checked(&self.weights, &out, VIT_DIM, VIT_DIM)?;
         let n2 = slot.stage_bytes(&load_fp16_as_bf16_bytes_checked(
             &self.weights,
             &format!("{p}.norm2.weight"),
@@ -445,14 +438,8 @@ impl MiniMaxH3VideoVae {
             &format!("{p}.scale2"),
             VIT_DIM,
         )?)?;
-        let w1 = slot.stage_linear_checked(
-            &self.weights,
-            &format!("{p}.ff.w1"),
-            2 * VIT_FFN_DIM,
-            VIT_DIM,
-        )?;
-        let w2 =
-            slot.stage_linear_checked(&self.weights, &format!("{p}.ff.w2"), VIT_DIM, VIT_FFN_DIM)?;
+        let w1 = slot.stage_linear_checked(&self.weights, &w1, 2 * VIT_FFN_DIM, VIT_DIM)?;
+        let w2 = slot.stage_linear_checked(&self.weights, &w2, VIT_DIM, VIT_FFN_DIM)?;
         Ok(StagedVitBlock {
             n1,
             s1,
@@ -1178,6 +1165,10 @@ fn dispatch_vit_decoder_block(
         )?;
     }
     Ok(())
+}
+
+fn decoder_projections(prefix: &str) -> [String; 4] {
+    ["attn.to_qkv", "attn.to_out", "ff.w1", "ff.w2"].map(|name| format!("{prefix}.{name}"))
 }
 
 fn convert_linear_to_bf16(

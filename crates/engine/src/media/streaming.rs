@@ -219,6 +219,75 @@ impl Drop for DoubleBufferedStaging {
     }
 }
 
+pub(super) fn load_resident_blocks<T>(
+    weights: &WeightIndex,
+    prefix: &str,
+    count: usize,
+    mut load: impl FnMut(usize) -> Result<Option<T>>,
+) -> Result<Vec<T>> {
+    with_weight_read_ahead(weights, prefix, |read_ahead| {
+        let mut blocks = Vec::with_capacity(count);
+        for layer in 0..count {
+            if layer + 1 < count {
+                read_ahead(layer + 1);
+            }
+            let Some(block) = load(layer)? else {
+                break;
+            };
+            blocks.push(block);
+        }
+        Ok(blocks)
+    })
+}
+
+pub(super) fn with_weight_read_ahead<T>(
+    weights: &WeightIndex,
+    prefix: &str,
+    load: impl FnOnce(&dyn Fn(usize)) -> Result<T>,
+) -> Result<T> {
+    #[cfg(windows)]
+    {
+        std::thread::scope(|scope| {
+            let (next, pending) = std::sync::mpsc::sync_channel::<usize>(1);
+            let _worker = std::thread::Builder::new().spawn_scoped(scope, move || {
+                for layer in pending {
+                    prefetch_weight_group(weights, &format!("{prefix}.{layer}."));
+                }
+            });
+            load(&|layer| {
+                let _ = next.try_send(layer);
+            })
+        })
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = (weights, prefix);
+        load(&|_| {})
+    }
+}
+
+#[cfg(windows)]
+fn prefetch_weight_group(weights: &WeightIndex, prefix: &str) {
+    let rows: Vec<_> = weights
+        .iter()
+        .filter(|(name, info)| name.starts_with(prefix) && info.bytes() >= 64 << 10)
+        .filter_map(|(name, _)| weights.tensor(name).map(|(_, bytes)| bytes))
+        .collect();
+    ion_hal::prefetch_readonly_rows(&rows);
+}
+
+#[cfg(windows)]
+pub(super) fn prefetch_linear_weights(weights: &WeightIndex, prefixes: &[String]) {
+    let rows: Vec<_> = prefixes
+        .iter()
+        .flat_map(|prefix| ["weight", "weight_scale"].map(|name| format!("{prefix}.{name}")))
+        .filter_map(|name| weights.tensor(&name).map(|(_, bytes)| bytes))
+        .filter(|bytes| bytes.len() >= 64 << 10)
+        .collect();
+    ion_hal::prefetch_readonly_rows(&rows);
+}
+
 pub fn estimate_staged_bytes(
     weights: &WeightIndex,
     linear_prefixes: &[String],

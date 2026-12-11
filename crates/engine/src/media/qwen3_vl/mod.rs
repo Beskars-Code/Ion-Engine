@@ -11,7 +11,7 @@ use ion_model::{Qwen3VlConfig, Tokenizer, WeightIndex};
 
 use crate::error::{EngineError, Result};
 use crate::media::ImageBuffer;
-use crate::media::qwen3::{Qwen3Text, user_turn};
+use crate::media::qwen3::{Qwen3Text, TextSequence, user_turn};
 use crate::media::streaming::GpuBuffer;
 
 use self::mrope::{build_mrope_tables, build_qwen3vl_positions};
@@ -276,13 +276,16 @@ impl Qwen3VlEncoder {
             ops,
             linear,
             stream,
-            &mut hidden,
-            seq_len,
+            &mut [TextSequence {
+                hidden: &mut hidden,
+                attended_tokens: seq_len,
+            }],
             seq_len,
             self.rope(&positions),
             self.effective_layers,
             text.slot_bytes(self.effective_layers),
-            |idx, hidden| {
+            |idx, sequences| {
+                let hidden = &mut *sequences[0].hidden;
                 if idx < self.cfg.vision_config.deepstack_visual_indexes.len()
                     && !image_positions.is_empty()
                 {
@@ -371,13 +374,16 @@ impl Qwen3VlEncoder {
             ops,
             linear,
             stream,
-            &mut hidden,
-            seq_len,
+            &mut [TextSequence {
+                hidden: &mut hidden,
+                attended_tokens: seq_len,
+            }],
             seq_len,
             self.rope(&positions),
             layers,
             text.slot_bytes(layers),
-            |idx, hidden| {
+            |idx, sequences| {
+                let hidden = &mut *sequences[0].hidden;
                 if tap_layers.contains(&idx) {
                     stream.synchronize()?;
                     captured.insert(idx, hidden.read_to_vec(seq_len * h_dim * 2)?);

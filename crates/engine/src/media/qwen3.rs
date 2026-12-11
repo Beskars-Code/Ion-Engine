@@ -7,7 +7,7 @@ use ion_model::{Dtype, QuantScheme, Qwen3VlTextConfig, WeightIndex, tensor_quant
 use crate::error::{EngineError, Result};
 use crate::media::streaming::{
     DoubleBufferedStaging, GpuBuffer, StagingSlot, estimate_staged_bytes, f32_to_bf16_bytes,
-    fp16_bytes_to_f32,
+    fp16_bytes_to_f32, with_weight_read_ahead,
 };
 
 pub(super) fn user_turn(prompt: &str, assistant_header: bool) -> String {
@@ -18,10 +18,28 @@ pub(super) fn user_turn(prompt: &str, assistant_header: bool) -> String {
     text
 }
 
+fn text_layer_projections(prefix: &str) -> [String; 7] {
+    [
+        "self_attn.q_proj",
+        "self_attn.k_proj",
+        "self_attn.v_proj",
+        "self_attn.o_proj",
+        "mlp.gate_proj",
+        "mlp.up_proj",
+        "mlp.down_proj",
+    ]
+    .map(|name| format!("{prefix}.{name}"))
+}
+
 pub(super) struct Qwen3Text<'a> {
     pub cfg: &'a Qwen3VlTextConfig,
     pub weights: &'a WeightIndex,
     pub prefix: &'a str,
+}
+
+pub(super) struct TextSequence<'a> {
+    pub hidden: &'a mut GpuBuffer,
+    pub attended_tokens: usize,
 }
 
 impl Qwen3Text<'_> {
@@ -191,22 +209,13 @@ impl Qwen3Text<'_> {
 
     fn estimate_layer_bytes(&self, idx: usize) -> usize {
         let p = format!("{}layers.{idx}", self.prefix);
-        let linears = vec![
-            format!("{p}.self_attn.q_proj"),
-            format!("{p}.self_attn.k_proj"),
-            format!("{p}.self_attn.v_proj"),
-            format!("{p}.self_attn.o_proj"),
-            format!("{p}.mlp.gate_proj"),
-            format!("{p}.mlp.up_proj"),
-            format!("{p}.mlp.down_proj"),
-        ];
         let extras = vec![
             format!("{p}.input_layernorm.weight"),
             format!("{p}.self_attn.q_norm.weight"),
             format!("{p}.self_attn.k_norm.weight"),
             format!("{p}.post_attention_layernorm.weight"),
         ];
-        estimate_staged_bytes(self.weights, &linears, &extras)
+        estimate_staged_bytes(self.weights, &text_layer_projections(&p), &extras)
     }
 
     fn stage_layer(&self, slot: &mut StagingSlot, idx: usize) -> Result<StagedLayer> {
@@ -234,21 +243,30 @@ impl Qwen3Text<'_> {
             &format!("{p}.self_attn.k_norm.weight"),
             c.head_dim,
         )?;
-        let mut projection = |name, output, input| {
-            slot.stage_linear_checked(self.weights, &format!("{p}.{name}"), output, input)
-        };
+        let names = text_layer_projections(&p);
+        let [
+            q_proj,
+            k_proj,
+            v_proj,
+            o_proj,
+            gate_proj,
+            up_proj,
+            down_proj,
+        ] = names;
+        let mut projection =
+            |name, output, input| slot.stage_linear_checked(self.weights, name, output, input);
         Ok(StagedLayer {
             in_norm,
             post_norm,
             q_norm,
             k_norm,
-            q_proj: projection("self_attn.q_proj", q, c.hidden_size)?,
-            k_proj: projection("self_attn.k_proj", kv, c.hidden_size)?,
-            v_proj: projection("self_attn.v_proj", kv, c.hidden_size)?,
-            o_proj: projection("self_attn.o_proj", c.hidden_size, q)?,
-            gate_proj: projection("mlp.gate_proj", c.intermediate_size, c.hidden_size)?,
-            up_proj: projection("mlp.up_proj", c.intermediate_size, c.hidden_size)?,
-            down_proj: projection("mlp.down_proj", c.hidden_size, c.intermediate_size)?,
+            q_proj: projection(&q_proj, q, c.hidden_size)?,
+            k_proj: projection(&k_proj, kv, c.hidden_size)?,
+            v_proj: projection(&v_proj, kv, c.hidden_size)?,
+            o_proj: projection(&o_proj, c.hidden_size, q)?,
+            gate_proj: projection(&gate_proj, c.intermediate_size, c.hidden_size)?,
+            up_proj: projection(&up_proj, c.intermediate_size, c.hidden_size)?,
+            down_proj: projection(&down_proj, c.hidden_size, c.intermediate_size)?,
         })
     }
 
@@ -258,13 +276,12 @@ impl Qwen3Text<'_> {
         ops: &KernelOps,
         linear: &MediaLinearRunner,
         stream: &Stream,
-        hidden: &mut GpuBuffer,
+        sequences: &mut [TextSequence<'_>],
         seq_len: usize,
-        real_len: usize,
         rope: (Vec<f32>, Vec<f32>),
         layers: usize,
         slot_bytes: usize,
-        mut after_layer: impl FnMut(usize, &mut GpuBuffer) -> Result<()>,
+        mut after_layer: impl FnMut(usize, &mut [TextSequence<'_>]) -> Result<()>,
     ) -> Result<GpuBuffer> {
         let c = self.cfg;
         let q_dim = c.num_attention_heads * c.head_dim;
@@ -284,39 +301,53 @@ impl Qwen3Text<'_> {
         }
 
         let mut staging = DoubleBufferedStaging::new(slot_bytes)?;
-        let mut current = self.stage_layer(staging.begin_pack(0)?, 0)?;
-        staging.commit_copy(0)?;
-        for idx in 0..layers {
-            let slot = idx & 1;
-            staging.begin_compute(slot, stream)?;
-            self.dispatch_text_layer(
-                ops,
-                linear,
-                stream,
-                &current,
-                seq_len,
-                real_len,
-                hidden,
-                &norm_buf,
-                &q_buf,
-                &k_buf,
-                &v_buf,
-                &attn_buf,
-                &proj_buf,
-                &gate_buf,
-                &up_buf,
-                cos_gpu.ptr(),
-                sin_gpu.ptr(),
-            )?;
-            staging.end_compute(slot, stream)?;
-            if idx + 1 < layers {
-                let next_slot = slot ^ 1;
-                current = self.stage_layer(staging.begin_pack(next_slot)?, idx + 1)?;
-                staging.commit_copy(next_slot)?;
-            }
-            after_layer(idx, hidden)?;
-        }
-        staging.finish(stream)?;
+        with_weight_read_ahead(
+            self.weights,
+            &format!("{}layers", self.prefix),
+            |read_ahead| {
+                if layers > 1 {
+                    read_ahead(1);
+                }
+                let mut current = self.stage_layer(staging.begin_pack(0)?, 0)?;
+                staging.commit_copy(0)?;
+                for idx in 0..layers {
+                    let slot = idx & 1;
+                    staging.begin_compute(slot, stream)?;
+                    for sequence in sequences.iter() {
+                        self.dispatch_text_layer(
+                            ops,
+                            linear,
+                            stream,
+                            &current,
+                            seq_len,
+                            sequence.attended_tokens,
+                            sequence.hidden,
+                            &norm_buf,
+                            &q_buf,
+                            &k_buf,
+                            &v_buf,
+                            &attn_buf,
+                            &proj_buf,
+                            &gate_buf,
+                            &up_buf,
+                            cos_gpu.ptr(),
+                            sin_gpu.ptr(),
+                        )?;
+                    }
+                    staging.end_compute(slot, stream)?;
+                    if idx + 1 < layers {
+                        if idx + 2 < layers {
+                            read_ahead(idx + 2);
+                        }
+                        let next_slot = slot ^ 1;
+                        current = self.stage_layer(staging.begin_pack(next_slot)?, idx + 1)?;
+                        staging.commit_copy(next_slot)?;
+                    }
+                    after_layer(idx, sequences)?;
+                }
+                staging.finish(stream)
+            },
+        )?;
         Ok(norm_buf)
     }
 

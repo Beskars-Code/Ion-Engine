@@ -1,4 +1,6 @@
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use ion_hal::{Context, DevicePtr, Stream};
 use ion_kernels::KernelOps;
@@ -13,13 +15,14 @@ use super::ClipTiming;
 use crate::error::{EngineError, Result};
 use crate::media::streaming::{
     DoubleBufferedStaging, GpuBuffer, LoadedLinear, StagingSlot, estimate_staged_bytes,
-    f32_to_bf16_bytes, load_bf16_vec_checked, tensor_to_bf16_bytes,
+    f32_to_bf16_bytes, load_bf16_vec_checked, load_resident_blocks, tensor_to_bf16_bytes,
 };
 
 const ROPE_PAIRS: usize = 48;
 const HEADROOM_ALL_RESIDENT: u64 = 2_000_000_000;
 const HEADROOM_WITH_STAGING: u64 = 3_000_000_000;
 const MLP_TOKEN_CHUNK: usize = 4096;
+const REFINED_TEXT_ENTRY_BYTES: usize = 4 << 20;
 
 pub struct KeyframeCond {
     pub frame_index: usize,
@@ -27,11 +30,16 @@ pub struct KeyframeCond {
 }
 
 pub(super) struct H3Conditioning {
-    text: GpuBuffer,
+    text: Rc<GpuBuffer>,
     txt_len: usize,
     cos: GpuBuffer,
     sin: GpuBuffer,
     tags: GpuBuffer,
+}
+
+struct RefinedText {
+    input: Vec<u8>,
+    output: Rc<GpuBuffer>,
 }
 
 pub(super) struct H3Workspace {
@@ -143,6 +151,7 @@ pub struct MiniMaxH3DiT {
     audio_out: Option<LoadedLinear>,
     resident_blocks: Vec<ResidentH3Block>,
     tail_staging: Option<DoubleBufferedStaging>,
+    refined_text: VecDeque<RefinedText>,
 }
 
 impl MiniMaxH3DiT {
@@ -254,20 +263,14 @@ impl MiniMaxH3DiT {
                 HEADROOM_WITH_STAGING
             };
 
-        let mut resident_blocks = Vec::new();
-        for (layer_idx, &est) in block_estimates.iter().enumerate() {
-            let free = ctx.memory_info().map(|(f, _)| f as u64).unwrap_or(0);
-            if free < target_headroom.saturating_add(est as u64) {
-                break;
-            }
-            resident_blocks.push(load_resident_dit_block(
-                &cfg,
-                &weights,
-                prefix,
-                lora.as_ref(),
-                layer_idx,
-            )?);
-        }
+        let resident_blocks =
+            load_resident_blocks(&weights, &format!("{prefix}blocks"), cfg.num_layers, |i| {
+                let free = ctx.memory_info().map(|(f, _)| f as u64).unwrap_or(0);
+                if free < target_headroom.saturating_add(block_estimates[i] as u64) {
+                    return Ok(None);
+                }
+                load_resident_dit_block(&cfg, &weights, prefix, lora.as_ref(), i).map(Some)
+            })?;
 
         let tail_staging = if resident_blocks.len() < cfg.num_layers {
             let max_tail = block_estimates[resident_blocks.len()..]
@@ -295,6 +298,7 @@ impl MiniMaxH3DiT {
             audio_out,
             resident_blocks,
             tail_staging,
+            refined_text: VecDeque::with_capacity(2),
         })
     }
 
@@ -303,20 +307,14 @@ impl MiniMaxH3DiT {
     }
 
     fn refine_text(
-        &self,
+        &mut self,
         ops: &KernelOps,
         linear: &MediaLinearRunner,
         stream: &Stream,
         txt_bf16: &[u8],
         txt_len: usize,
-    ) -> Result<GpuBuffer> {
+    ) -> Result<Rc<GpuBuffer>> {
         let h = self.cfg.hidden_size;
-        let cond_proj = LoadedLinear::load_checked(
-            &self.weights,
-            &self.k("condition_proj"),
-            h,
-            self.cfg.text_dim,
-        )?;
         let expected_txt_bytes = txt_len.checked_mul(self.cfg.text_dim * 2).ok_or_else(|| {
             EngineError::InvalidMediaRequest("text conditioning buffer overflow".into())
         })?;
@@ -326,6 +324,22 @@ impl MiniMaxH3DiT {
                 txt_bf16.len()
             )));
         }
+        if let Some(index) = self
+            .refined_text
+            .iter()
+            .position(|entry| entry.input == txt_bf16)
+        {
+            let entry = self.refined_text.remove(index).unwrap();
+            let output = Rc::clone(&entry.output);
+            self.refined_text.push_front(entry);
+            return Ok(output);
+        }
+        let cond_proj = LoadedLinear::load_checked(
+            &self.weights,
+            &self.k("condition_proj"),
+            h,
+            self.cfg.text_dim,
+        )?;
         let x_in = GpuBuffer::from_bytes(txt_bf16)?;
         let hidden = GpuBuffer::alloc(txt_len * h * 2)?;
         unsafe {
@@ -377,12 +391,20 @@ impl MiniMaxH3DiT {
             )?;
         }
         stream.synchronize()?;
-        Ok(out)
+        let output = Rc::new(out);
+        if expected_txt_bytes.saturating_add(output.bytes()) <= REFINED_TEXT_ENTRY_BYTES {
+            self.refined_text.truncate(1);
+            self.refined_text.push_front(RefinedText {
+                input: txt_bf16.to_vec(),
+                output: Rc::clone(&output),
+            });
+        }
+        Ok(output)
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn conditioning(
-        &self,
+        &mut self,
         ops: &KernelOps,
         linear: &MediaLinearRunner,
         stream: &Stream,
