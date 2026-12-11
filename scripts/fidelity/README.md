@@ -32,3 +32,14 @@ cargo run --release -p ion-cli --example bf16_fidelity -- MODEL_DIR target/ora-e
 Use one `--precision` per run. `dense-bf16-activations` and `routed-bf16-activations` select the BF16-input kernels during tree verification, using the original quantized weights. `bf16-hyperconnections` bypasses load-time FP8 quantization of the stored BF16 HyperConnection weights. `fp8-kv` and `bf16-kv` change attention KV storage and the matching attention kernels.
 
 For exact weights, pass each original shard as `--bf16-weights FILE`. `bf16-head` selects `lm_head.weight`. `bf16-dense-weights` replaces all packed text dense projections covered by the selected checkpoint. `bf16-expert-weights` takes the fused gate/up and down tensors for the zero-based, half-open range `--expert-layers START..END`. The evaluator maps the original files into the model at load time.
+
+### Greedy task evaluation
+
+Use one `ion serve` process per pack and the same DFlash2, context and acceptance settings. Run [task_eval.py](task_eval.py) against the local port to collect responses, then grade that file after stopping the GPU process. The existing `ion500-human-eval` directory contains the pinned HumanEval dataset, `run.py`, WASI Python and its vendored runtime. The `ion500-quality-panel` directory contains the GSM8K test set, frozen panel, `chat.py`, and the QuickJS grader with its Node dependencies. Both directories were created under `target/` for [quality-compression.json](../../docs/quality-compression.json).
+
+```sh
+python scripts/fidelity/task_eval.py responses.jsonl --human-dir target/ion500-human-eval --quality-dir target/ion500-quality-panel --port 8116
+python scripts/fidelity/task_eval.py responses.jsonl --human-dir target/ion500-human-eval --quality-dir target/ion500-quality-panel --output scores.json
+```
+
+HumanEval uses body-only answers with reasoning off and a 512-token cap. The panel and GSM8K holdout use the default chat template and a 1,536-token cap. All requests use temperature zero. Python and JavaScript answers execute in deadline-limited WASI and QuickJS subprocesses launched from temporary scratch directories. The guests have no network or host filesystem access.
