@@ -11,7 +11,7 @@ use ion_model::Tokenizer;
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot};
 
-use super::prefix_cache::{snapshot_completed_turns, snapshot_prefill_boundaries};
+use super::prefix_cache::{DiskPrefixCache, snapshot_completed_turns, snapshot_prefill_boundaries};
 use super::stream::{LiveJob, dispatch_emitted_tokens, send_single_event};
 use super::{QueuedJob, ServerStatusSnapshot, StreamEvent};
 use crate::RuntimeArgs;
@@ -37,6 +37,7 @@ pub(super) struct WorkerState {
     pub(super) strategy: Box<dyn DecodeStrategy>,
     scheduler: ContinuousScheduler,
     pub(super) cache: PagedHybridCache,
+    disk_prefix_cache: Option<DiskPrefixCache>,
     pub(super) tokenizer: Arc<Tokenizer>,
     pub(super) eos_tokens: Vec<u32>,
     pub(super) preserve_special_tokens: Arc<[u32]>,
@@ -98,6 +99,11 @@ pub(super) fn init_worker(
     let arch_name = config.architecture.to_owned();
     let layout = config.state_layout();
     let max_context = runtime_args.context.min(config.max_context) as usize;
+    let disk_prefix_cache = DiskPrefixCache::new(&runtime_args, &session, max_context)
+        .unwrap_or_else(|err| {
+            eprintln!("prefix cache       disabled: {err}");
+            None
+        });
     let snapshot_bytes = (layout.recurrent_elements_per_sequence() * 4).max(1);
     let block_bytes = ((layout.kv_elements_per_token() as f64
         * KV_PAGE_TOKENS as f64
@@ -140,6 +146,7 @@ pub(super) fn init_worker(
         strategy,
         scheduler,
         cache,
+        disk_prefix_cache,
         tokenizer,
         eos_tokens,
         preserve_special_tokens: preserve_special_tokens.into(),
@@ -411,6 +418,13 @@ fn execute_scheduled_batch(
                 metrics.request_aborted();
                 state.record_aborted(&job, Outcome::Cancelled, None);
             } else {
+                if let (Some(disk), Some(storage)) = (
+                    &mut state.disk_prefix_cache,
+                    state.strategy.prefix_snapshot_storage(),
+                ) && let Err(err) = disk.save(&state.cache, storage, &job.prompt_tokens)
+                {
+                    eprintln!("prefix cache       save skipped: {err}");
+                }
                 job.finish(state, metrics, io_runtime);
             }
         }
@@ -482,6 +496,13 @@ fn submit_job(
     }
 
     let seq_id = SequenceId(*next_seq_id);
+    if let (Some(disk), Some(storage)) = (
+        &mut state.disk_prefix_cache,
+        state.strategy.prefix_snapshot_storage(),
+    ) && let Err(err) = disk.restore(&mut state.cache, storage, &job.prompt_tokens)
+    {
+        eprintln!("prefix cache       restore skipped: {err}");
+    }
     *next_seq_id += 1;
     let request = GenerationRequest {
         id: seq_id,

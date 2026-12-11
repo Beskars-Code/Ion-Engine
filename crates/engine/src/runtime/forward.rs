@@ -11,6 +11,7 @@ mod moe;
 mod mtp;
 mod ple;
 mod prefill;
+mod prefix_disk;
 mod qsa;
 mod sampling;
 mod spec_sample;

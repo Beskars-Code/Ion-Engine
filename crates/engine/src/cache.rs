@@ -1,5 +1,6 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
+use std::io::{Read, Write};
 
 use crate::error::{EngineError, Result};
 use crate::scheduler::SequenceId;
@@ -23,6 +24,17 @@ pub struct PrefixHit {
     pub tokens: usize,
     pub kv_blocks: Vec<KvBlockId>,
     pub snapshot: StateSnapshotId,
+}
+
+pub trait PrefixSnapshotStorage {
+    fn prefix_snapshot_bytes(&self, pages: usize) -> usize;
+    fn write_prefix_snapshot(&self, hit: &PrefixHit, output: &mut dyn Write) -> Result<()>;
+    fn read_prefix_snapshot(
+        &mut self,
+        hit: &PrefixHit,
+        tokens: &[u32],
+        input: &mut dyn Read,
+    ) -> Result<()>;
 }
 
 pub trait HybridCacheManager {
@@ -130,6 +142,50 @@ impl PagedHybridCache {
     pub fn contains_prefix_snapshot(&self, tokens: &[u32]) -> bool {
         self.length_counts.contains_key(&tokens.len())
             && self.prefix_node(hash_tokens(tokens), tokens).is_some()
+    }
+
+    pub fn lookup_page_aligned_prefix(
+        &self,
+        tokens: &[u32],
+        max_tokens: usize,
+    ) -> Option<PrefixHit> {
+        self.lookup_matching_prefix(tokens, max_tokens, true)
+    }
+
+    pub fn import_prefix(
+        &mut self,
+        tokens: &[u32],
+        read: impl FnOnce(&PrefixHit) -> Result<()>,
+    ) -> Result<()> {
+        if tokens.is_empty()
+            || tokens.len() % KV_PAGE_TOKENS != 0
+            || self.contains_prefix_snapshot(tokens)
+        {
+            return Err(EngineError::InvalidPrefixSnapshot);
+        }
+        let kind = SnapshotKind::Rewind;
+        let snapshot = self.snapshot(kind)?;
+        let result = self
+            .alloc_blocks(tokens.len() / KV_PAGE_TOKENS)
+            .and_then(|kv_blocks| {
+                let hit = PrefixHit {
+                    tokens: tokens.len(),
+                    kv_blocks,
+                    snapshot,
+                };
+                if let Err(error) = read(&hit) {
+                    for block in hit.kv_blocks {
+                        self.decref_block(block);
+                    }
+                    return Err(error);
+                }
+                self.insert_prefix(tokens, hit.kv_blocks, snapshot, kind);
+                Ok(())
+            });
+        if result.is_err() {
+            self.decref_snapshot(snapshot);
+        }
+        result
     }
 
     fn prefix_node(&self, hash: u64, tokens: &[u32]) -> Option<&PrefixNode> {
@@ -261,22 +317,27 @@ impl PagedHybridCache {
             false
         }
     }
-}
-
-impl HybridCacheManager for PagedHybridCache {
-    fn lookup_prefix(&self, tokens: &[u32]) -> Option<PrefixHit> {
+    fn lookup_matching_prefix(
+        &self,
+        tokens: &[u32],
+        max_tokens: usize,
+        page_aligned: bool,
+    ) -> Option<PrefixHit> {
         if tokens.len() <= 1 || self.length_counts.is_empty() {
             return None;
         }
-        let max_prefix = tokens.len() - 1;
+        let max_prefix = max_tokens.min(tokens.len() - 1);
         let mut h = HASH_BASIS;
         let mut best: Option<&PrefixNode> = None;
         for len in 1..=max_prefix {
             h = hash_token(h, tokens[len - 1]);
-            if !self.length_counts.contains_key(&len) {
+            if (page_aligned && len % KV_PAGE_TOKENS != 0) || !self.length_counts.contains_key(&len)
+            {
                 continue;
             }
-            if let Some(node) = self.prefix_node(h, &tokens[..len]) {
+            if let Some(node) = self.prefix_node(h, &tokens[..len])
+                && (!page_aligned || node.kind == SnapshotKind::Rewind)
+            {
                 best = Some(node);
             }
         }
@@ -285,6 +346,34 @@ impl HybridCacheManager for PagedHybridCache {
             kv_blocks: node.kv_blocks.clone(),
             snapshot: node.snapshot,
         })
+    }
+
+    fn insert_prefix(
+        &mut self,
+        tokens: &[u32],
+        kv_blocks: Vec<KvBlockId>,
+        snapshot: StateSnapshotId,
+        kind: SnapshotKind,
+    ) {
+        self.clock += 1;
+        *self.length_counts.entry(tokens.len()).or_insert(0) += 1;
+        let key = (hash_tokens(tokens), tokens.len());
+        self.prefix_tree.entry(key).or_default().push(PrefixNode {
+            tokens: tokens.len(),
+            token_ids: tokens.to_vec(),
+            kv_blocks,
+            snapshot,
+            kind,
+            last_used: self.clock,
+            snapshot_bytes: self.snapshot_bytes,
+            block_bytes: self.block_bytes,
+        });
+    }
+}
+
+impl HybridCacheManager for PagedHybridCache {
+    fn lookup_prefix(&self, tokens: &[u32]) -> Option<PrefixHit> {
+        self.lookup_matching_prefix(tokens, usize::MAX, false)
     }
 
     fn reserve(
@@ -441,19 +530,7 @@ impl HybridCacheManager for PagedHybridCache {
         for &b in &kv_blocks {
             self.blocks[b.0 as usize].refcount += 1;
         }
-        self.clock += 1;
-        *self.length_counts.entry(prefix_tokens.len()).or_insert(0) += 1;
-        let key = (hash, prefix_tokens.len());
-        self.prefix_tree.entry(key).or_default().push(PrefixNode {
-            tokens: prefix_tokens.len(),
-            token_ids: prefix_tokens.to_vec(),
-            kv_blocks,
-            snapshot,
-            kind,
-            last_used: self.clock,
-            snapshot_bytes: self.snapshot_bytes,
-            block_bytes: self.block_bytes,
-        });
+        self.insert_prefix(prefix_tokens, kv_blocks, snapshot, kind);
     }
 
     fn release(&mut self, sequence: SequenceId) {

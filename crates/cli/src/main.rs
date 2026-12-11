@@ -55,6 +55,17 @@ enum Command {
         lazy: bool,
         #[arg(long, default_value = "127.0.0.1:8080")]
         listen: SocketAddr,
+        #[arg(
+            long,
+            help = "Directory for persisted prompt state (default: the platform cache directory under ion/prefix)"
+        )]
+        prefix_cache_dir: Option<PathBuf>,
+        #[arg(
+            long,
+            conflicts_with = "prefix_cache_dir",
+            help = "Keep prompt state in memory only"
+        )]
+        no_prefix_cache: bool,
         #[command(flatten)]
         runtime: RuntimeArgs,
     },
@@ -321,6 +332,8 @@ enum Command {
 #[derive(Args, Clone)]
 #[command(about = "Sizing the planner reserves caches for")]
 struct RuntimeArgs {
+    #[arg(skip)]
+    prefix_cache_dir: Option<PathBuf>,
     #[arg(long, default_value_t = 1, help = "Most sequences decoding at once")]
     max_batch: u32,
     #[arg(
@@ -382,7 +395,9 @@ fn main() -> anyhow::Result<()> {
             active,
             lazy,
             listen,
-            runtime,
+            prefix_cache_dir,
+            no_prefix_cache,
+            mut runtime,
         } => {
             let mut specs = Vec::new();
             if let Some(m) = model {
@@ -392,6 +407,11 @@ fn main() -> anyhow::Result<()> {
                 specs.push(d);
             }
             specs.extend(extra_models);
+            if !no_prefix_cache {
+                runtime.prefix_cache_dir = Some(prefix_cache_dir.unwrap_or_else(|| {
+                    ion_kernels::autotune::AutotuneCache::cache_dir().with_file_name("prefix")
+                }));
+            }
             commands::serve(&specs, active.as_deref(), cli.device, runtime, listen, lazy)
         }
         Command::Image {

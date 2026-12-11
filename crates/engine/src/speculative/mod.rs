@@ -13,7 +13,7 @@ pub use tree::{AcceptancePolicy, DraftTree};
 
 use std::collections::HashMap;
 
-use crate::cache::{KvBlockId, PrefixHit, StateSnapshotId};
+use crate::cache::{KvBlockId, PrefixHit, PrefixSnapshotStorage, StateSnapshotId};
 use crate::decode::{DecodeStrategy, StepOutput};
 use crate::error::{EngineError, Result};
 use crate::plan::ExecutionPlan;
@@ -153,6 +153,14 @@ impl DecodeStrategy for SpeculativeMtpDecode {
 
     fn save_prefix_snapshot(&mut self, id: SequenceId, snapshot: StateSnapshotId) -> Result<()> {
         self.runtime.save_prefix_snapshot(id, snapshot)
+    }
+
+    fn prefix_snapshot_storage(&mut self) -> Option<&mut dyn PrefixSnapshotStorage> {
+        if self.runtime.has_dflash() {
+            self.runtime.prefix_snapshot_storage()
+        } else {
+            None
+        }
     }
 
     fn set_sequence_kv_blocks(&mut self, id: SequenceId, blocks: &[KvBlockId]) -> Result<()> {

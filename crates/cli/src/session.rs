@@ -100,6 +100,13 @@ fn discover_sibling_dflash(spec: &str, config: &ModelConfig) -> Option<String> {
 }
 
 impl Session {
+    pub fn dflash_checkpoint(&self) -> Option<&std::path::Path> {
+        match &self.draft {
+            Some(DraftCheckpoint::DFlash2 { dir, .. }) => Some(dir.root()),
+            _ => None,
+        }
+    }
+
     pub fn open(spec: &str, ordinal: usize, runtime: &RuntimeArgs) -> anyhow::Result<Self> {
         Self::open_inner(spec, ordinal, runtime, false)
     }

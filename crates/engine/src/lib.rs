@@ -11,8 +11,8 @@ mod scheduler;
 pub mod speculative;
 
 pub use cache::{
-    HybridCacheManager, KV_PAGE_TOKENS, KvBlockId, PagedHybridCache, PrefixHit, SnapshotKind,
-    StateSnapshotId,
+    HybridCacheManager, KV_PAGE_TOKENS, KvBlockId, PagedHybridCache, PrefixHit,
+    PrefixSnapshotStorage, SnapshotKind, StateSnapshotId,
 };
 pub use decode::{
     DecodeStrategy, StandardGraphDecode, StepOutput, strategy_for, strategy_for_with_draft,

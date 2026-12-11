@@ -4,7 +4,7 @@ use ion_hal::{
 };
 use ion_model::{ModelConfig, state::HybridLayerState};
 
-use crate::cache::KV_PAGE_TOKENS;
+use crate::cache::{KV_PAGE_TOKENS, KvBlockId};
 use crate::error::{EngineError, Result};
 use crate::plan::{KvPrecision, MAX_SPECULATION_DEPTH, snapshot_slot_count};
 
@@ -432,6 +432,77 @@ impl PagedKvPool {
         self.layers[layer_idx]
             .as_ref()
             .expect("PagedKvPool::layer called on non-QSA layer")
+    }
+
+    fn page_regions(&self) -> impl Iterator<Item = (&Region, Option<&Region>, usize)> {
+        self.layers
+            .iter()
+            .zip(&self.layer_strides)
+            .filter_map(|(layer, strides)| {
+                let layer = layer.as_ref()?;
+                let (kv, scales, index) = (*strides)?;
+                Some([
+                    (
+                        Some(&layer.k_cache),
+                        layer.cold_k_cache.as_ref(),
+                        kv * KV_PAGE_TOKENS,
+                    ),
+                    (
+                        Some(&layer.v_cache),
+                        layer.cold_v_cache.as_ref(),
+                        kv * KV_PAGE_TOKENS,
+                    ),
+                    (
+                        layer.k_scales.as_ref(),
+                        layer.cold_k_scales.as_ref(),
+                        scales * KV_PAGE_TOKENS,
+                    ),
+                    (
+                        layer.v_scales.as_ref(),
+                        layer.cold_v_scales.as_ref(),
+                        scales * KV_PAGE_TOKENS,
+                    ),
+                    (
+                        Some(&layer.idx_k_cache),
+                        None,
+                        index * (KV_PAGE_TOKENS / (layer.compressed_block_size as usize).max(1)),
+                    ),
+                ])
+            })
+            .flatten()
+            .filter_map(|(region, cold, stride)| region.map(|region| (region, cold, stride)))
+    }
+
+    pub fn snapshot_page_bytes(&self) -> usize {
+        self.page_regions().map(|(_, _, stride)| stride).sum()
+    }
+
+    pub fn visit_snapshot_pages(
+        &self,
+        blocks: &[KvBlockId],
+        mut visit: impl FnMut(&Region, usize, usize) -> Result<()>,
+    ) -> Result<()> {
+        if blocks
+            .iter()
+            .any(|block| block.0 as usize >= self.total_blocks)
+        {
+            return Err(EngineError::InvalidPrefixSnapshot);
+        }
+        for (hot, cold, stride) in self.page_regions() {
+            for run in blocks.chunk_by(|a, b| {
+                a.0 + 1 == b.0 && (cold.is_none() || b.0 as usize != self.hot_vram_blocks)
+            }) {
+                let first = run[0].0 as usize;
+                let (region, index) =
+                    if let Some(cold) = cold.filter(|_| first >= self.hot_vram_blocks) {
+                        (cold, first - self.hot_vram_blocks)
+                    } else {
+                        (hot, first)
+                    };
+                visit(region, index * stride, run.len() * stride)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn copy_page_prefix(
@@ -1244,6 +1315,17 @@ impl SequenceState {
 }
 
 impl RecurrentSnapshot {
+    pub fn regions(&self) -> impl Iterator<Item = &Region> {
+        self.layers
+            .iter()
+            .flatten()
+            .flat_map(|layer| [&layer.conv_tail, &layer.rec_state])
+            .chain(self.qsa_idx_tails.iter().flatten())
+            .chain(self.ple_conv_tail.iter())
+            .chain([&self.last_hidden, &self.last_hidden_stream])
+            .chain(self.draft_context.iter())
+    }
+
     pub fn new(config: &ModelConfig, unified: bool, dflash: bool, stream: &Stream) -> Result<Self> {
         let layout = config.state_layout();
         let ple_tail_raw = ple_conv_tail_bytes(config);

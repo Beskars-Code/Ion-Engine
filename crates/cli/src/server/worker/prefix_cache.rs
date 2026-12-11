@@ -5,6 +5,9 @@ use ion_engine::{HybridCacheManager, KV_PAGE_TOKENS, ScheduledBatch, SequenceId,
 use super::engine::WorkerState;
 use super::stream::LiveJob;
 
+mod disk;
+pub(super) use disk::DiskPrefixCache;
+
 pub(super) fn snapshot_completed_turns(
     state: &mut WorkerState,
     live_jobs: &HashMap<SequenceId, LiveJob>,
@@ -42,21 +45,13 @@ pub(super) fn snapshot_prefill_boundaries(
     batch: &ScheduledBatch,
 ) {
     for chunk in &batch.prefill {
-        let end = chunk.tokens.end;
-        if end == 0 || end % KV_PAGE_TOKENS != 0 {
-            continue;
-        }
         let Some(job) = live_jobs.get(&chunk.id) else {
             continue;
         };
-        if job.is_disconnected() || end >= job.prompt_tokens.len() {
-            continue;
-        }
-        let last_page = (job.prompt_tokens.len() - 1) / KV_PAGE_TOKENS * KV_PAGE_TOKENS;
-        let exponent = 10 + 3 * (end.ilog2().saturating_sub(10) / 3);
-        let checkpoint = 1 << exponent;
-        let sparse = chunk.tokens.start < checkpoint && end >= checkpoint;
-        if end != last_page && !sparse {
+        let end = chunk.tokens.end;
+        if job.is_disconnected()
+            || !is_prefill_checkpoint(chunk.tokens.start, end, job.prompt_tokens.len())
+        {
             continue;
         }
         if state
@@ -76,4 +71,14 @@ pub(super) fn snapshot_prefill_boundaries(
                 .register_prefix_snapshot(chunk.id, tokens, snap, SnapshotKind::Rewind);
         }
     }
+}
+
+fn is_prefill_checkpoint(start: usize, end: usize, prompt_len: usize) -> bool {
+    if end == 0 || end % KV_PAGE_TOKENS != 0 || end >= prompt_len {
+        return false;
+    }
+    let last_page = (prompt_len - 1) / KV_PAGE_TOKENS * KV_PAGE_TOKENS;
+    let exponent = 10 + 3 * (end.ilog2().saturating_sub(10) / 3);
+    let checkpoint = 1 << exponent;
+    end == last_page || (start < checkpoint && end >= checkpoint)
 }

@@ -1,5 +1,9 @@
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
+    #[error("invalid prefix snapshot")]
+    InvalidPrefixSnapshot,
+    #[error("prefix snapshot I/O: {0}")]
+    PrefixSnapshotIo(#[from] std::io::Error),
     #[error(transparent)]
     Hal(#[from] ion_hal::HalError),
     #[error(transparent)]
