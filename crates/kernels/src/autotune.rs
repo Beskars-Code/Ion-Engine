@@ -4,21 +4,26 @@ use std::fs;
 use std::path::PathBuf;
 
 use ion_hal::{
-    DeviceProfile, DiscreteVramArena, Event, LaunchConfig, MemoryBackend, Module, Stream,
-    compile_ptx, nvrtc_available,
+    DeviceProfile, DiscreteVramArena, Event, GraphCapture, LaunchConfig, MemoryBackend, Module,
+    Stream, compile_ptx, nvrtc_available,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
 use crate::images;
+use crate::ops::{W3_COMPACT_DOWN, w3_compact_down_launch};
 
 pub const SCHEMA_VERSION: u32 = 1;
+pub(crate) const DEFAULT_W3_DOWN_GRID_Y: u32 = 64;
+const W3_DOWN_GRIDS: [u32; 4] = [DEFAULT_W3_DOWN_GRID_Y, 48, 32, 24];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AutotuneCache {
     pub schema_version: u32,
     pub device: DeviceKey,
     pub entries: Vec<AutotuneEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    w3_compact_down_grid_y: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,6 +120,7 @@ impl AutotuneCache {
             schema_version: SCHEMA_VERSION,
             device: key,
             entries: Vec::new(),
+            w3_compact_down_grid_y: None,
         }
     }
 
@@ -145,6 +151,118 @@ impl AutotuneCache {
         fs::write(&path, json)?;
         Ok(path)
     }
+
+    pub fn w3_compact_down_grid_y(&self) -> u32 {
+        self.w3_compact_down_grid_y
+            .filter(|grid| W3_DOWN_GRIDS.contains(grid))
+            .unwrap_or(DEFAULT_W3_DOWN_GRID_Y)
+    }
+}
+
+pub fn tune_w3_compact_down(stream: &Stream, cache: &mut AutotuneCache) -> Result<bool> {
+    if cache
+        .w3_compact_down_grid_y
+        .is_some_and(|grid| W3_DOWN_GRIDS.contains(&grid))
+    {
+        return Ok(false);
+    }
+    let Some(module) = images::optional_arch_module("w3_fp4")? else {
+        return Ok(false);
+    };
+    let kernel = module.function(W3_COMPACT_DOWN)?;
+    const ROUTES: u32 = 16 * 8;
+    const EXPERT_CASES: [u32; 4] = [16, 24, 32, 64];
+    const EXPERTS: usize = 64;
+    const LAYERS: usize = 8;
+    const BANK_BYTES: usize = 278_528 + 7 * 16_384;
+    const WEIGHTS_BYTES: usize = LAYERS * EXPERTS * BANK_BYTES;
+    let x_bytes = ROUTES as usize * 512;
+    let out_bytes = ROUTES as usize * 2048 * 2;
+    let mut arena = DiscreteVramArena::new(WEIGHTS_BYTES + x_bytes * 2 + out_bytes + 16 * 1024)?;
+    let weights = arena.reserve(WEIGHTS_BYTES, 256)?;
+    let weight_tables = arena.reserve(LAYERS * EXPERTS * size_of::<u64>(), 256)?;
+    let splits = arena.reserve(EXPERTS, 256)?;
+    let bank_scales = arena.reserve(EXPERTS * size_of::<f32>(), 256)?;
+    let x = arena.reserve(x_bytes, 256)?;
+    let x_scales = arena.reserve(x_bytes / 8, 256)?;
+    let row_scales = arena.reserve(ROUTES as usize * size_of::<f32>(), 256)?;
+    let routes = arena.reserve(ROUTES as usize * size_of::<u32>(), 256)?;
+    let tile_experts = arena.reserve(EXPERTS * size_of::<u32>(), 256)?;
+    let tile_starts = arena.reserve(EXPERTS * size_of::<u32>(), 256)?;
+    let tile_lens = arena.reserve(EXPERTS * size_of::<u32>(), 256)?;
+    let tile_count = arena.reserve(size_of::<u32>(), 256)?;
+    let out = arena.reserve(out_bytes, 256)?;
+    weights.zero_async(stream)?;
+    x.zero_async(stream)?;
+    x_scales.zero_async(stream)?;
+    bank_scales.zero_async(stream)?;
+    row_scales.zero_async(stream)?;
+    stream.synchronize()?;
+    let weight_ptrs: Vec<u8> = (0..LAYERS * EXPERTS)
+        .flat_map(|i| weights.device_ptr().offset(i * BANK_BYTES).0.to_le_bytes())
+        .collect();
+    weight_tables.write_from_host(&weight_ptrs)?;
+    splits.write_from_host(&[7; EXPERTS])?;
+    let indices: Vec<u8> = (0..ROUTES).flat_map(u32::to_le_bytes).collect();
+    routes.write_from_host(&indices)?;
+    tile_experts.write_from_host(&indices[..EXPERTS * size_of::<u32>()])?;
+
+    let mut timings = [[0.0; EXPERT_CASES.len()]; W3_DOWN_GRIDS.len()];
+    for (case, experts) in EXPERT_CASES.into_iter().enumerate() {
+        tile_count.write_from_host(&experts.to_le_bytes())?;
+        tile_starts.write_from_host(
+            &(0..experts)
+                .flat_map(|i| (i * ROUTES / experts).to_le_bytes())
+                .collect::<Vec<_>>(),
+        )?;
+        tile_lens.write_from_host(
+            &(0..experts)
+                .flat_map(|i| (((i + 1) * ROUTES / experts) - (i * ROUTES / experts)).to_le_bytes())
+                .collect::<Vec<_>>(),
+        )?;
+        for (candidate, grid_y) in W3_DOWN_GRIDS.into_iter().enumerate() {
+            let capture = GraphCapture::begin(stream)?;
+            for layer in 0..LAYERS {
+                let args = [
+                    weight_tables
+                        .device_ptr()
+                        .offset(layer * EXPERTS * size_of::<u64>()),
+                    splits.device_ptr(),
+                    bank_scales.device_ptr(),
+                    x.device_ptr(),
+                    x_scales.device_ptr(),
+                    row_scales.device_ptr(),
+                    routes.device_ptr(),
+                    tile_experts.device_ptr(),
+                    tile_starts.device_ptr(),
+                    tile_lens.device_ptr(),
+                    tile_count.device_ptr(),
+                    out.device_ptr(),
+                ];
+                let mut params = args.each_ref().map(|p| (&raw const p.0).cast_mut().cast());
+                unsafe { kernel.launch(stream, w3_compact_down_launch(grid_y), &mut params)? };
+            }
+            let graph = capture.finish()?;
+            timings[candidate][case] = median_launch_us(stream, || {
+                graph.replay(stream)?;
+                Ok(())
+            })?;
+        }
+    }
+
+    let baseline = timings[0];
+    let mut winner = DEFAULT_W3_DOWN_GRID_Y;
+    let mut best = 0.98;
+    for (grid, samples) in W3_DOWN_GRIDS.into_iter().zip(timings).skip(1) {
+        let mut ratios = samples.into_iter().zip(baseline).map(|(a, b)| a / b);
+        let mean = ratios.clone().sum::<f64>() / EXPERT_CASES.len() as f64;
+        if mean < best && ratios.all(|ratio| ratio <= 1.02) {
+            best = mean;
+            winner = grid;
+        }
+    }
+    cache.w3_compact_down_grid_y = Some(winner);
+    Ok(true)
 }
 
 pub fn tune_bf16_gemv(
@@ -411,8 +529,15 @@ fn time_gemv_module(
         (&raw mut k_v).cast::<c_void>(),
     ];
 
-    for _ in 0..3 {
+    median_launch_us(stream, || {
         unsafe { func.launch(stream, launch_cfg, &mut params)? };
+        Ok(())
+    })
+}
+
+fn median_launch_us(stream: &Stream, mut launch: impl FnMut() -> Result<()>) -> Result<f64> {
+    for _ in 0..3 {
+        launch()?;
     }
     stream.synchronize()?;
 
@@ -421,7 +546,7 @@ fn time_gemv_module(
     let mut samples_us = Vec::with_capacity(11);
     for _ in 0..11 {
         start.record(stream)?;
-        unsafe { func.launch(stream, launch_cfg, &mut params)? };
+        launch()?;
         end.record(stream)?;
         end.synchronize()?;
         samples_us.push(f64::from(Event::elapsed_ms(&start, &end)?) * 1_000.0);

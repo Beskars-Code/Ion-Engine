@@ -489,6 +489,7 @@ impl Qwen4Runtime {
         cache: &ion_kernels::autotune::AutotuneCache,
     ) {
         self.linear.configure_autotune(device, cache);
+        self.ops.configure_w3_autotune(cache);
         self.graphs.clear();
     }
 

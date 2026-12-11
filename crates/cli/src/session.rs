@@ -4,7 +4,9 @@ use ion_engine::{
     RoutingPolicy, strategy_for, strategy_for_with_draft,
 };
 use ion_hal::{Context, DeviceProfile, Stream, host_memory_bytes};
-use ion_kernels::autotune::{AutotuneCache, AutotuneEntry, ProblemKey, tune_bf16_gemv};
+use ion_kernels::autotune::{
+    AutotuneCache, AutotuneEntry, ProblemKey, tune_bf16_gemv, tune_w3_compact_down,
+};
 use ion_model::{FfnSpec, Model, ModelConfig, ModelDir};
 
 use crate::RuntimeArgs;
@@ -221,7 +223,15 @@ impl Session {
                 report.push((label, entry));
             }
         }
-        if cache.entries.len() != before {
+        let tune_w3 = self.plan.speculation_depth > 0
+            && cfg
+                .iq_experts
+                .iter()
+                .flatten()
+                .filter_map(|layer| layer.packed())
+                .any(|layer| layer.w3_residual_verify && layer.down.is_neuron_split_v3());
+        let w3_changed = tune_w3 && tune_w3_compact_down(&tune_stream, &mut cache).unwrap_or(false);
+        if cache.entries.len() != before || w3_changed {
             let _ = cache.save();
         }
         (cache, report)

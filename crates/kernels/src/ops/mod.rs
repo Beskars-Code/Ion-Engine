@@ -12,6 +12,7 @@ mod speculative;
 mod vision;
 mod w3;
 pub use w3::w3_workspace_bytes;
+pub(crate) use w3::{W3_COMPACT_DOWN, w3_compact_down_launch};
 
 pub use deltanet::{GdnCommitLayer, GdnConvArgs, GdnDecodeArgs, GdnRecurrenceArgs};
 pub use dflash::{DflashScalar, DflashTreeParams};
@@ -150,6 +151,7 @@ pub struct KernelOps {
     pub(crate) moe: Module,
     moe_iq: Module,
     w3: Option<w3::W3Kernels>,
+    w3_compact_down_grid_y: u32,
     pub(crate) gemv: Module,
     pub(crate) sample: Module,
     pub(crate) speculative: Module,
@@ -171,6 +173,7 @@ impl KernelOps {
             quant_media: images::load_embedded("quant_media")?,
             moe: images::load_embedded("moe")?,
             w3: None,
+            w3_compact_down_grid_y: crate::autotune::DEFAULT_W3_DOWN_GRID_Y,
             moe_iq: images::load_embedded("moe_iq")?,
             gemv: images::load_embedded("gemv")?,
             sample: images::load_embedded("sample")?,

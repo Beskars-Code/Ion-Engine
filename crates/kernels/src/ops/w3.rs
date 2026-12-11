@@ -1,4 +1,5 @@
 use super::{KernelOps, MoeBuildTilesArgs, MoeGroupedDownQuantArgs, MoeGroupedGateUpQuantArgs};
+use crate::autotune::AutotuneCache;
 use crate::error::{KernelError, Result};
 use crate::images;
 use ion_hal::{DevicePtr, LaunchConfig, Module, Region, Stream};
@@ -9,6 +10,7 @@ const MAX_FAST_ROWS: usize = 16;
 const TOPK: usize = 8;
 const HIDDEN: usize = 2048;
 const INTER: usize = 512;
+pub(crate) const W3_COMPACT_DOWN: &CStr = c"tc_down_ns_v3_m16_compact";
 
 fn packed_layout(rows: usize) -> (usize, usize, usize) {
     let packed_values = rows * TOPK * INTER;
@@ -39,6 +41,10 @@ pub(super) struct W3Kernels {
 }
 
 impl KernelOps {
+    pub fn configure_w3_autotune(&mut self, cache: &AutotuneCache) {
+        self.w3_compact_down_grid_y = cache.w3_compact_down_grid_y();
+    }
+
     pub fn enable_w3(&mut self, residual_verify: bool) -> Result<()> {
         self.w3 = Some(W3Kernels {
             bf16: images::load_embedded("w3_bf16")?,
@@ -669,7 +675,14 @@ impl KernelOps {
         let scratch = workspace.subregion(0, w3_workspace_bytes(MAX_FAST_ROWS, true))?;
         let temp = scratch.device_ptr();
         unsafe {
-            project_residual_block(module, stream, &gate, &down, temp, Some(&tiles))?;
+            project_residual_block(
+                module,
+                stream,
+                &gate,
+                &down,
+                temp,
+                Some((&tiles, self.w3_compact_down_grid_y)),
+            )?;
             self.finish_short_moe_down(stream, &down, temp)?;
         }
         Ok(())
@@ -682,6 +695,10 @@ fn launch(x: u32, y: u32, threads: u32, shared: u32) -> LaunchConfig {
         block: [threads, 1, 1],
         shared_mem_bytes: shared,
     }
+}
+
+pub(crate) fn w3_compact_down_launch(grid_y: u32) -> LaunchConfig {
+    launch(HIDDEN as u32 / 16, grid_y, 128, 32 * 128)
 }
 
 fn w3_prefill_bank(
@@ -730,7 +747,7 @@ unsafe fn project_residual_block(
     gate: &MoeGroupedGateUpQuantArgs,
     down: &MoeGroupedDownQuantArgs,
     temp: DevicePtr,
-    compact_m16: Option<&MoeBuildTilesArgs>,
+    compact_m16: Option<(&MoeBuildTilesArgs, u32)>,
 ) -> Result<()> {
     let rows = gate.tokens as usize;
     let is_m16 = rows == MAX_FAST_ROWS;
@@ -795,7 +812,7 @@ unsafe fn project_residual_block(
                 &mut pack_gate,
             )?;
         }
-        if let Some(tiles) = compact_m16.filter(|_| is_m16) {
+        if let Some((tiles, _)) = compact_m16.filter(|_| is_m16) {
             if gate_v3 {
                 let splits = gate.expert_splits.ok_or(KernelError::InvalidW3(
                     "neuron-split v3 gate_up requires expert splits table",
@@ -944,7 +961,7 @@ unsafe fn project_residual_block(
             launch(down_rows, 1, 256, 0),
             &mut swiglu_pack,
         )?;
-        if let Some(tiles) = compact_m16.filter(|_| is_m16) {
+        if let Some((tiles, grid_y)) = compact_m16.filter(|_| is_m16) {
             if down_v3 {
                 let splits = down.expert_splits.ok_or(KernelError::InvalidW3(
                     "neuron-split v3 down requires expert splits table",
@@ -955,8 +972,8 @@ unsafe fn project_residual_block(
                 pointers(
                     module,
                     stream,
-                    c"tc_down_ns_v3_m16_compact",
-                    launch(2048 / 16, 64, 128, shared_bytes),
+                    W3_COMPACT_DOWN,
+                    w3_compact_down_launch(grid_y),
                     [
                         down.expert_data_ptrs,
                         splits,
