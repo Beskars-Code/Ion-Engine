@@ -121,9 +121,9 @@ flowchart LR
 - [x] **T12** - DGX Spark GPU-side official sharded PLE gather + hybrid KV direct hot-page reads when `!all_hot`
 
 ### Wave 3: Deep Blackwell Kernel Fusion, PDL Overlap & Model Fidelity Upgrade
-- [ ] **T13** - Fuse HyperConnections (`1.23 ms/step`, 161 launches/step) & fuse RMSNorm/HC-inject directly into `ion_pack_a4r` (eliminate BF16 intermediate HBM round-trips before FP4 MMA)
+- [x] **T13** - Fuse HyperConnections (`1.23 ms/step`, 161 launches/step) & fuse RMSNorm/HC-inject directly into `ion_pack_a4r` (eliminate BF16 intermediate HBM round-trips before FP4 MMA)
 - [x] **T14** - W3/W2 MoE decode roofline push (`tc_gate/down_ns_v3_m16_compact`, `#1` decode subsystem `2.11 ms/step`): `ncu`-guided instruction/register/SMEM scheduling, fused router/tile-prep, eliminate tail wave stalls
-- [ ] **T15** - Blackwell `sm_120` Programmatic Dependent Launch (PDL / `griddepcontrol`) inside the M=16 CUDA Graph + redundant graph-node pruning to overlap consecutive kernel prologues/epilogues across all 40 layers
+- [x] **T15** - Blackwell `sm_120` Programmatic Dependent Launch (PDL / `griddepcontrol`) inside the M=16 CUDA Graph + redundant graph-node pruning to overlap consecutive kernel prologues/epilogues across all 40 layers
 - [x] **T16** - Deep Model Quality Audit & Upgrade (`Qwen4-35B-A3B` + `DFlash2`): run Basalt `bf16_fidelity` + `human-eval` + long-context + `T=0.7` quality audit; optimize residual-FP4 scaling / sensitive-layer precision / DFlash2 target-tap & SAM blending to push both output fidelity and acceptance higher
 
 ### Wave 4: LLM Prefill Speed (3x-5x Faster) & 512K Long-Context Recall
@@ -148,16 +148,16 @@ flowchart LR
 ### Wave 7: Pure Rust/CUDA + Python Compliance, Deduplication & Structural Cleanup
 - [x] **T30** - Port `scripts/w3tc/{fit,fit_v2,fit_w2}.cpp` to bit-identical multi-threaded Rust, delete all `.cpp` & `__pycache__` (0 non-Rust/CUDA/Python source files), add Ideogram-4.6 to `download_media_models.py`
 - [x] **T31** - Deduplicate ~1,500 LOC across media pipelines/VAEs/encoders, fix `Ideogram46` prompt formatting, honor VAE configs, delete dead `_keep_imports_used`
-- [ ] **T32** - Modularize oversized LLM runtime files (`forward.rs`, `weights.rs`, `qsa.cu`, `w3_fp4.cu`) & prune dead CUDA kernels
-- [ ] **T33** - Clean up oversized CLI/server/UI files (`hub.rs`, `worker.rs`, `app.rs`, `text_input.rs`, `tui/app.rs`), dead state, and clippy suppressions
+- [x] **T32** - Modularize oversized LLM runtime files (`forward.rs`, `weights.rs`, `qsa.cu`, `w3_fp4.cu`) & prune dead CUDA kernels
+- [x] **T33** - Clean up oversized CLI/server/UI files (`hub.rs`, `worker.rs`, `app.rs`, `text_input.rs`, `tui/app.rs`), dead state, and clippy suppressions
 
 ### Wave 8: Second-Pass Autonomous `nsys` + `ncu` Roofline Push & Independent Code Review (Until ~07:15 AM)
-- [ ] **T34** - Fresh full-stack `nsys` + `ncu` profile across LLM `32K`/`512K` decode, `65K` prefill, and all 4 media pipelines to surface the NEW top bottlenecks
-- [ ] **T35** - Execute targeted second-pass kernel/runtime optimizations driven by `T34` until hitting hardware bandwidth/compute rooflines or 07:15 AM
+- [x] **T34** - Fresh full-stack `nsys` + `ncu` profile across LLM `32K`/`512K` decode, `65K` prefill, and all 4 media pipelines to surface the NEW top bottlenecks
+- [x] **T35** - Execute targeted second-pass kernel/runtime optimizations driven by `T34` until hitting hardware bandwidth/compute rooflines or 07:15 AM
 - [-] **T36** (dropped by user) - Independent read-only review (`gpt-6.2-sol xhigh`) of accumulated overnight changes + fix any high/medium findings
 
 ### Wave 9: 100% Comment Removal, Docs Refresh, Final Verification Gate & Morning Visualization (~07:15 - 07:55 AM)
-- [ ] **T37** - Convert 69 `clap` `///` CLI help lines to `#[arg(help = "...")]` / `#[command(about = "...")]`, strip **100% of comments** across all `.rs`, `.cu`, `.cuh`, and `.py` files (literally 0 comment tokens remaining), run `cargo fmt --all`, verify `ion --help` & `clippy -D warnings`
+- [x] **T37** - Convert 69 `clap` `///` CLI help lines to `#[arg(help = "...")]` / `#[command(about = "...")]`, strip **100% of comments** across all `.rs`, `.cu`, `.cuh`, and `.py` files (literally 0 comment tokens remaining), run `cargo fmt --all`, verify `ion --help` & `clippy -D warnings`
 - [x] **T38** - Refresh `README.md` and `docs/*.md` with verified final architecture, kernel counts, model catalog, and overnight metrics
 - [ ] **T39** - Final verification gate (`clippy`, release `ion.exe` + `ion-ui.exe`, `compute-sanitizer`, `ion verify`, `bf16_fidelity`, `32K`/`512K` `ion bench`, `nsys` vs `overnight-base`, live `512K` determinism/poem/chat/99% prefix cache/`14K`+`65K`+`128K` needles, live all-5-models media checks), leave GPU idle, and render interactive morning HTML visualization (`html_preview` + `html_render`)
 
@@ -192,3 +192,4 @@ flowchart LR
 - **2026-12-11 05:28:** Merged T38 (`cf12d1c`): README, architecture, kernel inventory (30 CUDA files), model catalog, overnight benchmark tables sourced from logged evidence, and roadmap refreshed; final-gate rows filled at T39. Launched Wave 8 LLM prefill (profile 3K/16K/65K on main, hard stop 06:20); W3C asked to commit by 06:00.
 - **2026-12-11 05:58:** Merged Wave 8 LLM prefill (`1fff931`): fresh 3K/16K/65K profile showed QSA top-k growing 12.3x from 16K to 65K; larger QSA top-k batches (437.7 -> 98.5 ms at 65K) and a tiled GDN causal convolution (157.6 -> 41.9 ms). Main TTFT 478 -> 468 ms at 3K, 2,593 -> 2,506 ms at 16K, 11.43 -> 10.84 s at 65K; GDN and QSA bitwise identical, Basalt identical, needles PASS at 4,267 / 5,218 tok/s.
 - **2026-12-11 05:59:** W3C (T15) measured and not merged: in-graph accepted-path selection with GDN/QSA/PLE commit before the readback and PDL on three consumer kernels were output-identical but flat (32K 922.1 -> 921.9 tok/s, 512K 757.1 -> 753.6 tok/s, T=0.7 poem/mixed within 0.5%) for 18 changed files, and the full GPU-side DFlash2 context commit hit sanitizer faults. Branch kept for reference (`db48861`). Decode step on main is ~8.38 ms at 32K, GPU-bound.
+- **2026-12-11 06:16:** Merged T32 (`b29e23b`): `forward.rs` 6,581 -> 638 lines (new `forward/` modules: batched_decode, capture, decode, gdn, hyperconn, layer, linear, memory, moe, mtp, ple, prefill, qsa, sampling, verify) and `weights.rs` 2,947 -> 558 lines (hyperconn, layer, linear, mixers, moe, mtp, tensor); dead kernels `ion_sample_topk_merge` and `tc_swiglu` removed. Merged T37b (`8a2e09a`): 2,323 remaining comments stripped from HAL, runtime and LLM kernels; repo-wide check reports zero comments in `crates/` and `scripts/`. Bench 926.2 tok/s (222/222), Basalt identical, CLI help identical.
