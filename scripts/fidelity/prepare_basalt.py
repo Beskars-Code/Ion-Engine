@@ -1,6 +1,6 @@
-"""Prepare deterministic teacher-forced prefixes from the pinned Basalt BF16 reference."""
 
 import argparse
+import sys
 from collections import Counter
 import hashlib
 import json
@@ -9,7 +9,6 @@ from pathlib import Path
 import shutil
 import struct
 from urllib.request import urlopen
-
 
 DEFAULT_OUT = Path('target/ora-eval')
 DATA_REV = 'e14d1967ab5158458babf2b79c894667b6df20f5'
@@ -25,11 +24,9 @@ TOKEN_FILES = {
 TYPES = {'I64': 'q', 'I32': 'i', 'F32': 'f', 'U8': 'B'}
 SLICES = {'smoke': (4, 48, 768), 'wide': (16, 128, 5120), 'holdout': (None, None, 5120)}
 
-
 def sha(path):
     with path.open('rb') as file:
         return hashlib.file_digest(file, 'sha256').hexdigest()
-
 
 def checked_file(path, url, expected, fetch):
     if not path.exists() and fetch:
@@ -41,7 +38,6 @@ def checked_file(path, url, expected, fetch):
         temporary.replace(path)
     if sha(path) != expected:
         raise ValueError(f'Checksum mismatch for {path}')
-
 
 def select_cases(suite, conversations, excluded):
     case_limit, row_limit, context = SLICES[suite]
@@ -61,7 +57,6 @@ def select_cases(suite, conversations, excluded):
             selected.append((index, case, rows))
             counts[category] += 1
     return selected, counts
-
 
 def read_reference(suite, maps, metadata, corpus):
     conv_off = maps['conv_off']
@@ -114,9 +109,12 @@ def read_reference(suite, maps, metadata, corpus):
                'teacher_top_logprob_ties': teacher_ties}
     return result, summary
 
-
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=(
+            'Prepare deterministic teacher-forced prefixes from the pinned Basalt BF16 reference.'
+        ) if sys.flags.optimize < 2 else None,
+    )
     parser.add_argument('suite', choices=SLICES)
     parser.add_argument('--candidate', type=Path, help='Check candidate tokenizer files against the original revision')
     parser.add_argument('--out', type=Path, default=DEFAULT_OUT)
@@ -160,7 +158,6 @@ def main():
         file.write('\n')
     print(output)
     print(json.dumps(summary, indent=2))
-
 
 if __name__ == '__main__':
     main()

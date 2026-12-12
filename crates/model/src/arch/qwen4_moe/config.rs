@@ -1,11 +1,3 @@
-//! `config.json` for Qwen4 MoE.
-//!
-//! Core keys follow the Qwen3-Next / Qwen3.5 naming. Keys for the sparse
-//! indexer, PLE table and MTP head are provisional: their defaults are the
-//! published Qwen4-35B-A3B values, so a checkpoint that names them
-//! differently still loads with the right shapes. Verify against the real
-//! `config.json` in M1.
-
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -13,7 +5,6 @@ use crate::error::{ModelError, Result};
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct Qwen4MoeConfig {
-    /// Use two block-scaled FP4 components for eight-row, wide NVFP4 projections.
     #[serde(default)]
     pub ion_dense_fp4_residual_m8: bool,
     pub hidden_size: u32,
@@ -25,17 +16,14 @@ pub struct Qwen4MoeConfig {
     #[serde(default = "d::full_attention_interval")]
     pub full_attention_interval: u32,
 
-    // Gated DeltaNet
     pub linear_num_key_heads: u32,
     pub linear_num_value_heads: u32,
     pub linear_key_head_dim: u32,
     #[serde(default = "d::conv_kernel")]
     pub linear_conv_kernel_dim: u32,
-    /// Optional GDN output gate activation (`"sigmoid"` in official Qwen4-35B-A3B, default `"silu"`).
     #[serde(default)]
     pub output_gate_type: Option<String>,
 
-    // Qwen Sparse Attention
     pub num_attention_heads: u32,
     pub num_key_value_heads: u32,
     pub head_dim: u32,
@@ -50,14 +38,12 @@ pub struct Qwen4MoeConfig {
     #[serde(default = "d::index_topk_blocks")]
     pub index_topk_blocks: u32,
 
-    // MoE
     pub num_experts: u32,
     pub num_experts_per_tok: u32,
     pub moe_intermediate_size: u32,
     #[serde(default)]
     pub shared_expert_intermediate_size: u32,
 
-    // PLE / Engram table
     #[serde(default = "d::ple_layer")]
     pub ple_layer: u32,
     #[serde(default = "d::ple_num_entries")]
@@ -71,7 +57,6 @@ pub struct Qwen4MoeConfig {
     #[serde(default = "d::ple_conv_kernel_size")]
     pub ple_conv_kernel_size: u32,
 
-    // Core numerics and HyperConnections
     #[serde(default = "d::rms_norm_eps")]
     pub rms_norm_eps: f32,
     #[serde(default = "d::rope_theta")]
@@ -83,7 +68,6 @@ pub struct Qwen4MoeConfig {
     #[serde(default)]
     pub eos_token_id: Option<EosTokenId>,
 
-    // Multi-token prediction
     #[serde(default = "d::mtp_num_hidden_layers")]
     pub mtp_num_hidden_layers: u32,
 }
@@ -105,9 +89,6 @@ impl EosTokenId {
 }
 
 impl Qwen4MoeConfig {
-    /// Parses the text model config, which `ForConditionalGeneration`
-    /// checkpoints nest under `text_config`, and validates invariants that
-    /// kernels depend on.
     pub fn parse(raw: &Value) -> Result<Self> {
         let mut text = raw.get("text_config").unwrap_or(raw).clone();
         normalize_qwen4_config(&mut text);
@@ -235,13 +216,10 @@ impl Qwen4MoeConfig {
         Ok(())
     }
 
-    /// Returns `true` when Gated DeltaNet applies `sigmoid(z)` instead of `silu(z)` to its output gate.
     pub fn gdn_sigmoid_gate(&self) -> bool {
         self.output_gate_type.as_deref() == Some("sigmoid")
     }
 
-    /// QSA layers sit at every `full_attention_interval`-th position (the
-    /// 3:1 pattern) unless `layer_types` lists them explicitly.
     pub fn is_attention_layer(&self, index: u32) -> bool {
         match self.layer_types.get(index as usize) {
             Some(kind) => kind != "linear_attention",
@@ -250,8 +228,6 @@ impl Qwen4MoeConfig {
     }
 }
 
-/// Translates official HuggingFace Qwen4 nested/derived config keys into the
-/// flat fields of [`Qwen4MoeConfig`].
 fn normalize_qwen4_config(text: &mut Value) {
     let Some(map) = text.as_object_mut() else {
         return;
@@ -291,7 +267,6 @@ fn normalize_qwen4_config(text: &mut Value) {
             }
         }
     }
-    // Official HF Qwen4 uses 1-indexed `ple_layer_ids: [2]` -> 0-indexed `ple_layer = 1` (F17).
     if !map.contains_key("ple_layer")
         && let Some(arr) = map.get("ple_layer_ids").and_then(Value::as_array)
     {
@@ -328,7 +303,6 @@ fn normalize_qwen4_config(text: &mut Value) {
     }
 }
 
-/// Defaults: published Qwen4-35B-A3B values for provisional keys.
 mod d {
     pub fn full_attention_interval() -> u32 {
         4

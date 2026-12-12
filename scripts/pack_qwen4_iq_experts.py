@@ -1,10 +1,6 @@
-"""Build a full-width Qwen4 checkpoint from Kenway NVFP4 and DASLab GSQ-RCO experts.
-
-Usage: python scripts/pack_qwen4_iq_experts.py NVFP4_DIRECTORY qwen4_iq.q4iq NEW_DIRECTORY
-Inputs are read-only. The converter copies existing quantization blocks without rounding.
-"""
 
 import argparse
+import sys
 import hashlib
 import json
 import os
@@ -14,14 +10,12 @@ import struct
 import tempfile
 from pathlib import Path
 
-
 TYPES = {16: ("IQ2_XXS", 66), 17: ("IQ2_XS", 74), 18: ("IQ3_XXS", 98),
          19: ("IQ1_S", 50), 21: ("IQ3_S", 110), 22: ("IQ2_S", 82), 29: ("IQ1_M", 56)}
 ROUTED = re.compile(r"model\.language_model\.layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate|up|down)_proj\.(weight_packed|weight_scale|weight_global_scale|input_global_scale)")
 SHARD = "ion-routed-experts.safetensors"
 INDEX = "model.safetensors.index.json"
 IQ_SHA256 = "de782c2956f378af5bc1230165ee66f0b92230ced4d1dcee78bb7a69823d1e64"
-
 
 def model_card(quantized_head):
     head = "NVFP4 vocabulary head quantized from the Kenway BF16 head" if quantized_head else "BF16 vocabulary head from Kenway"
@@ -53,11 +47,9 @@ this combination have separate quality characteristics.
 The model license is Apache 2.0. See `LICENSE` and `ion_quantization.json`.
 """
 
-
 def read_header(f):
     length, = struct.unpack("<Q", f.read(8))
     return json.loads(f.read(length))
-
 
 def write_header(f, tensors):
     raw = json.dumps(tensors, separators=(",", ":")).encode()
@@ -65,19 +57,16 @@ def write_header(f, tensors):
     f.write(struct.pack("<Q", len(raw)))
     f.write(raw)
 
-
 def save(path, value):
     with path.open("x", encoding="utf-8") as out:
         json.dump(value, out, indent=2)
         out.write("\n")
-
 
 def link_or_copy(src, dest):
     try:
         os.link(src, dest)
     except OSError:
         shutil.copyfile(src, dest)
-
 
 def copy_range(src, dst, start, size, digest):
     src.seek(start)
@@ -89,13 +78,11 @@ def copy_range(src, dst, start, size, digest):
         digest.update(data)
         size -= len(data)
 
-
 def verify_digest(path, expected):
     with path.open("rb") as src:
         read_header(src)
         if hashlib.file_digest(src, "sha256").hexdigest() != expected:
             raise ValueError(f"Shard payload checksum mismatch in {path}")
-
 
 def copy_dense(shard, dest, mapping):
     with shard.open("rb") as src:
@@ -134,7 +121,6 @@ def copy_dense(shard, dest, mapping):
             verify_digest(dest, digest.hexdigest())
     return offset, removed, old_bytes
 
-
 def read_q4iq(src):
     magic, version, count, data, total = struct.unpack("<QIIQQ", src.read(32))
     if (magic, version) != (0x31514934514E434E, 1) or total != os.fstat(src.fileno()).st_size or 32 + count * 184 > data:
@@ -147,7 +133,6 @@ def read_q4iq(src):
             raise ValueError(f"Invalid Q4IQ tensor {name}")
         entries[name] = start, size, typ, dims[:rank]
     return entries
-
 
 def pack_experts(iq_path, stage, mapping):
     formats = []
@@ -187,7 +172,6 @@ def pack_experts(iq_path, stage, mapping):
             raise ValueError("Expert payload differs from the supported GSQ-RCO IQ3_XXS release")
         verify_digest(stage / SHARD, IQ_SHA256)
     return formats, offset
-
 
 def convert(source, iq_path, dest, decode_activations='bf16'):
     if dest.exists() or dest == source or source in dest.parents:
@@ -238,9 +222,15 @@ def convert(source, iq_path, dest, decode_activations='bf16'):
         })
         stage.rename(dest)
 
-
 if __name__ == "__main__":
-    cli = argparse.ArgumentParser(description=__doc__)
+    cli = argparse.ArgumentParser(
+        description=(
+            'Build a full-width Qwen4 checkpoint from Kenway NVFP4 and DASLab GSQ-RCO experts.\n'
+            '\n'
+            'Usage: python scripts/pack_qwen4_iq_experts.py NVFP4_DIRECTORY qwen4_iq.q4iq NEW_DIRECTORY\n'
+            'Inputs are read-only. The converter copies existing quantization blocks without rounding.\n'
+        ) if sys.flags.optimize < 2 else None,
+    )
     cli.add_argument("nvfp4", type=Path)
     cli.add_argument("q4iq", type=Path)
     cli.add_argument("destination", type=Path)

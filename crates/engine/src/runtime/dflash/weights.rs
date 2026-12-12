@@ -1,12 +1,14 @@
+use std::borrow::Cow;
+
 use ion_hal::{DevicePtr, DiscreteVramArena, MemoryBackend, Region, TieredHostOffload};
-use ion_kernels::linear::{LinearWeights, WeightFormat};
+use ion_kernels::linear::{LinearLayout, LinearWeights, WeightFormat};
 use ion_model::{Dtype, ModelDir, ModelError, WeightIndex};
 use serde_json::json;
 
 use super::{BLOCK, HIDDEN, INTER, KV, LAYERS, MAX_POSITION, RANK, TAPS, VOCAB, WINDOW};
 use crate::error::{EngineError, Result};
+use crate::runtime::weights::nvfp4_tile;
 
-/// Check every checkpoint setting that the specialized GPU block relies on.
 pub(super) fn checkpoint(spec: &str) -> Result<(WeightIndex, WeightFormat)> {
     let dir = ModelDir::resolve(spec)?;
     let config = dir.read_config()?;
@@ -81,8 +83,6 @@ pub(super) fn checkpoint(spec: &str) -> Result<(WeightIndex, WeightFormat)> {
     Ok((WeightIndex::open(&dir)?, format))
 }
 
-/// Matrix data and optional per-16 group scales in the device slab. A packed
-/// projection has a single FP32 multiplier, also shared by its KV suffix.
 #[derive(Clone, Copy)]
 pub(super) struct Matrix {
     data: usize,
@@ -131,7 +131,7 @@ pub(super) struct Weights {
 
 #[derive(Default)]
 struct Blob<'a> {
-    tensors: Vec<&'a [u8]>,
+    tensors: Vec<Cow<'a, [u8]>>,
     bytes: usize,
 }
 
@@ -180,9 +180,16 @@ impl<'a> Blob<'a> {
     ) -> Result<usize> {
         let bytes = tensor_bytes(index, name, dtype, shape)?;
         let offset = self.bytes;
-        self.tensors.push(bytes);
+        self.tensors.push(Cow::Borrowed(bytes));
         self.bytes += bytes.len();
         Ok(offset)
+    }
+
+    fn append_owned(&mut self, bytes: Vec<u8>) -> usize {
+        let offset = self.bytes;
+        self.bytes += bytes.len();
+        self.tensors.push(Cow::Owned(bytes));
+        offset
     }
 
     fn matrix(
@@ -202,14 +209,14 @@ impl<'a> Blob<'a> {
             return Ok(Matrix::bf16(data));
         }
         let name = format!("{prefix}{packed}");
-        let rows = parts.iter().map(|p| p.1).sum();
-        let data = self.append_typed(
+        let rows: usize = parts.iter().map(|p| p.1).sum();
+        let raw_data = tensor_bytes(
             index,
             &format!("{name}.weight_packed"),
             Dtype::U8,
             &[rows, cols / 2],
         )?;
-        let scales = self.append_typed(
+        let raw_scales = tensor_bytes(
             index,
             &format!("{name}.weight_scale"),
             Dtype::F8E4M3,
@@ -224,6 +231,22 @@ impl<'a> Blob<'a> {
                 detail: "expected a finite positive NVFP4 multiplier".into(),
             });
         }
+        let (data, scales) = if rows % 16 == 0 && cols % 32 == 0 {
+            let (tiled_data, tiled_scales) =
+                nvfp4_tile::pack_planes(raw_data, raw_scales, rows, cols);
+            (
+                self.append_owned(tiled_data),
+                self.append_owned(tiled_scales),
+            )
+        } else {
+            let d = self.bytes;
+            self.tensors.push(Cow::Borrowed(raw_data));
+            self.bytes += raw_data.len();
+            let s = self.bytes;
+            self.tensors.push(Cow::Borrowed(raw_scales));
+            self.bytes += raw_scales.len();
+            (d, s)
+        };
         Ok(Matrix {
             data,
             scales: Some((scales, multiplier)),
@@ -236,7 +259,7 @@ impl<'a> Blob<'a> {
         for tensor in self.tensors {
             region
                 .subregion(offset, tensor.len())?
-                .write_from_host(tensor)?;
+                .write_from_host(&tensor)?;
             offset += tensor.len();
         }
         Ok(region)
@@ -372,8 +395,13 @@ impl Resident {
     }
     pub fn linear(&self, matrix: Matrix, input: usize, output: usize) -> LinearWeights {
         let multiplier = matrix.scales.map_or(1.0, |(_, scale)| scale);
+        let tiled = matrix.scales.is_some() && output % 16 == 0 && input % 32 == 0;
         LinearWeights {
-            layout: Default::default(),
+            layout: if tiled {
+                LinearLayout::Nvfp4TilePlanes
+            } else {
+                LinearLayout::RowMajor
+            },
             format: if matrix.scales.is_some() {
                 WeightFormat::Nvfp4
             } else {

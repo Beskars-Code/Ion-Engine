@@ -1,5 +1,3 @@
-//! Interactive `ion chat` state, turn history, live telemetry snapshots, and slash commands.
-
 use std::time::Instant;
 
 use tokio::sync::mpsc;
@@ -48,7 +46,7 @@ pub struct ChatApp {
     pub client: IonClient,
     pub status: ServerStatusSnapshot,
     pub connected: bool,
-    pub last_error: Option<String>,
+    pub connection_error: Option<String>,
     pub system_prompt: Option<String>,
     pub max_tokens: u32,
     pub temperature: f32,
@@ -60,7 +58,8 @@ pub struct ChatApp {
     pub cursor: usize,
     pub input_history: Vec<String>,
     pub history_idx: Option<usize>,
-    pub scroll_from_bottom: u16,
+    pub scroll_top: Option<usize>,
+    pub max_scroll: usize,
 
     pub streaming: bool,
     pub bench_running: bool,
@@ -68,7 +67,6 @@ pub struct ChatApp {
     pub stream_started: Option<Instant>,
     pub stream_first_token: Option<Instant>,
     pub stream_chunks: u32,
-    pub pre_turn_saved_tokens: u64,
     pub last_turn_ttft_ms: Option<f64>,
     pub last_turn_tok_s: Option<f64>,
     pub active_task: Option<JoinHandle<()>>,
@@ -81,7 +79,7 @@ impl ChatApp {
             client,
             status: initial_status,
             connected: true,
-            last_error: None,
+            connection_error: None,
             system_prompt: cfg.system,
             max_tokens: cfg.max_tokens.max(1),
             temperature: cfg.temperature.max(0.0),
@@ -92,14 +90,14 @@ impl ChatApp {
             cursor: 0,
             input_history: Vec::new(),
             history_idx: None,
-            scroll_from_bottom: 0,
+            scroll_top: None,
+            max_scroll: 0,
             streaming: false,
             bench_running: false,
             active_turn_id: 0,
             stream_started: None,
             stream_first_token: None,
             stream_chunks: 0,
-            pre_turn_saved_tokens: 0,
             last_turn_ttft_ms: None,
             last_turn_tok_s: None,
             active_task: None,
@@ -111,7 +109,6 @@ impl ChatApp {
         self.streaming || self.bench_running
     }
 
-    /// Live rolling decode throughput while streaming, falling back to last completed turn or server status.
     pub fn live_decode_tok_s(&self) -> f64 {
         if self.streaming
             && let Some(first) = self.stream_first_token
@@ -126,7 +123,6 @@ impl ChatApp {
             .unwrap_or(self.status.last_decode_tok_s)
     }
 
-    /// Live TTFT while waiting/streaming, falling back to last completed turn or server status.
     pub fn live_ttft_ms(&self) -> f64 {
         if self.streaming
             && let Some(start) = self.stream_started
@@ -207,34 +203,35 @@ impl ChatApp {
         }
     }
 
-    pub fn scroll_up(&mut self, lines: u16) {
-        self.scroll_from_bottom = self.scroll_from_bottom.saturating_add(lines);
+    pub fn scroll_up(&mut self, lines: usize) {
+        if self.max_scroll > 0 {
+            self.scroll_top = Some(
+                self.scroll_top
+                    .unwrap_or(self.max_scroll)
+                    .saturating_sub(lines),
+            );
+        }
     }
 
-    pub fn scroll_down(&mut self, lines: u16) {
-        self.scroll_from_bottom = self.scroll_from_bottom.saturating_sub(lines);
+    pub fn scroll_down(&mut self, lines: usize) {
+        self.scroll_top = self
+            .scroll_top
+            .map(|offset| offset.saturating_add(lines))
+            .filter(|offset| *offset < self.max_scroll);
+    }
+
+    pub fn is_loading(&self) -> bool {
+        (self.streaming && self.stream_first_token.is_none() || self.bench_running)
+            && IonClient::resident_chat_model(&self.status).is_empty()
     }
 
     pub fn cancel_active(&mut self) {
         if let Some(handle) = self.active_task.take() {
             handle.abort();
         }
-        // Advance turn generation so any already-queued Delta/Done/Error/BenchDone
-        // from the aborted task is ignored cleanly (R2).
         self.active_turn_id = self.active_turn_id.wrapping_add(1);
         if self.streaming {
-            self.streaming = false;
-            if let Some(last) = self.turns.last_mut()
-                && last.role == TurnRole::Assistant
-            {
-                last.stats_footer = Some("cancelled".to_owned());
-                if !last.content.is_empty() {
-                    self.api_history.push(ChatTurnMessage {
-                        role: "assistant".to_owned(),
-                        content: last.content.clone(),
-                    });
-                }
-            }
+            self.interrupt_stream("Cancelled".into());
         }
         if self.bench_running {
             self.bench_running = false;
@@ -257,8 +254,7 @@ impl ChatApp {
         self.input.clear();
         self.cursor = 0;
         self.history_idx = None;
-        self.scroll_from_bottom = 0;
-        self.last_error = None;
+        self.scroll_top = None;
         self.input_history.push(raw.clone());
 
         if let Some(cmd) = raw.strip_prefix('/') {
@@ -293,7 +289,7 @@ impl ChatApp {
         messages.extend(self.api_history.iter().cloned());
 
         let opts = ChatRequestOptions {
-            model: self.status.model_id.clone(),
+            model: IonClient::resident_chat_model(&self.status).to_owned(),
             messages,
             max_tokens: self.max_tokens,
             temperature: self.temperature,
@@ -308,13 +304,9 @@ impl ChatApp {
         self.stream_started = Some(Instant::now());
         self.stream_first_token = None;
         self.stream_chunks = 0;
-        self.pre_turn_saved_tokens = self.status.prefix_cache_tokens_saved_total;
 
         let client = self.client.clone();
         let out_tx = bg_tx.clone();
-        // Route streaming deltas and EVERY terminal result (including early connect/write/header
-        // errors) through one FIFO task tagged with `turn_id` so cancelled turns ignore late
-        // events and interactive chat can never wedge busy (R2).
         let handle = tokio::spawn(async move {
             let delta_tx = out_tx.clone();
             match client
@@ -391,7 +383,6 @@ impl ChatApp {
                 self.bench_running = true;
                 self.active_turn_id = self.active_turn_id.wrapping_add(1);
                 let run_id = self.active_turn_id;
-                self.push_note("Running autonomous benchmark suite against ion serve...");
                 let client = self.client.clone();
                 let out_tx = bg_tx.clone();
                 let handle = tokio::spawn(async move {
@@ -432,10 +423,11 @@ impl ChatApp {
             BackgroundEvent::Status(Ok(snap)) => {
                 self.status = *snap;
                 self.connected = true;
+                self.connection_error = None;
             }
             BackgroundEvent::Status(Err(msg)) => {
                 self.connected = false;
-                self.last_error = Some(msg);
+                self.connection_error = Some(msg);
             }
             BackgroundEvent::Chat { turn_id, event } => {
                 if turn_id != self.active_turn_id || !self.streaming {
@@ -457,14 +449,7 @@ impl ChatApp {
                         self.finish_stream(stats);
                     }
                     ChatStreamEvent::Error(msg) => {
-                        self.streaming = false;
-                        self.active_task = None;
-                        self.last_error = Some(msg.clone());
-                        if let Some(last) = self.turns.last_mut()
-                            && last.role == TurnRole::Assistant
-                        {
-                            last.stats_footer = Some(format!("error: {msg}"));
-                        }
+                        self.interrupt_stream(format!("Error: {msg}"));
                     }
                 }
             }
@@ -477,11 +462,26 @@ impl ChatApp {
                 match result {
                     Ok(table) => self.push_note(&table),
                     Err(err) => {
-                        self.last_error = Some(err.clone());
                         self.push_note(&format!("Benchmark failed: {err}"));
                     }
                 }
             }
+        }
+    }
+
+    fn interrupt_stream(&mut self, message: String) {
+        self.streaming = false;
+        self.active_task = None;
+        if let Some(user) = self.api_history.pop()
+            && self.input.is_empty()
+        {
+            self.input = user.content;
+            self.cursor = self.input.len();
+        }
+        if let Some(last) = self.turns.last_mut()
+            && last.role == TurnRole::Assistant
+        {
+            last.stats_footer = Some(message);
         }
     }
 

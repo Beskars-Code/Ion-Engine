@@ -1,8 +1,3 @@
-// M5 speculative decoding & unified zero-copy kernels:
-//   - ion_tree_attention_mask : applies speculative draft-tree visibility mask
-//   - ion_gdn_rollback        : copies GDN recurrent state + conv tail snapshot
-//   - ion_mtp_combine         : fused dual RMSNorm + concat for Qwen4 MTP head
-//   - ion_ple_gather_gpu      : GPU-side PLE gather for UnifiedCoherentArena (DGX Spark)
 
 #include <cuda_bf16.h>
 #include <math.h>
@@ -52,10 +47,6 @@ static __device__ __forceinline__ uint64_t ple_row_id(
     return h % num_entries;
 }
 
-// Applies a speculative draft-tree visibility mask to attention score logits
-// `scores[heads, tree_size, tree_size]`.
-// Node `key_idx` is visible to `query_idx` iff `key_idx` is `query_idx` or an
-// ancestor of `query_idx` via `parent_idx` (`parent_idx[root] = -1`).
 extern "C" __global__ void ion_tree_attention_mask(
     float* __restrict__ scores,
     const int32_t* __restrict__ parent_idx,
@@ -84,8 +75,6 @@ extern "C" __global__ void ion_tree_attention_mask(
     }
 }
 
-// Vectorized GPU copy restoring (or snapshotting) one Gated DeltaNet layer's
-// recurrent state matrix (FP32) and causal conv tail (BF16).
 extern "C" __global__ void ion_gdn_rollback(
     float* __restrict__ dst_rec_state,
     const float* __restrict__ src_rec_state,
@@ -112,10 +101,6 @@ extern "C" __global__ void ion_gdn_rollback(
     }
 }
 
-// Fused Qwen4 MTP input combination:
-//   out[0..hidden]          = RMSNorm(embed, embed_norm_w)
-//   out[hidden..2*hidden]   = RMSNorm(hidden_state, hidden_norm_w)
-// One block of 256 threads computes both norms and writes `out[2 * hidden]`.
 extern "C" __global__ void ion_mtp_combine(
     const __nv_bfloat16* __restrict__ embed,
     const __nv_bfloat16* __restrict__ hidden_state,
@@ -160,9 +145,6 @@ extern "C" __global__ void ion_mtp_combine(
     }
 }
 
-// GPU-side PLE n-gram gather directly from UnifiedCoherentArena (DGX Spark zero-copy).
-// `triples[tokens * 3]` holds `(t0, t1, t2)` for each token to gather.
-// Supports BF16 (`is_fp8 == 0`) and FP8 E4M3fn + optional block-128 FP32 `scale_inv` (`is_fp8 == 1`).
 extern "C" __global__ void ion_ple_gather_gpu(
     const uint8_t* __restrict__ table,
     const float* __restrict__ scale_inv,
@@ -203,4 +185,69 @@ extern "C" __global__ void ion_ple_gather_gpu(
         }
     }
     out[(size_t)tok * row_dim + col] = f32_to_bf16(acc / (float)rows_per_token);
+}
+
+struct OfficialPleTreeMetadata {
+    int64_t multipliers[3];
+    uint64_t heads_per_ngram;
+    uint64_t eos;
+    uint64_t head_dim;
+    uint64_t total_rows;
+    uint64_t shards;
+};
+
+extern "C" __global__ void ion_ple_gather_official_tree(
+    const OfficialPleTreeMetadata* meta, const uint16_t* lookup,
+    const uint32_t* tokens, const int32_t* parents, uint16_t* out,
+    uint64_t prefix, uint32_t heads
+) {
+    const uint32_t node = blockIdx.y;
+    const uint32_t head = blockIdx.x * 4 + threadIdx.x / 32;
+    if (head >= heads) return;
+    const uint32_t lane = threadIdx.x & 31;
+    const uint32_t head_dim = meta->head_dim;
+    uint64_t row_ptr = 0;
+    if (lane == 0) {
+        const int32_t parent = parents[node];
+        const uint32_t eos = meta->eos;
+        const uint32_t previous = parent >= 0 ? tokens[parent] : uint32_t(prefix);
+        uint64_t hash = uint64_t(tokens[node]) * uint64_t(meta->multipliers[0]);
+        hash ^= uint64_t(previous) * uint64_t(meta->multipliers[1]);
+        if (head >= meta->heads_per_ngram) {
+            const int32_t grandparent = parent >= 0 ? parents[parent] : -1;
+            const uint32_t older = previous == eos ? eos : grandparent >= 0
+                ? tokens[grandparent] : parent >= 0 ? uint32_t(prefix) : uint32_t(prefix >> 32);
+            hash ^= uint64_t(older) * uint64_t(meta->multipliers[2]);
+        }
+        const auto* offsets = reinterpret_cast<const int64_t*>(meta + 1);
+        const auto* vocabs = offsets + heads;
+        const auto* starts = reinterpret_cast<const uint64_t*>(vocabs + heads);
+        const auto* shard_ptrs = starts + meta->shards;
+        const int64_t vocab = vocabs[head];
+        const int64_t remainder = int64_t(hash) % vocab;
+        const uint64_t row_id = uint64_t(remainder >= 0 ? remainder : remainder + vocab) + uint64_t(offsets[head]);
+        const uint64_t row = min(row_id, meta->total_rows - 1);
+        uint32_t lo = 0, hi = meta->shards;
+        while (lo + 1 < hi) {
+            const uint32_t mid = (hi + lo) / 2;
+            if (row < starts[mid]) hi = mid;
+            else lo = mid;
+        }
+        row_ptr = shard_ptrs[lo] + (row - starts[lo]) * head_dim;
+    }
+    row_ptr = __shfl_sync(0xffffffffu, row_ptr, 0);
+    const auto* source = reinterpret_cast<const uint8_t*>(row_ptr);
+    const size_t output = (size_t(node) * heads + head) * head_dim;
+    for (uint32_t i = lane; i < head_dim / 4; i += 32) {
+        const auto* bytes = source + 4 * i;
+        const uint32_t codes = (row_ptr & 3)
+            ? uint32_t(bytes[0]) | (uint32_t(bytes[1]) << 8)
+                | (uint32_t(bytes[2]) << 16) | (uint32_t(bytes[3]) << 24)
+            : reinterpret_cast<const uint32_t*>(bytes)[0];
+        const ushort4 values = make_ushort4(
+            lookup[codes & 255], lookup[(codes >> 8) & 255],
+            lookup[(codes >> 16) & 255], lookup[codes >> 24]
+        );
+        reinterpret_cast<ushort4*>(out + output)[i] = values;
+    }
 }

@@ -1,12 +1,5 @@
-# /// script
-# requires-python = ">=3.11"
-# dependencies = ["numpy>=1.26"]
-# ///
-"""Convert the five-layer RadixArk DFlash2 BF16 checkpoint to native Ion NVFP4.
-
-Usage: uv run scripts/quantize_dflash.py SOURCE NEW_DIRECTORY
-"""
 import argparse
+import sys
 import json
 from pathlib import Path
 import shutil
@@ -15,7 +8,6 @@ import tempfile
 import numpy as np
 
 from quantize_lm_head import encode_nvfp4_blocks, header, write_header
-
 
 def projection_groups():
     yield "fc", ["fc"]
@@ -27,7 +19,6 @@ def projection_groups():
         yield attn + "o_proj", [attn + "o_proj"]
         yield mlp + "gate_up_proj", [mlp + s + "_proj" for s in ("gate", "up")]
         yield mlp + "down_proj", [mlp + "down_proj"]
-
 
 def convert(source, destination):
     if destination.exists() or source in destination.parents:
@@ -116,9 +107,14 @@ def convert(source, destination):
         stage.rename(destination)
     print(destination)
 
-
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=(
+            'Convert the five-layer RadixArk DFlash2 BF16 checkpoint to native Ion NVFP4.\n'
+            '\n'
+            'Usage: uv run scripts/quantize_dflash.py SOURCE NEW_DIRECTORY\n'
+        ) if sys.flags.optimize < 2 else None,
+    )
     parser.add_argument("source", type=Path)
     parser.add_argument("destination", type=Path)
     args = parser.parse_args()

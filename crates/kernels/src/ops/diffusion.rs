@@ -1,15 +1,13 @@
-//! Launch wrappers for `diffusion.cu` (dense bidirectional / block-causal SDPA,
-//! LayerNorm, AdaLN, GeLU-tanh, fused SwiGLU, table RoPE, Philox RNG, FlowMatch).
-
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
-use ion_hal::{DevicePtr, LaunchConfig, Stream};
+use ion_hal::{DevicePtr, Function, HalError, LaunchConfig, Stream};
 
-use super::{KernelOps, SageScratch, reduction_block};
-use crate::error::Result;
+use super::{KernelOps, RmsNormArgs, SageScratch, reduction_block};
+use crate::error::{KernelError, Result};
 
 const BLOCK_1D: u32 = 256;
+const CUDA_ERROR_NOT_FOUND: i32 = 500;
 
 fn use_fp8_attn() -> bool {
     static FLAG: OnceLock<bool> = OnceLock::new();
@@ -48,6 +46,25 @@ pub struct DenseSdpaArgs {
     pub head_dim: u32,
     pub scale: f32,
     pub mask: AttentionMaskMode,
+}
+
+pub struct DiTSdpaWorkspace {
+    scratch: Option<SageScratch>,
+    stream: usize,
+}
+
+impl DiTSdpaWorkspace {
+    pub fn new(stream: &Stream, head_dim: u32, kv_heads: u32, kv_len: u32) -> Self {
+        let scratch = if head_dim == 128 && kv_len >= 512 && use_fp8_attn() {
+            SageScratch::allocate(kv_heads as usize, kv_len.div_ceil(32) as usize).ok()
+        } else {
+            None
+        };
+        Self {
+            scratch,
+            stream: stream.as_raw() as usize,
+        }
+    }
 }
 
 pub struct LayerNormArgs {
@@ -94,10 +111,57 @@ pub struct RopeTableArgs {
 }
 
 impl KernelOps {
-    /// # Safety
-    /// All device buffers must be live and appropriately sized until `stream` completes.
     pub unsafe fn layernorm_bf16(&self, stream: &Stream, args: &LayerNormArgs) -> Result<()> {
-        let func = self.diffusion.function(c"ion_layernorm_bf16")?;
+        unsafe { self.launch_norm_bf16(stream, args, None) }
+    }
+
+    pub unsafe fn layernorm_adaln_bf16(
+        &self,
+        stream: &Stream,
+        args: &LayerNormArgs,
+        scale: DevicePtr,
+        shift: Option<DevicePtr>,
+    ) -> Result<()> {
+        unsafe { self.launch_norm_bf16(stream, args, Some((scale, shift, false))) }
+    }
+
+    pub unsafe fn rmsnorm_adaln_bf16(
+        &self,
+        stream: &Stream,
+        args: RmsNormArgs,
+        scale: DevicePtr,
+    ) -> Result<()> {
+        let norm = LayerNormArgs {
+            x: args.x,
+            weight: Some(args.weight),
+            bias: None,
+            out: args.out,
+            rows: args.rows,
+            dim: args.dim,
+            eps: args.eps,
+        };
+        unsafe { self.launch_norm_bf16(stream, &norm, Some((scale, None, true))) }
+    }
+
+    unsafe fn launch_norm_bf16(
+        &self,
+        stream: &Stream,
+        args: &LayerNormArgs,
+        modulation: Option<(DevicePtr, Option<DevicePtr>, bool)>,
+    ) -> Result<()> {
+        if args.rows == 0 {
+            return Ok(());
+        }
+        let name = if modulation.is_some() {
+            c"ion_norm_adaln_bf16"
+        } else {
+            c"ion_layernorm_bf16"
+        };
+        let func = self.diffusion.function(name)?;
+        let (mut scale, mut shift, mut rms) = modulation
+            .map_or((0, 0, 0), |(scale, shift, rms)| {
+                (scale.0, shift.map_or(0, |ptr| ptr.0), u32::from(rms))
+            });
         let (mut x, mut w, mut b, mut out) = (
             args.x.0,
             args.weight.map_or(0, |p| p.0),
@@ -113,19 +177,25 @@ impl KernelOps {
             (&raw mut rows).cast::<c_void>(),
             (&raw mut dim).cast::<c_void>(),
             (&raw mut eps).cast::<c_void>(),
+            (&raw mut scale).cast::<c_void>(),
+            (&raw mut shift).cast::<c_void>(),
+            (&raw mut rms).cast::<c_void>(),
         ];
         let block = reduction_block(args.dim);
         let cfg = LaunchConfig {
             grid: [args.rows, 1, 1],
             block: [block, 1, 1],
-            shared_mem_bytes: block * 2 * 4,
+            shared_mem_bytes: block * if rms == 0 { 8 } else { 4 },
         };
-        unsafe { func.launch(stream, cfg, &mut params)? };
+        let arg_count = if modulation.is_some() {
+            params.len()
+        } else {
+            7
+        };
+        unsafe { func.launch(stream, cfg, &mut params[..arg_count])? };
         Ok(())
     }
 
-    /// # Safety
-    /// Buffers must remain live until `stream` finishes.
     pub unsafe fn adaln_modulate_bf16(
         &self,
         stream: &Stream,
@@ -160,8 +230,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// # Safety
-    /// Buffers must remain live until `stream` finishes.
     pub unsafe fn adaln_gate_add_bf16(
         &self,
         stream: &Stream,
@@ -200,8 +268,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// # Safety
-    /// `x` must point to at least `n` BF16 elements.
     pub unsafe fn gelu_tanh_inplace_bf16(
         &self,
         stream: &Stream,
@@ -243,8 +309,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// # Safety
-    /// `gate_up` holds `[tokens, 2*hidden]` BF16, `out` holds `[tokens, hidden]` BF16.
     pub unsafe fn swiglu_fused_bf16(
         &self,
         stream: &Stream,
@@ -274,8 +338,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// # Safety
-    /// `gate`, `up`, and `out` hold `n` BF16 elements (`out` may alias `gate`).
     pub unsafe fn swiglu_pair_bf16(
         &self,
         stream: &Stream,
@@ -301,8 +363,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// # Safety
-    /// Exactly one of `bias_bf16` or `bias_f32` must be `Some`.
     pub unsafe fn bias_add_bf16(
         &self,
         stream: &Stream,
@@ -336,8 +396,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// # Safety
-    /// `cos_table`/`sin_table` hold `[tokens, rot_half]` F32, `x` holds `[tokens, heads, head_dim]` BF16.
     pub unsafe fn rope_table_bf16(&self, stream: &Stream, args: &RopeTableArgs) -> Result<()> {
         let func = self.diffusion.function(c"ion_rope_table_bf16")?;
         let (mut x, mut c, mut s) = (args.x.0, args.cos_table.0, args.sin_table.0);
@@ -368,8 +426,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// # Safety
-    /// `x` holds `[tokens, heads, head_dim]` BF16; `weight` (when `Some`) holds `[head_dim]` BF16.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn head_rmsnorm_bf16(
         &self,
@@ -392,19 +448,51 @@ impl KernelOps {
             (&raw mut hd).cast::<c_void>(),
             (&raw mut eps).cast::<c_void>(),
         ];
-        let block = reduction_block(head_dim);
+        let head_count = tokens
+            .checked_mul(heads)
+            .ok_or_else(|| KernelError::InvalidArgs("head count overflow".into()))?;
+        if head_count == 0 || head_dim == 0 {
+            return Ok(());
+        }
         let cfg = LaunchConfig {
-            grid: [tokens * heads, 1, 1],
-            block: [block, 1, 1],
-            shared_mem_bytes: block * 4,
+            grid: [head_count.div_ceil(BLOCK_1D / 32), 1, 1],
+            block: [BLOCK_1D, 1, 1],
+            shared_mem_bytes: 0,
         };
         unsafe { func.launch(stream, cfg, &mut params)? };
         Ok(())
     }
 
-    /// # Safety
-    /// Q/K/V/O buffers must match `DenseSdpaArgs` shapes and `head_dim <= 128`.
     pub unsafe fn dense_sdpa_bf16(&self, stream: &Stream, args: &DenseSdpaArgs) -> Result<()> {
+        unsafe { self.dense_sdpa(stream, args, None) }
+    }
+
+    pub unsafe fn dense_sdpa_with_workspace_bf16(
+        &self,
+        stream: &Stream,
+        args: &DenseSdpaArgs,
+        workspace: &DiTSdpaWorkspace,
+    ) -> Result<()> {
+        if workspace.stream != stream.as_raw() as usize {
+            return Err(KernelError::InvalidArgs(
+                "DiT attention workspace belongs to a different stream".into(),
+            ));
+        }
+        unsafe { self.dense_sdpa(stream, args, Some(workspace)) }
+    }
+
+    unsafe fn dense_sdpa(
+        &self,
+        stream: &Stream,
+        args: &DenseSdpaArgs,
+        workspace: Option<&DiTSdpaWorkspace>,
+    ) -> Result<()> {
+        if args.head_dim > 128 && args.head_dim != 256 {
+            return Err(KernelError::InvalidArgs(format!(
+                "dense SDPA requires head_dim <= 128 or head_dim = 256, got {}",
+                args.head_dim
+            )));
+        }
         if args.q_len == 0 || args.q_heads == 0 {
             return Ok(());
         }
@@ -413,26 +501,36 @@ impl KernelOps {
             && args.q_len >= 512
             && args.kv_len >= 512
             && use_fp8_attn()
-            && unsafe { self.try_dense_sdpa_fp8_d128(stream, args, mode, aux)? }
+            && unsafe { self.try_dense_sdpa_fp8_d128(stream, args, mode, aux, workspace)? }
         {
             return Ok(());
         }
-        unsafe { self.dense_sdpa_full_precision_bf16(stream, args) }
+        unsafe { self.dense_sdpa_bf16_kernels(stream, args) }
     }
 
     /// [`Self::dense_sdpa_bf16`] without the FP8 fast path, for models whose
     /// outputs drift too far with FP8 keys and values.
     ///
     /// # Safety
-    /// Q/K/V/O buffers must match `DenseSdpaArgs` shapes and `head_dim <= 128`.
+    /// Q/K/V/O buffers must match `DenseSdpaArgs` shapes and `head_dim <= 128` or `256`.
     pub unsafe fn dense_sdpa_full_precision_bf16(
         &self,
         stream: &Stream,
         args: &DenseSdpaArgs,
     ) -> Result<()> {
+        if args.head_dim > 128 && args.head_dim != 256 {
+            return Err(KernelError::InvalidArgs(format!(
+                "dense SDPA requires head_dim <= 128 or head_dim = 256, got {}",
+                args.head_dim
+            )));
+        }
         if args.q_len == 0 || args.q_heads == 0 {
             return Ok(());
         }
+        unsafe { self.dense_sdpa_bf16_kernels(stream, args) }
+    }
+
+    unsafe fn dense_sdpa_bf16_kernels(&self, stream: &Stream, args: &DenseSdpaArgs) -> Result<()> {
         let (mut q, mut k, mut v, mut out) = (args.q.0, args.k.0, args.v.0, args.out.0);
         let (mut ql, mut kvl, mut qh, mut kvh, mut hd, mut scale) = (
             args.q_len,
@@ -443,6 +541,29 @@ impl KernelOps {
             args.scale,
         );
         let (mut mode, mut aux) = mask_params(args.mask);
+        if args.head_dim == 256 {
+            let func = self.diffusion.function(c"ion_flash_attn_mma_d256_bf16")?;
+            let mut params = [
+                (&raw mut q).cast::<c_void>(),
+                (&raw mut k).cast::<c_void>(),
+                (&raw mut v).cast::<c_void>(),
+                (&raw mut out).cast::<c_void>(),
+                (&raw mut ql).cast::<c_void>(),
+                (&raw mut kvl).cast::<c_void>(),
+                (&raw mut qh).cast::<c_void>(),
+                (&raw mut kvh).cast::<c_void>(),
+                (&raw mut scale).cast::<c_void>(),
+                (&raw mut mode).cast::<c_void>(),
+                (&raw mut aux).cast::<c_void>(),
+            ];
+            let cfg = LaunchConfig {
+                grid: [args.q_len.div_ceil(64), args.q_heads, 1],
+                block: [128, 1, 1],
+                shared_mem_bytes: 0,
+            };
+            unsafe { func.launch(stream, cfg, &mut params)? };
+            return Ok(());
+        }
         if args.head_dim == 128 || args.head_dim == 64 {
             let sym = if args.head_dim == 128 {
                 c"ion_flash_attn_mma_d128_bf16"
@@ -495,44 +616,75 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Runs Blackwell/Ada FP8 Tensor-Core FlashAttention (SageAttention2-style) for `head_dim = 128`.
-    /// Returns `Ok(false)` if transient scratch cannot be allocated (falling back cleanly to BF16 FA2).
     unsafe fn try_dense_sdpa_fp8_d128(
+        &self,
+        stream: &Stream,
+        args: &DenseSdpaArgs,
+        mode: u32,
+        aux: u32,
+        workspace: Option<&DiTSdpaWorkspace>,
+    ) -> Result<bool> {
+        let f_fa = match self.diffusion.function(c"ion_flash_attn_fp8_d128") {
+            Ok(func) => func,
+            Err(HalError::Driver {
+                code: CUDA_ERROR_NOT_FOUND,
+                ..
+            }) => return Ok(false),
+            Err(err) => return Err(err.into()),
+        };
+        let num_tiles = args.kv_len.div_ceil(32) as usize;
+        let kv_heads = args.kv_heads as usize;
+        if let Some(workspace) = workspace {
+            let Some(scratch) = workspace
+                .scratch
+                .as_ref()
+                .filter(|s| s.fits(kv_heads, num_tiles))
+            else {
+                return Ok(false);
+            };
+            unsafe { self.launch_dense_sdpa_fp8_d128(stream, args, mode, aux, f_fa, scratch)? };
+            return Ok(true);
+        }
+        let mut guard = self.sage_scratch.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_none_or(|s| !s.fits(kv_heads, num_tiles)) {
+            if let Some(scratch) = guard.as_mut() {
+                scratch.finish()?;
+            }
+            *guard = None;
+            match SageScratch::allocate(kv_heads, num_tiles) {
+                Ok(s) => *guard = Some(s),
+                Err(_) => return Ok(false),
+            }
+        }
+        let scratch = guard.as_mut().expect("just initialized");
+        scratch.wait_in(stream)?;
+        let launched =
+            unsafe { self.launch_dense_sdpa_fp8_d128(stream, args, mode, aux, f_fa, scratch) };
+        let recorded = scratch.record_use(stream);
+        launched?;
+        recorded?;
+        Ok(true)
+    }
+
+    unsafe fn launch_dense_sdpa_fp8_d128(
         &self,
         stream: &Stream,
         args: &DenseSdpaArgs,
         mut mode: u32,
         mut aux: u32,
-    ) -> Result<bool> {
+        f_fa: Function<'_>,
+        scratch: &SageScratch,
+    ) -> Result<()> {
+        let (k_fp8, v_fp8_t, k_scales, k_mean_partials, v_amax) = scratch.ptrs();
         let mut num_tiles = args.kv_len.div_ceil(32);
-        let kv_heads = args.kv_heads as usize;
-        let (k_fp8, v_fp8_t, k_scales, k_mean, v_amax) = {
-            let mut guard = self.sage_scratch.lock().unwrap_or_else(|e| e.into_inner());
-            let needs_alloc = guard
-                .as_ref()
-                .is_none_or(|s| !s.fits(kv_heads, num_tiles as usize));
-            if needs_alloc {
-                if guard.is_some() {
-                    stream.synchronize()?;
-                    *guard = None;
-                }
-                match SageScratch::allocate(kv_heads, num_tiles as usize) {
-                    Ok(s) => *guard = Some(s),
-                    Err(_) => return Ok(false),
-                }
-            }
-            guard.as_ref().expect("just initialized").ptrs()
-        };
 
-        let mean_bytes = kv_heads * 128 * 4;
         unsafe {
-            k_mean.zero_async(mean_bytes, stream)?;
-            v_amax.zero_async(mean_bytes, stream)?;
+            v_amax.zero_async(args.kv_heads as usize * 128 * 4, stream)?;
         }
 
         let (mut q, mut k, mut v, mut out) = (args.q.0, args.k.0, args.v.0, args.out.0);
         let (mut k_fp8_p, mut v_fp8_p, mut k_sc_p, mut k_mean_p, mut v_amax_p) =
-            (k_fp8.0, v_fp8_t.0, k_scales.0, k_mean.0, v_amax.0);
+            (k_fp8.0, v_fp8_t.0, k_scales.0, k_mean_partials.0, v_amax.0);
         let (mut ql, mut kvl, mut qh, mut kvh, mut scale) = (
             args.q_len,
             args.kv_len,
@@ -540,9 +692,11 @@ impl KernelOps {
             args.kv_heads,
             args.scale,
         );
-        let chunks = args.kv_len.div_ceil(2048).clamp(1, 16);
+        let mut chunks = args
+            .kv_len
+            .div_ceil(2048)
+            .clamp(1, super::SAGE_MAX_REDUCTION_CHUNKS as u32);
 
-        // Pass 1a: K channel mean
         let f_kmean = self.diffusion.function(c"ion_sage_k_mean_d128")?;
         let mut p_kmean = [
             (&raw mut k).cast::<c_void>(),
@@ -562,7 +716,6 @@ impl KernelOps {
             )?;
         }
 
-        // Pass 1b: K smooth + per-32-key-tile FP8 quantize
         let f_kq = self.diffusion.function(c"ion_sage_quantize_k_fp8_d128")?;
         let mut p_kq = [
             (&raw mut k).cast::<c_void>(),
@@ -572,6 +725,7 @@ impl KernelOps {
             (&raw mut kvl).cast::<c_void>(),
             (&raw mut kvh).cast::<c_void>(),
             (&raw mut num_tiles).cast::<c_void>(),
+            (&raw mut chunks).cast::<c_void>(),
         ];
         unsafe {
             f_kq.launch(
@@ -585,7 +739,6 @@ impl KernelOps {
             )?;
         }
 
-        // Pass 2a: V per-channel amax
         let f_vam = self.diffusion.function(c"ion_sage_v_amax_d128")?;
         let mut p_vam = [
             (&raw mut v).cast::<c_void>(),
@@ -605,7 +758,6 @@ impl KernelOps {
             )?;
         }
 
-        // Pass 2b: V per-channel FP8 quantize + tile transpose
         let f_vq = self
             .diffusion
             .function(c"ion_sage_quantize_v_trans_fp8_d128")?;
@@ -629,8 +781,6 @@ impl KernelOps {
             )?;
         }
 
-        // Pass 3: FP8 Tensor-Core FlashAttention
-        let f_fa = self.diffusion.function(c"ion_flash_attn_fp8_d128")?;
         let mut p_fa = [
             (&raw mut q).cast::<c_void>(),
             (&raw mut k_fp8_p).cast::<c_void>(),
@@ -657,11 +807,9 @@ impl KernelOps {
                 &mut p_fa,
             )?;
         }
-        Ok(true)
+        Ok(())
     }
 
-    /// # Safety
-    /// `out` must hold at least `n` F32 values.
     pub unsafe fn philox_randn_f32(
         &self,
         stream: &Stream,
@@ -686,8 +834,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// # Safety
-    /// `sample`, `v_cond`, and optional `v_uncond` must hold `n` F32 values.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn flow_euler_step_f32(
         &self,
@@ -719,10 +865,45 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Computes `out[i] = a[i] - b[i]` in BF16.
-    ///
-    /// # Safety
-    /// Buffers must hold at least `n` BF16 elements until `stream` completes.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn dit_euler_step(
+        &self,
+        stream: &Stream,
+        sample: DevicePtr,
+        velocity: DevicePtr,
+        uncond: Option<DevicePtr>,
+        mut guidance: f32,
+        mut dt: f32,
+        preview: Option<DevicePtr>,
+        mut preview_dt: f32,
+        mut n: u64,
+    ) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let func = self.diffusion.function(c"ion_dit_euler_step")?;
+        let (mut sample, mut velocity) = (sample.0, velocity.0);
+        let mut uncond = uncond.map_or(0, |ptr| ptr.0);
+        let mut preview = preview.map_or(0, |ptr| ptr.0);
+        let mut params = [
+            (&raw mut sample).cast::<c_void>(),
+            (&raw mut velocity).cast::<c_void>(),
+            (&raw mut uncond).cast::<c_void>(),
+            (&raw mut guidance).cast::<c_void>(),
+            (&raw mut dt).cast::<c_void>(),
+            (&raw mut preview).cast::<c_void>(),
+            (&raw mut preview_dt).cast::<c_void>(),
+            (&raw mut n).cast::<c_void>(),
+        ];
+        let cfg = LaunchConfig {
+            grid: [n.div_ceil(BLOCK_1D as u64) as u32, 1, 1],
+            block: [BLOCK_1D, 1, 1],
+            shared_mem_bytes: 0,
+        };
+        unsafe { func.launch(stream, cfg, &mut params)? };
+        Ok(())
+    }
+
     pub unsafe fn sub_bf16(
         &self,
         stream: &Stream,
@@ -751,10 +932,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Reduces `sum(|a - b|)` into `sums_f32[0]` and `sum(|b|)` into `sums_f32[1]` on GPU.
-    ///
-    /// # Safety
-    /// `a`/`b` must hold `n` BF16 elements and `sums_f32` must hold 2 F32 floats.
     pub unsafe fn l1_diff_bf16(
         &self,
         stream: &Stream,
@@ -787,10 +964,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// In-place row softmax on `x[rows, cols]` BF16 with pre-scale `scale`.
-    ///
-    /// # Safety
-    /// `x` must hold `rows * cols` BF16 elements until `stream` completes.
     pub unsafe fn softmax_rows_bf16(
         &self,
         stream: &Stream,
@@ -819,10 +992,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Elementwise SiLU `out[i] = silu(x[i])` in BF16 (`out` may alias `x`).
-    ///
-    /// # Safety
-    /// `x` and `out` must hold at least `n` BF16 elements until `stream` completes.
     pub unsafe fn silu_bf16(
         &self,
         stream: &Stream,
@@ -849,11 +1018,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Concatenates `a[rows, cols_a]` and `b[rows, cols_b]` along columns into
-    /// `out[rows, cols_a + cols_b]` in BF16.
-    ///
-    /// # Safety
-    /// Buffers must hold the specified BF16 shapes until `stream` completes.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn concat_cols_bf16(
         &self,

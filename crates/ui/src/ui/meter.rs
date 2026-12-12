@@ -1,5 +1,3 @@
-//! A ratio against its limit. The fill is neutral until the ratio needs attention.
-
 use gpui::{Div, IntoElement, ParentElement, Rgba, SharedString, Styled, div, px, relative};
 
 use super::panel::{field_label, value_text};
@@ -13,7 +11,6 @@ pub enum Severity {
 }
 
 impl Severity {
-    /// Grades `fraction` against the levels where it starts to matter.
     pub fn of(fraction: f32, warning_at: f32, critical_at: f32) -> Self {
         if fraction >= critical_at {
             return Self::Critical;
@@ -57,7 +54,6 @@ pub fn meter(fraction: f32, severity: Severity) -> Div {
         )
 }
 
-/// A meter with the reading's name and value above it.
 pub fn gauge(
     label: impl Into<SharedString>,
     value: impl IntoElement,

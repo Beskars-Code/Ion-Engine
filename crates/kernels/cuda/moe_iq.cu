@@ -1,6 +1,3 @@
-// GGML importance-quantized expert blocks. Dequantization equations are
-// adapted from ggml-org/llama.cpp, ggml/src/ggml-quants.c at
-// d2640767401fd480bd939b18209b460b57a648a4. See iq_codebooks.cuh for MIT notice.
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -32,7 +29,6 @@ __device__ __forceinline__ uint16_t word(const uint8_t* p) {
     return *reinterpret_cast<const uint16_t*>(p);
 }
 
-// All blocks are 2-byte aligned. The auxiliary word can cross a 4-byte boundary.
 __device__ __forceinline__ uint32_t word_pair(const uint8_t* p) {
     return word(p) | (uint32_t(word(p + 2)) << 16);
 }
@@ -45,8 +41,6 @@ __device__ __forceinline__ unsigned parity_signs(unsigned index) {
     return index | ((__popc(index) & 1u) << 7);
 }
 
-// A warp decodes 256 weights; each lane owns eight consecutive values.
-// GGML stores separate 32-value sub-block scales, codebook indices and signs.
 struct IqGroup {
     uint64_t grid;
     unsigned signs;
@@ -199,10 +193,8 @@ __device__ __forceinline__ void gate_up(
 __device__ __forceinline__ unsigned output_row() {
     return blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
 }
-} // namespace ion_iq
+}
 
-// These entry points share the existing grouped and tiled launch ABI. The
-// block carries all quantization metadata, so external scale tables are unused.
 using namespace ion_iq;
 
 extern "C" __global__ void ion_moe_grouped_gate_up_swiglu_quant(
@@ -213,7 +205,13 @@ extern "C" __global__ void ion_moe_grouped_gate_up_swiglu_quant(
     const unsigned row = output_row();
     if (row >= inter || blockIdx.z >= tokens) return;
     const unsigned routes[1] = {blockIdx.z * topk + blockIdx.y};
-    gate_up(experts[ids[routes[0]]], x, routes, 1, activations, row, topk, hidden, inter, format);
+    const unsigned expert = ids[routes[0]];
+    if (expert == 0xFFFFFFFFu) {
+        if (threadIdx.x % 32 == 0) activations[size_t(routes[0]) * inter + row] =
+            __float2bfloat16(0.0f);
+        return;
+    }
+    gate_up(experts[expert], x, routes, 1, activations, row, topk, hidden, inter, format);
 }
 
 extern "C" __global__ void ion_moe_grouped_down_accum_quant(
@@ -227,9 +225,11 @@ extern "C" __global__ void ion_moe_grouped_down_accum_quant(
     float sum = 0;
     for (unsigned rank = 0; rank < topk; ++rank) {
         const unsigned route = token * topk + rank;
+        const unsigned expert = ids[route];
+        if (expert == 0xFFFFFFFFu) continue;
         const bf16* input[1] = {activations + size_t(route) * inter};
         float dot[1];
-        project_row(experts[ids[route]], row, format, inter, input, 1, dot);
+        project_row(experts[expert], row, format, inter, input, 1, dot);
         if (threadIdx.x % 32 == 0)
             sum = fmaf(weights[route], __bfloat162float(__float2bfloat16(dot[0])), sum);
     }
@@ -291,9 +291,6 @@ extern "C" __global__ void ion_moe_tiled_down_accum_quant(
 }
 
 namespace ion_iq {
-// The short Q8 path uses the same integer-dot decomposition as qwen4_fast
-// csrc/ggml_iq_common.cuh (Apache-2.0, revision 19858204b4f018a0c97e6d4078afcffe730aa13a).
-// Ion stores FP32 activation scales alongside 32 signed Q8 codes.
 struct Q8Group {
     float scale;
     int8_t quants[32];
@@ -321,9 +318,6 @@ __device__ __forceinline__ int signed_four(uint32_t bits, unsigned signs) {
     return static_cast<int>(__vsub4(bits ^ mask, mask));
 }
 
-// At eight tokens and eight experts per token, reuse one route's Q8 inputs
-// across four adjacent IQ3_S down rows. Each row retains its own FP32 sum
-// and the same ordered 32-lane reduction as short_projection.
 extern "C" __global__ void ion_iq3s_q8_down_four_rows(
     const uint8_t* const* experts, const Q8Group* x, const unsigned* ids,
     bf16* out, unsigned, unsigned, unsigned
@@ -332,7 +326,9 @@ extern "C" __global__ void ion_iq3s_q8_down_four_rows(
     const unsigned lane = threadIdx.x % 32;
     const unsigned row = output_row() * Rows;
     const unsigned route = blockIdx.y;
-    const uint8_t* expert = experts[ids[route]];
+    const unsigned expert_id = ids[route];
+    if (expert_id == 0xFFFFFFFFu) return;
+    const uint8_t* expert = experts[expert_id];
     float sums[Rows] = {};
     #pragma unroll
     for (unsigned b = 0; b < K / 256; ++b) {
@@ -370,9 +366,6 @@ __device__ __forceinline__ unsigned pop_route(unsigned& lo, unsigned& hi) {
     return route;
 }
 
-// One warp owns an output row. Decode each packed group once and use it for
-// every route to the expert. Switching GGML type outside both hot loops keeps
-// block strides and format-specific decode math compile-time constants.
 template <Format Gate, bool GateUp, bool Q8, Format Up = Gate>
 __device__ __forceinline__ void short_projection(
     const uint8_t* const* experts, const void* x, const unsigned* ids, bf16* out,
@@ -382,6 +375,12 @@ __device__ __forceinline__ void short_projection(
     constexpr unsigned Out = GateUp ? 512 : 2048;
     const unsigned lane = threadIdx.x % 32, row = output_row();
     const unsigned first = blockIdx.y, expert = ids[first];
+    if (expert == 0xFFFFFFFFu) {
+        if constexpr (GateUp) {
+            if (lane == 0) out[first * Out + row] = __float2bfloat16(0.0f);
+        }
+        return;
+    }
     const unsigned low = __ballot_sync(0xffffffffu, lane < routes && ids[lane] == expert);
     const unsigned high = __ballot_sync(0xffffffffu, lane + 32 < routes && ids[lane + 32] == expert);
     if (first != (low ? __ffs(low) - 1 : 32 + __ffs(high) - 1)) return;
@@ -486,7 +485,7 @@ __device__ __forceinline__ void dispatch_short(
     }
     #undef ION_IQ_PROJECTION
 }
-} // namespace ion_iq
+}
 
 #define ION_IQ_ENTRY(name, gate_up, q8) \
 extern "C" __global__ void name(const uint8_t* const* experts, const void* x, const unsigned* ids, \

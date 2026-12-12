@@ -1,5 +1,3 @@
-//! The error banner and the passing note, shown on every page.
-
 use gpui::{
     Context, Div, ParentElement, SharedString, StatefulInteractiveElement, Styled, div, px,
 };
@@ -9,8 +7,6 @@ use crate::theme;
 use crate::ui::{self, ButtonKind, Tone};
 
 impl IonStudioApp {
-    /// `blocker` is a problem the current screen cannot dismiss, such as a bad attachment.
-    /// It shows only when there is no error of the app's own.
     pub(super) fn render_notices(
         &self,
         blocker: Option<&str>,
@@ -54,10 +50,6 @@ impl IonStudioApp {
 }
 
 fn notice(tone: Tone, message: impl Into<SharedString>) -> Div {
-    let (wash, edge) = match tone {
-        Tone::Err => (theme::err_dim(), theme::err()),
-        _ => (theme::ok_dim(), theme::ok()),
-    };
     div()
         .min_h(px(36.0))
         .pl_3()
@@ -66,9 +58,9 @@ fn notice(tone: Tone, message: impl Into<SharedString>) -> Div {
         .items_center()
         .gap_2()
         .rounded_md()
-        .bg(wash)
+        .bg(theme::surface())
         .border_1()
-        .border_color(edge)
+        .border_color(theme::hairline())
         .text_size(px(12.0))
         .child(ui::status_dot(tone))
         .child(div().flex_1().min_w_0().py_2().child(message.into()))

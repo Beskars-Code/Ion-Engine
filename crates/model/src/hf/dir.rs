@@ -4,17 +4,12 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{ModelError, Result};
 
-/// A checkpoint directory holding `config.json`, `tokenizer.json`, and
-/// safetensors shards.
 #[derive(Clone, Debug)]
 pub struct ModelDir {
     root: PathBuf,
 }
 
 impl ModelDir {
-    /// Accepts a local directory, or an `org/name` id resolved through the
-    /// HuggingFace hub cache (`HF_HUB_CACHE`, `HF_HOME/hub`, or
-    /// `~/.cache/huggingface/hub`) at its `main` revision.
     pub fn resolve(spec: &str) -> Result<Self> {
         let path = Path::new(spec);
         if path.is_dir() {
@@ -36,7 +31,6 @@ impl ModelDir {
         if direct.is_file() {
             return direct;
         }
-        // Official Qwen4 checkpoints ship HF tokenizer JSON under `tokenizer-compat/` (F19).
         let compat = self.root.join("tokenizer-compat").join("tokenizer.json");
         if compat.is_file() {
             return compat;

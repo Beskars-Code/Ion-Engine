@@ -1,5 +1,3 @@
-//! The time-series charts: every chart shares the page's range, so their time axes agree.
-
 use std::time::Duration;
 
 use gpui::{Div, ParentElement, Rgba, Styled, div, px};
@@ -112,7 +110,6 @@ pub fn trends(store: &TelemetryStore, span: Duration) -> Div {
         ))
 }
 
-/// Text models decode tokens and media models denoise steps: chart the one that applies.
 fn throughput(resident: Option<ModelKind>) -> (&'static str, Entry, Unit, f32) {
     if matches!(
         resident,
@@ -149,7 +146,6 @@ fn series(store: &TelemetryStore, (label, metric): Entry, color: Rgba, span: Dur
     }
 }
 
-/// A chart in a titled card. A lone series has no legend, so its live value sits by the title.
 fn chart_card(title: &'static str, chart: LineChart) -> Div {
     let live = chart
         .series

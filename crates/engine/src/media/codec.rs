@@ -1,10 +1,7 @@
-//! Image (PNG/JPEG/WebP), Audio (16-bit PCM WAV), and Video (MJPEG+PCM AVI
-//! with optional `ffmpeg` H.264/AAC MP4 remux) encoding and decoding.
-
 use std::fs::{self, File, OpenOptions};
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use image::{ImageFormat, ImageReader, RgbaImage};
@@ -14,7 +11,6 @@ use crate::error::{EngineError, Result};
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Reads image dimensions from the encoded header without decoding pixels.
 pub fn inspect_image_dimensions(bytes: &[u8]) -> Result<(u32, u32)> {
     let reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
@@ -24,8 +20,6 @@ pub fn inspect_image_dimensions(bytes: &[u8]) -> Result<(u32, u32)> {
         .map_err(|e| EngineError::InvalidMediaRequest(format!("cannot read image dimensions: {e}")))
 }
 
-/// Decodes PNG, JPEG, or WebP bytes into an RGBA8 [`ImageBuffer`] after verifying
-/// header dimensions stay within `(max_dim, max_pixels)`.
 pub fn decode_image_bytes_checked(
     bytes: &[u8],
     max_dim: u32,
@@ -46,7 +40,6 @@ pub fn decode_image_bytes_checked(
     decode_image_bytes(bytes)
 }
 
-/// Decodes PNG, JPEG, or WebP bytes into an RGBA8 [`ImageBuffer`].
 pub fn decode_image_bytes(bytes: &[u8]) -> Result<ImageBuffer> {
     let img = image::load_from_memory(bytes)
         .map_err(|e| EngineError::InvalidMediaRequest(format!("invalid image bytes: {e}")))?
@@ -62,11 +55,13 @@ pub fn load_image_file(path: &Path) -> Result<ImageBuffer> {
     decode_image_bytes(&bytes)
 }
 
-/// Encodes an RGBA8 [`ImageBuffer`] as PNG bytes.
 pub fn encode_png_bytes(img: &ImageBuffer) -> Result<Vec<u8>> {
-    let rgba = RgbaImage::from_raw(img.width, img.height, img.rgba.clone()).ok_or_else(|| {
-        EngineError::InvalidMediaRequest("invalid RGBA buffer dimensions".into())
-    })?;
+    let rgba = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(
+        img.width,
+        img.height,
+        img.rgba.as_slice(),
+    )
+    .ok_or_else(|| EngineError::InvalidMediaRequest("invalid RGBA buffer dimensions".into()))?;
     let mut buf = Cursor::new(Vec::new());
     rgba.write_to(&mut buf, ImageFormat::Png)
         .map_err(|e| EngineError::InvalidMediaRequest(format!("PNG encode failed: {e}")))?;
@@ -83,14 +78,12 @@ pub fn save_png_file(img: &ImageBuffer, path: &Path) -> Result<()> {
     })
 }
 
-/// Bilinearly resizes an RGBA8 image to `target_w x target_h`.
 pub fn resize_image(img: &ImageBuffer, target_w: u32, target_h: u32) -> Result<ImageBuffer> {
     if img.width == target_w && img.height == target_h {
         return Ok(img.clone());
     }
-    let rgba = RgbaImage::from_raw(img.width, img.height, img.rgba.clone()).ok_or_else(|| {
-        EngineError::InvalidMediaRequest("invalid RGBA buffer dimensions".into())
-    })?;
+    let rgba = RgbaImage::from_raw(img.width, img.height, img.rgba.clone())
+        .ok_or_else(|| EngineError::InvalidMediaRequest("invalid RGBA buffer dimensions".into()))?;
     let resized = image::imageops::resize(
         &rgba,
         target_w,
@@ -100,7 +93,6 @@ pub fn resize_image(img: &ImageBuffer, target_w: u32, target_h: u32) -> Result<I
     ImageBuffer::new(target_w, target_h, resized.into_raw())
 }
 
-/// Encodes interleaved F32 PCM (`[-1.0, 1.0]`) as standard 16-bit PCM WAV bytes.
 pub fn encode_wav_bytes(audio: &AudioBuffer) -> Vec<u8> {
     let num_samples = audio.samples.len();
     let data_bytes = (num_samples * 2) as u32;
@@ -113,7 +105,7 @@ pub fn encode_wav_bytes(audio: &AudioBuffer) -> Vec<u8> {
     out.extend_from_slice(b"WAVE");
     out.extend_from_slice(b"fmt ");
     out.extend_from_slice(&16u32.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&1u16.to_le_bytes());
     out.extend_from_slice(&audio.channels.to_le_bytes());
     out.extend_from_slice(&audio.sample_rate.to_le_bytes());
     out.extend_from_slice(&byte_rate.to_le_bytes());
@@ -137,30 +129,26 @@ pub fn save_wav_file(audio: &AudioBuffer, path: &Path) -> Result<()> {
     })
 }
 
-/// Writes a generated video (and optional stereo audio) to disk.
-///
-/// Writes a pure-Rust MJPEG AVI (plus sibling `.wav` if audio is present), or
-/// remuxes to H.264/AAC MP4 through `ffmpeg` when `path` ends with `.mp4`.
-/// Never silently writes AVI bytes into an `.mp4` path.
 pub fn save_video_output(video: &VideoOutput, path: &Path) -> Result<()> {
     if video.frames.is_empty() {
-        return Err(EngineError::InvalidMediaRequest("video has 0 frames".into()));
+        return Err(EngineError::InvalidMediaRequest(
+            "video has 0 frames".into(),
+        ));
     }
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         let _ = fs::create_dir_all(parent);
     }
-    let avi_bytes = encode_mjpeg_avi(video)?;
     let wants_mp4 = path
         .extension()
         .and_then(|s| s.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("mp4"));
 
     if wants_mp4 {
-        let wav_bytes = video.audio.as_ref().map(encode_wav_bytes);
-        return remux_avi_to_mp4(path, &avi_bytes, wav_bytes.as_deref());
+        return save_mp4(video, path);
     }
+    let avi_bytes = encode_mjpeg_avi(video)?;
     fs::write(path, avi_bytes).map_err(|e| {
         EngineError::InvalidMediaRequest(format!("cannot write {}: {e}", path.display()))
     })?;
@@ -168,6 +156,100 @@ pub fn save_video_output(video: &VideoOutput, path: &Path) -> Result<()> {
         save_wav_file(audio, &path.with_extension("wav"))?;
     }
     Ok(())
+}
+
+fn save_mp4(video: &VideoOutput, path: &Path) -> Result<()> {
+    let (width, height) = (video.frames[0].width, video.frames[0].height);
+    let frame_bytes = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4));
+    if width == 0
+        || height == 0
+        || video.frames.iter().any(|frame| {
+            frame.width != width || frame.height != height || Some(frame.rgba.len()) != frame_bytes
+        })
+    {
+        return Err(EngineError::InvalidMediaRequest(
+            "video frames must have matching dimensions and valid RGBA buffers".into(),
+        ));
+    }
+
+    let dir = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let wav = video
+        .audio
+        .as_ref()
+        .map(|audio| create_unique_temp_file(dir, "wav", &encode_wav_bytes(audio)))
+        .transpose()?;
+    let output = create_unique_temp_file(dir, "mp4", &[])?;
+    let dimensions = format!("{width}x{height}");
+    let fps = video.fps.max(1).to_string();
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args([
+        "-y",
+        "-loglevel",
+        "error",
+        "-f",
+        "rawvideo",
+        "-pixel_format",
+        "rgb24",
+        "-video_size",
+        &dimensions,
+        "-framerate",
+        &fps,
+        "-i",
+        "pipe:0",
+    ]);
+    if let Some(wav) = &wav {
+        cmd.arg("-i").arg(&wav.0);
+        cmd.args(["-c:a", "aac", "-b:a", "192k"]);
+    }
+    cmd.args([
+        "-vf",
+        "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+        "-c:v",
+        "libx264",
+        "-crf",
+        "16",
+        "-preset",
+        "medium",
+        "-pix_fmt",
+        "yuv420p",
+        "-movflags",
+        "+faststart",
+    ]);
+    let mut child = cmd
+        .arg(&output.0)
+        .stdin(Stdio::piped())
+        .spawn()
+        .map_err(|err| {
+            EngineError::InvalidMediaRequest(format!("cannot start ffmpeg for MP4 encoding: {err}"))
+        })?;
+    let mut stdin = child.stdin.take().unwrap();
+    let mut rgb = Vec::with_capacity(frame_bytes.unwrap() / 4 * 3);
+    let written = video.frames.iter().try_for_each(|frame| {
+        rgb.clear();
+        for pixel in frame.rgba.chunks_exact(4) {
+            rgb.extend_from_slice(&pixel[..3]);
+        }
+        stdin.write_all(&rgb)
+    });
+    drop(stdin);
+    let status = child.wait().map_err(|err| {
+        EngineError::InvalidMediaRequest(format!("cannot wait for ffmpeg: {err}"))
+    })?;
+    if !status.success() {
+        return Err(EngineError::InvalidMediaRequest(format!(
+            "ffmpeg MP4 encoding failed ({status})"
+        )));
+    }
+    written
+        .and_then(|()| fs::rename(&output.0, path))
+        .map_err(|err| {
+            EngineError::InvalidMediaRequest(format!("cannot write {}: {err}", path.display()))
+        })
 }
 
 struct TempFileGuard(PathBuf);
@@ -212,8 +294,6 @@ fn create_unique_temp_file(dir: &Path, ext: &str, bytes: &[u8]) -> Result<TempFi
     ))
 }
 
-/// Remuxes AVI video bytes and optional WAV audio bytes into an H.264/AAC MP4
-/// using exclusively created temporary files that are cleaned up on exit.
 pub fn remux_avi_to_mp4(dst: &Path, avi_bytes: &[u8], wav_bytes: Option<&[u8]>) -> Result<()> {
     let temp_dir = dst
         .parent()
@@ -233,7 +313,9 @@ pub fn remux_avi_to_mp4(dst: &Path, avi_bytes: &[u8], wav_bytes: Option<&[u8]>) 
     if let Some(wav) = &tmp_wav {
         cmd.arg("-i").arg(&wav.0);
     }
-    cmd.args(["-c:v", "libx264", "-crf", "16", "-preset", "medium", "-pix_fmt", "yuv420p"]);
+    cmd.args([
+        "-c:v", "libx264", "-crf", "16", "-preset", "medium", "-pix_fmt", "yuv420p",
+    ]);
     if tmp_wav.is_some() {
         cmd.args(["-c:a", "aac", "-b:a", "192k", "-shortest"]);
     }
@@ -250,7 +332,6 @@ pub fn remux_avi_to_mp4(dst: &Path, avi_bytes: &[u8], wav_bytes: Option<&[u8]>) 
     }
 }
 
-/// Pure-Rust Motion-JPEG AVI container encoder (zero external binaries needed).
 pub fn encode_mjpeg_avi(video: &VideoOutput) -> Result<Vec<u8>> {
     let width = video.frames[0].width;
     let height = video.frames[0].height;
@@ -291,9 +372,8 @@ pub fn encode_mjpeg_avi(video: &VideoOutput) -> Result<Vec<u8>> {
 }
 
 fn encode_jpeg_bytes(img: &ImageBuffer) -> Result<Vec<u8>> {
-    let rgba = RgbaImage::from_raw(img.width, img.height, img.rgba.clone()).ok_or_else(|| {
-        EngineError::InvalidMediaRequest("invalid frame RGBA buffer".into())
-    })?;
+    let rgba = RgbaImage::from_raw(img.width, img.height, img.rgba.clone())
+        .ok_or_else(|| EngineError::InvalidMediaRequest("invalid frame RGBA buffer".into()))?;
     let rgb = image::DynamicImage::ImageRgba8(rgba).to_rgb8();
     let mut out = Vec::new();
     let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 95);
@@ -316,10 +396,10 @@ fn build_avi_hdrl(width: u32, height: u32, fps: u32, frames: u32) -> Vec<u8> {
         usec_per_frame,
         0,
         0,
-        0x10, // AVIF_HASINDEX
+        0x10,
         frames,
         0,
-        1, // 1 stream
+        1,
         0,
         width,
         height,
@@ -375,14 +455,13 @@ fn build_avi_idx1(offsets: &[(u32, u32)]) -> Vec<u8> {
     let mut idx = Vec::with_capacity(offsets.len() * 16);
     for &(off, len) in offsets {
         idx.extend_from_slice(b"00dc");
-        idx.extend_from_slice(&0x10u32.to_le_bytes()); // AVIIF_KEYFRAME
+        idx.extend_from_slice(&0x10u32.to_le_bytes());
         idx.extend_from_slice(&off.to_le_bytes());
         idx.extend_from_slice(&len.to_le_bytes());
     }
     idx
 }
 
-/// Helper to write raw frame PNGs when exporting a frame folder.
 pub fn save_frame_sequence(frames: &[ImageBuffer], dir: &Path) -> Result<()> {
     fs::create_dir_all(dir).map_err(|e| {
         EngineError::InvalidMediaRequest(format!("cannot create {}: {e}", dir.display()))
@@ -399,11 +478,6 @@ pub fn save_frame_sequence(frames: &[ImageBuffer], dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Fast CPU-only latent-to-PNG preview of a FlowMatch `x0_hat` estimate (`[h, w, c]`).
-///
-/// Extracts the top 3 orthogonal spatial principal axes via 6-step deflated power
-/// iteration (zero extra VRAM, <2 ms on CPU), maps them to a crisp perceptual RGB
-/// preview with `[p2, p98]` contrast stretch, and bilinearly scales to `max_dim`.
 pub fn encode_latent_preview_png(
     latents_hwc: &[f32],
     h: usize,
@@ -423,11 +497,6 @@ pub fn encode_latent_preview_png(
     encode_rgba_png(&scaled)
 }
 
-/// Fast CPU-only multi-frame filmstrip preview of MiniMax-H3 `x0_hat` video patches (`[lt, ph, pw, c*4]`).
-///
-/// Unpatchifies up to 4 evenly spaced latent frames (`2x2` spatial patches), fits one
-/// shared 3-axis projection across all sampled frames for temporal consistency, and
-/// composites them horizontally with crisp 2 px dividers.
 pub fn encode_video_latent_filmstrip_png(
     vid_patches: &[f32],
     lt: usize,

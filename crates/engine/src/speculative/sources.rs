@@ -1,25 +1,15 @@
-//! Draft sources for speculative decoding (M5):
-//! - [`MtpDraftSource`]: native Qwen4 Multi-Token Prediction GPU head.
-//! - [`NgramDraftSource`]: zero-weight prompt + history n-gram suffix lookup.
-//! - [`SmallDraftModelSource`]: auxiliary smaller [`Qwen4Runtime`] draft model.
-//! - [`HybridDraftSource`]: composes n-gram lookup, optional draft model, and MTP head.
-
 use super::DraftBlock;
 use super::sam::SamDraftSource;
 use crate::error::Result;
 use crate::runtime::Qwen4Runtime;
 use crate::scheduler::{SamplingParams, SequenceId};
 
-/// One proposed candidate token from a [`DraftSource`].
 #[derive(Clone, Debug)]
 pub struct DraftToken {
     pub token: u32,
-    /// Full draft probability distribution over `vocab_size` when stochastic
-    /// rejection sampling (`temperature > 0`) is active; `None` for greedy.
     pub probs: Option<Vec<f32>>,
 }
 
-/// Context passed into [`DraftSource::draft`] for one sequence.
 pub struct DraftContext<'a> {
     pub runtime: &'a mut Qwen4Runtime,
     pub seq_id: SequenceId,
@@ -27,8 +17,6 @@ pub struct DraftContext<'a> {
     pub sampling: &'a SamplingParams,
 }
 
-/// Named extension seam for candidate token generators feeding
-/// [`super::SpeculativeMtpDecode`].
 pub trait DraftSource {
     fn name(&self) -> &'static str;
     fn draft(&mut self, ctx: &mut DraftContext<'_>, depth: usize) -> Result<Vec<DraftToken>>;
@@ -44,7 +32,6 @@ pub trait DraftSource {
     fn on_release(&mut self, _id: SequenceId) {}
 }
 
-/// Native Qwen4 Multi-Token Prediction (MTP) head running directly on GPU.
 #[derive(Default)]
 pub struct MtpDraftSource;
 
@@ -67,7 +54,6 @@ impl DraftSource for MtpDraftSource {
     }
 }
 
-/// Prompt + generated-history n-gram suffix lookup (zero extra weights or GPU ops).
 pub struct NgramDraftSource {
     max_ngram: usize,
     min_ngram: usize,
@@ -104,7 +90,6 @@ impl DraftSource for NgramDraftSource {
             return Ok(Vec::new());
         };
         let vocab = ctx.runtime.vocab_size();
-        // Combined history including `last_token` at the tail.
         let mut full = Vec::with_capacity(history.len() + 1);
         full.extend_from_slice(history);
         full.push(ctx.last_token);
@@ -115,7 +100,6 @@ impl DraftSource for NgramDraftSource {
 
         for n in (self.min_ngram..=self.max_ngram.min(len - 1)).rev() {
             let needle = &full[len - n..];
-            // Scan backwards so the most recent matching context wins.
             let max_start = len - n - 1;
             for start in (0..=max_start).rev() {
                 if &full[start..start + n] == needle {
@@ -140,7 +124,6 @@ impl DraftSource for NgramDraftSource {
     }
 }
 
-/// Auxiliary smaller [`Qwen4Runtime`] used as an independent draft model.
 pub struct SmallDraftModelSource {
     draft_runtime: Qwen4Runtime,
 }
@@ -157,8 +140,6 @@ impl DraftSource for SmallDraftModelSource {
     }
 
     fn on_prefill(&mut self, _id: SequenceId, _tokens: &[u32]) -> Result<()> {
-        // Allocate draft slots lazily only during single-sequence `draft()` so
-        // concurrent non-speculative requests never exhaust draft slots (F11).
         Ok(())
     }
 
@@ -228,9 +209,6 @@ impl DraftSource for SmallDraftModelSource {
     }
 }
 
-/// Default composed draft source: checks the O(1) suffix automaton first (free on exact
-/// multi-turn/code/prompt matches), then delegates to DFlash2 dynamic trees / linear drafts,
-/// an attached [`SmallDraftModelSource`], or the native [`MtpDraftSource`].
 pub struct HybridDraftSource {
     sam: SamDraftSource,
     mtp: MtpDraftSource,
@@ -239,7 +217,6 @@ pub struct HybridDraftSource {
 
 impl HybridDraftSource {
     fn dflash_sam(&mut self, ctx: &DraftContext<'_>, depth: usize) -> Option<Vec<DraftToken>> {
-        // Prefer the trained drafter unless an exact >=4-token suffix yields a full continuation.
         let (matched, rows) = self.sam.query(ctx, depth);
         (matched >= 4 && rows.len() >= depth.min(4)).then_some(rows)
     }
@@ -262,17 +239,33 @@ impl DraftSource for HybridDraftSource {
                 && !(ctx.runtime.stochastic_dflash_enabled()
                     && ctx.sampling.temperature > 0.0
                     && ctx.sampling.top_k != 1)
-                && let Some(tree) =
-                    ctx.runtime
-                        .draft_dflash_tree(ctx.seq_id, ctx.last_token, 1.0)?
             {
-                let merged = if let Some(rows) = sam_rows {
-                    let sam_tokens: Vec<u32> = rows.iter().map(|r| r.token).collect();
-                    tree.merge_branch(&sam_tokens)
+                let sam_tokens: Vec<u32> = sam_rows
+                    .as_ref()
+                    .map(|rows| rows.iter().map(|r| r.token).collect())
+                    .unwrap_or_default();
+                let tree_temp = if ctx.sampling.top_k == 1 || ctx.sampling.temperature <= 0.0 {
+                    1.0
                 } else {
-                    tree
+                    ctx.sampling.temperature
                 };
-                return Ok(DraftBlock::Tree(merged));
+                if ctx.runtime.fused_dflash_tree_enabled(ctx.seq_id) {
+                    return Ok(DraftBlock::FusedDflashTree {
+                        sam_tokens,
+                        tree_temp,
+                    });
+                }
+                if let Some(tree) =
+                    ctx.runtime
+                        .draft_dflash_tree(ctx.seq_id, ctx.last_token, tree_temp)?
+                {
+                    let merged = if !sam_tokens.is_empty() {
+                        tree.merge_branch(&sam_tokens)
+                    } else {
+                        tree
+                    };
+                    return Ok(DraftBlock::Tree(merged));
+                }
             }
             if let Some(rows) = sam_rows {
                 return Ok(DraftBlock::Tokens(rows));
@@ -331,7 +324,6 @@ impl DraftSource for HybridDraftSource {
     }
 
     fn draft(&mut self, ctx: &mut DraftContext<'_>, depth: usize) -> Result<Vec<DraftToken>> {
-        // 1. Zero-compute suffix automaton lookup when an exact suffix matches.
         if ctx.runtime.has_dflash() {
             if let Some(rows) = self.dflash_sam(ctx, depth) {
                 return Ok(rows);
@@ -347,14 +339,12 @@ impl DraftSource for HybridDraftSource {
         if !sam_drafts.is_empty() {
             return Ok(sam_drafts);
         }
-        // 2. Optional auxiliary small draft model.
         if let Some(sd) = &mut self.small_draft {
             let sd_drafts = sd.draft(ctx, depth)?;
             if !sd_drafts.is_empty() {
                 return Ok(sd_drafts);
             }
         }
-        // 3. Native GPU MTP head.
         self.mtp.draft(ctx, depth)
     }
 }

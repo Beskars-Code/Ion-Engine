@@ -1,11 +1,5 @@
-//! Host CPU and memory counters read from the operating system.
-
 use crate::device::host_memory;
 
-/// One reading of the host counters; a counter the OS cannot report is `None`.
-///
-/// Both CPU figures are on a 0..100 scale of whole-machine capacity and need a
-/// previous sample to compare against, so they are `None` on the first one.
 #[derive(Clone, Debug)]
 pub struct HostSample {
     pub logical_cpus: usize,
@@ -16,7 +10,6 @@ pub struct HostSample {
     pub process_rss_bytes: Option<u64>,
 }
 
-/// Cumulative CPU time in one OS unit, summed over every logical CPU.
 #[derive(Clone, Copy)]
 struct CpuCounters {
     busy: u64,
@@ -124,7 +117,6 @@ mod imp {
 
     pub fn cpu_counters() -> Option<CpuCounters> {
         let (mut idle, mut kernel, mut user) = Default::default();
-        // SAFETY: the three out-pointers are valid FILETIME locals.
         if unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) } == 0 {
             return None;
         }
@@ -138,7 +130,6 @@ mod imp {
 
     fn process_ticks() -> Option<u64> {
         let (mut creation, mut exit, mut kernel, mut user) = Default::default();
-        // SAFETY: the pseudo-handle is always valid; the out-pointers are FILETIME locals.
         let ok = unsafe {
             GetProcessTimes(
                 GetCurrentProcess(),
@@ -157,7 +148,6 @@ mod imp {
             size,
             ..Default::default()
         };
-        // SAFETY: the pseudo-handle is always valid; `counters` has the size passed.
         let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size) };
         (ok != 0).then_some(counters.working_set_size as u64)
     }
@@ -209,7 +199,6 @@ mod imp {
     pub fn process_rss_bytes() -> Option<u64> {
         let statm = fs::read_to_string("/proc/self/statm").ok()?;
         let pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
-        // SAFETY: `sysconf` only reads a system constant.
         let page_size = unsafe { sysconf(SC_PAGESIZE) };
         Some(pages * u64::try_from(page_size).ok()?)
     }

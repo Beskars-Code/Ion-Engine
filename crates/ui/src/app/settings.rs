@@ -1,5 +1,3 @@
-//! The composer's settings: the chip that sums them up and the section it opens.
-
 use gpui::{
     Context, Div, InteractiveElement, ParentElement, SharedString, Stateful,
     StatefulInteractiveElement, Styled, div, px,
@@ -11,32 +9,37 @@ use ion_model::{ModelCapability, ModelKind};
 use super::IonStudioApp;
 use super::composer::footer_chip;
 use crate::draft::{
-    CHAT_MAX_TOKEN_PRESETS, CHAT_TEMP_PRESETS, DEFAULT_NEGATIVE_PROMPT, IMAGE_QUALITY_PRESETS,
+    CHAT_CONTEXT_PRESETS, CHAT_MAX_TOKEN_PRESETS, CHAT_REASONING_PRESETS, CHAT_TEMP_PRESETS,
     IMAGE_RESOLUTIONS, MESH_FACE_PRESETS, MESH_STAGES, MESH_STEP_PRESETS, VIDEO_FRAME_PRESETS,
-    VIDEO_QUALITY_PRESETS, VIDEO_RESOLUTIONS,
+    VIDEO_RESOLUTIONS,
 };
 use crate::theme;
 use crate::ui::{self, ButtonKind};
 
 const OPTION_CHIP_HEIGHT: f32 = 30.0;
-/// Tall enough for a framed one-line input.
 const STAGE_ROW_HEIGHT: f32 = 36.0;
 const GUIDANCE_INPUT_WIDTH: f32 = 64.0;
 
 impl IonStudioApp {
-    /// Shows the settings in one line. A click opens them above the prompt.
     pub(super) fn render_settings_chip(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let summary = self.draft().compact_summary(
             self.selected_kind,
             self.selected_has_capability(ModelCapability::Audio),
         );
         let chip = footer_chip("settings-chip", self.show_settings)
-            .flex_none()
+            .w(px(248.0))
+            .min_w_0()
             .on_click(cx.listener(|this, _, _, cx| {
                 this.show_settings = !this.show_settings;
                 cx.notify();
             }))
-            .child(ui::value_text(summary).text_color(theme::text_muted()));
+            .child(
+                div().flex_1().min_w_0().child(
+                    ui::ellipsized(summary)
+                        .font_family(theme::mono_font())
+                        .text_color(theme::text_muted()),
+                ),
+            );
         if self.show_settings {
             return chip.child(ui::caret_up());
         }
@@ -52,54 +55,27 @@ impl IonStudioApp {
             .border_b_1()
             .border_color(theme::hairline());
         if self.selected_kind == ModelKind::Text {
-            return section.child(self.render_chat_knobs(cx));
+            return section
+                .child(self.render_chat_knobs(cx))
+                .child(self.render_chat_engine_knobs(cx));
         }
         if self.selected_kind == ModelKind::Mesh {
             return section.child(self.render_mesh_knobs(cx));
         }
         section
-            .child(
-                knob_row()
-                    .child(self.render_preset_knob(cx))
-                    .child(self.render_size_knob(cx)),
-            )
+            .child(knob_row().child(self.render_size_knob(cx)).child(
+                ui::button("model-defaults", "Reset defaults", ButtonKind::Secondary).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        if let Some(model) = this.selected_model().cloned() {
+                            this.draft_mut().apply_media_defaults(&model);
+                            cx.notify();
+                        }
+                    }),
+                ),
+            ))
             .child(self.render_sampling_knobs(cx))
+            .children(self.render_lora_knob(cx))
             .child(self.render_negative_knob(cx))
-    }
-
-    fn render_chat_knobs(&self, cx: &mut Context<Self>) -> Div {
-        let d = self.draft();
-        let mut tokens = ui::segmented();
-        for &n in CHAT_MAX_TOKEN_PRESETS {
-            tokens = tokens.child(
-                ui::segment(
-                    SharedString::from(format!("chat-tok-{n}")),
-                    n.to_string(),
-                    d.max_tokens == n,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.draft_mut().max_tokens = n;
-                    cx.notify();
-                })),
-            );
-        }
-        let mut temperatures = ui::segmented();
-        for &t in CHAT_TEMP_PRESETS {
-            temperatures = temperatures.child(
-                ui::segment(
-                    SharedString::from(format!("chat-temp-{}", (t * 10.0) as u32)),
-                    format!("{t:.1}"),
-                    (d.temperature - t).abs() < 0.05,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.draft_mut().temperature = t;
-                    cx.notify();
-                })),
-            );
-        }
-        knob_row()
-            .child(knob("Max tokens").child(tokens))
-            .child(knob("Temperature").child(temperatures))
     }
 
     fn render_mesh_knobs(&self, cx: &mut Context<Self>) -> Div {
@@ -145,8 +121,6 @@ impl IonStudioApp {
             .child(self.render_stage_knobs(cx))
     }
 
-    /// Steps and guidance of each flow stage: one row per stage under shared column labels.
-    /// An unset value is the model's default, which the guidance placeholder shows.
     fn render_stage_knobs(&self, cx: &mut Context<Self>) -> Div {
         let kind = if self.using_mesh_views() {
             ConditionKind::Image
@@ -194,30 +168,116 @@ impl IonStudioApp {
             .child(guidance)
     }
 
-    fn render_preset_knob(&self, cx: &mut Context<Self>) -> Div {
+    fn render_chat_knobs(&self, cx: &mut Context<Self>) -> Div {
         let d = self.draft();
-        let presets = if self.selected_kind == ModelKind::Video {
-            VIDEO_QUALITY_PRESETS
-        } else {
-            IMAGE_QUALITY_PRESETS
-        };
-        let has_loras = self.selected_has_loras();
-        let mut choices = ui::segmented();
-        for &preset in presets {
-            if preset.use_turbo_lora && !has_loras {
-                continue;
-            }
-            let selected = d.steps == preset.steps
-                && (d.guidance - preset.guidance).abs() < 0.1
-                && d.use_turbo_lora == preset.use_turbo_lora;
-            choices = choices.child(ui::segment(preset.id, preset.label, selected).on_click(
-                cx.listener(move |this, _, _, cx| {
-                    this.draft_mut().apply_quality(preset);
+        let mut tokens = ui::segmented();
+        for &n in CHAT_MAX_TOKEN_PRESETS {
+            tokens = tokens.child(
+                ui::segment(
+                    SharedString::from(format!("chat-tok-{n}")),
+                    n.to_string(),
+                    d.max_tokens == n,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.draft_mut().max_tokens = n;
                     cx.notify();
-                }),
-            ));
+                })),
+            );
         }
-        knob("Preset").child(choices)
+        let mut temperatures = ui::segmented();
+        for &t in CHAT_TEMP_PRESETS {
+            temperatures = temperatures.child(
+                ui::segment(
+                    SharedString::from(format!("chat-temp-{}", (t * 10.0) as u32)),
+                    format!("{t:.1}"),
+                    (d.temperature - t).abs() < 0.05,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.draft_mut().temperature = t;
+                    cx.notify();
+                })),
+            );
+        }
+        let mut reasoning = ui::segmented();
+        for &(val, label) in CHAT_REASONING_PRESETS {
+            reasoning = reasoning.child(
+                ui::segment(
+                    SharedString::from(format!("chat-reason-{val}")),
+                    label,
+                    d.reasoning_effort == val,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.draft_mut().reasoning_effort = val;
+                    cx.notify();
+                })),
+            );
+        }
+        knob_row()
+            .child(knob("Max tokens").child(tokens))
+            .child(knob("Temperature").child(temperatures))
+            .child(knob("Reasoning").child(reasoning))
+    }
+
+    fn render_chat_engine_knobs(&self, cx: &mut Context<Self>) -> Div {
+        let d = self.draft();
+        let mut contexts = ui::segmented();
+        for &(label, ctx_tok) in CHAT_CONTEXT_PRESETS {
+            contexts = contexts.child(
+                ui::segment(
+                    SharedString::from(format!("chat-ctx-{ctx_tok}")),
+                    label,
+                    d.context_tokens == ctx_tok,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let dr = this.draft_mut();
+                    dr.context_tokens = ctx_tok;
+                    dr.text_engine_synced = true;
+                    cx.notify();
+                })),
+            );
+        }
+        let spec_label = if d.speculate {
+            "DFlash2 on"
+        } else {
+            "DFlash2 off"
+        };
+        let ple_label = if d.preload_ple {
+            "PLE preload on"
+        } else {
+            "PLE preload off"
+        };
+        let mut row = knob_row()
+            .child(knob("Context").child(contexts))
+            .child(
+                option_chip("toggle-dflash2", d.speculate)
+                    .child(spec_label)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let dr = this.draft_mut();
+                        dr.speculate = !dr.speculate;
+                        dr.text_engine_synced = true;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                option_chip("toggle-ple", d.preload_ple)
+                    .child(ple_label)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let dr = this.draft_mut();
+                        dr.preload_ple = !dr.preload_ple;
+                        dr.text_engine_synced = true;
+                        cx.notify();
+                    })),
+            );
+        if self.text_engine_dirty() && !self.running && !self.switching {
+            row = row.child(
+                ui::button("chat-engine-apply", "Apply & reload", ButtonKind::Secondary).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.load_selected_now(cx);
+                    }),
+                ),
+            );
+        }
+        row
     }
 
     fn render_size_knob(&self, cx: &mut Context<Self>) -> Div {
@@ -228,7 +288,33 @@ impl IonStudioApp {
             IMAGE_RESOLUTIONS
         };
         let mut choices = ui::segmented();
+        if let Some(defaults) = self
+            .selected_model()
+            .and_then(|model| model.defaults.as_ref())
+            && let (Some(width), Some(height)) = (defaults.width, defaults.height)
+        {
+            choices = choices.child(
+                ui::segment(
+                    "res-default",
+                    format!("{width}x{height}"),
+                    d.width == width && d.height == height,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let draft = this.draft_mut();
+                    draft.width = width;
+                    draft.height = height;
+                    cx.notify();
+                })),
+            );
+        }
         for &size in sizes {
+            if self
+                .selected_model()
+                .and_then(|model| model.defaults.as_ref())
+                .is_some_and(|d| d.width == Some(size.width) && d.height == Some(size.height))
+            {
+                continue;
+            }
             choices = choices.child(
                 ui::segment(
                     SharedString::from(format!("res-{}-{}", size.width, size.height)),
@@ -246,28 +332,54 @@ impl IonStudioApp {
         knob("Size").child(choices)
     }
 
-    /// Steps, guidance, the model's optional switches, and the seed, in one wrapping row.
+    fn render_lora_knob(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let model = self.selected_model()?;
+        if model.loras.is_empty() && self.draft().lora.is_none() {
+            return None;
+        }
+        let selected = self.draft().lora.as_deref();
+        let mut choices = ui::segmented()
+            .h_auto()
+            .min_w_0()
+            .flex_1()
+            .flex_wrap()
+            .child(
+                ui::segment("lora-none", "None", selected.is_none())
+                    .h(px(26.0))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.draft_mut().lora = None;
+                        cx.notify();
+                    })),
+            );
+        let default = model.defaults.as_ref().and_then(|d| d.lora.as_ref());
+        for name in model.loras.iter().chain(
+            default
+                .filter(|name| !name.eq_ignore_ascii_case("none") && !model.loras.contains(name)),
+        ) {
+            let current = Some(name.as_str()) == selected;
+            let name = name.clone();
+            choices = choices.child(
+                ui::segment(
+                    SharedString::from(format!("lora-{name}")),
+                    name.clone(),
+                    current,
+                )
+                .h(px(26.0))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.draft_mut().lora = Some(name.clone());
+                    cx.notify();
+                })),
+            );
+        }
+        Some(knob("LoRA").child(choices))
+    }
+
     fn render_sampling_knobs(&self, cx: &mut Context<Self>) -> Div {
         let d = self.draft();
         let kind = self.selected_kind;
         let mut row = knob_row()
             .child(self.render_steps_knob(cx))
             .child(self.render_guidance_knob(cx));
-        if self.selected_has_loras() {
-            let label = if d.use_turbo_lora {
-                "Turbo LoRA on"
-            } else {
-                "Turbo LoRA off"
-            };
-            row = row.child(
-                option_chip("toggle-lora", d.use_turbo_lora)
-                    .child(label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.draft_mut().toggle_turbo_lora(kind);
-                        cx.notify();
-                    })),
-            );
-        }
         if kind == ModelKind::Video {
             row = row.child(self.render_frames_knob(cx));
         }
@@ -359,39 +471,22 @@ impl IonStudioApp {
     }
 
     fn render_seed_knob(&self, cx: &mut Context<Self>) -> Div {
-        let seed = knob("Seed")
+        knob("Seed")
             .child(div().w(px(116.0)).child(self.seed_input.clone()))
-            .child(
-                ui::button("seed-rand", "Random", ButtonKind::Secondary).on_click(cx.listener(
+            .children((!self.draft().seed_text.is_empty()).then(|| {
+                ui::button("seed-rand", "Clear", ButtonKind::Ghost).on_click(cx.listener(
                     |this, _, _, cx| {
                         this.draft_mut().seed_text.clear();
                         this.seed_input.update(cx, |ti, cx| ti.clear(cx));
                         cx.notify();
                     },
-                )),
-            );
-        if self.session.selected().and_then(|s| s.seed).is_none() {
-            return seed;
-        }
-        seed.child(
-            ui::button("seed-last", "Reuse last", ButtonKind::Secondary)
-                .on_click(cx.listener(|this, _, _, cx| this.reuse_selected_seed(cx))),
-        )
+                ))
+            }))
     }
 
     fn render_negative_knob(&self, cx: &mut Context<Self>) -> Div {
         knob("Negative prompt")
             .child(div().flex_1().min_w_0().child(self.negative_input.clone()))
-            .child(
-                ui::button("neg-default", "Use default", ButtonKind::Secondary).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.draft_mut().negative_prompt = DEFAULT_NEGATIVE_PROMPT.to_owned();
-                        this.negative_input
-                            .update(cx, |ti, cx| ti.set_text(DEFAULT_NEGATIVE_PROMPT, cx));
-                        cx.notify();
-                    }),
-                ),
-            )
             .child(
                 ui::button("neg-clear", "Clear", ButtonKind::Ghost).on_click(cx.listener(
                     |this, _, _, cx| {
@@ -404,12 +499,10 @@ impl IonStudioApp {
     }
 }
 
-/// A wrapping row of labelled settings.
 fn knob_row() -> Div {
     div().flex().items_center().gap_x_4().gap_y_2().flex_wrap()
 }
 
-/// One setting: its name, then the controls the caller adds.
 fn knob(label: &'static str) -> Div {
     div()
         .flex()
@@ -441,7 +534,6 @@ fn mono_value(value: String) -> Div {
         .justify_center()
 }
 
-/// An on or off choice. On is raised and neutral, never the brand color.
 fn option_chip(id: &'static str, on: bool) -> Stateful<Div> {
     let chip = div()
         .id(id)

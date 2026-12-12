@@ -1,13 +1,3 @@
-//! Stage-managed `MiniMax-H3` FL2VA pipeline implementing [`MediaPipeline`].
-//!
-//! Executes strictly one stage at a time on a 16 GB RTX 5080:
-//! 1. Layer-streamed `Qwen3-VL-32B` NVFP4-AWQ prompt/vision encoder -> drop
-//! 2. Optional First/Last-Frame `MiniMaxH3VideoVAE` 3D CNN encoder -> drop
-//! 3. Layer-streamed `MiniMaxH3DiT` (50 NVFP4 + SVDQuant blocks + optional 4-step Turbo LoRA)
-//!    with dual FlowMatch shift (`video = 12.0`, `audio = 3.0`) -> drop
-//! 4. Layer-streamed `MiniMaxH3VideoVAE` 36-layer ViT3D decoder -> drop
-//! 5. Optional `MiniMaxH3AudioVAE` BigVGAN 32 kHz stereo decoder -> drop
-
 pub mod audio_vae;
 pub mod dit;
 pub mod video_vae;
@@ -22,27 +12,48 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use ion_hal::{Context, Stream};
 use ion_kernels::KernelOps;
 use ion_kernels::linear::MediaLinearRunner;
+use ion_kernels::ops::{MediaAudioStepArgs, MediaStep};
 use ion_model::{
     MiniMaxH3AudioVaeConfig, MiniMaxH3DiTConfig, MiniMaxH3VideoVaeConfig, ModelManifest,
     Qwen3VlConfig,
 };
 
 use self::audio_vae::MiniMaxH3AudioVae;
-use self::dit::{KeyframeCond, MiniMaxH3DiT};
-use self::video_vae::MiniMaxH3VideoVae;
+use self::dit::{H3StepInput, KeyframeCond, MiniMaxH3DiT};
+use self::video_vae::{MiniMaxH3VideoVae, VIT_PATCH_S, VIT_PATCH_T, video_tile_size};
 use crate::error::{EngineError, Result};
 use crate::media::codec::{encode_video_latent_filmstrip_png, resize_image};
-use crate::media::qwen3_vl::{PromptCache, Qwen3VlEncoder, Qwen3VlPromptStyle};
+use crate::media::progress::VramProgress;
+use crate::media::qwen3_vl::{PromptCache, PromptPair, Qwen3VlEncoder, Qwen3VlPromptStyle};
+use crate::media::scheduler::sample_noise_gpu;
 use crate::media::scheduler::{
-    FlowMatchConfig, FlowMatchEulerScheduler, NoiseScheduler, blend_true_cfg,
+    FlowMatchConfig, FlowMatchEulerScheduler, GpuFlowSampler, NoiseScheduler,
 };
 use crate::media::streaming::GpuBuffer;
 use crate::media::{
-    MediaPipeline, ProgressCallback, ProgressEvent, ProgressStage, VideoOutput, VideoRequest,
-    check_cancelled, resolve_registered_lora,
+    MediaPipeline, ProgressCallback, ProgressStage, VideoOutput, VideoRequest, check_cancelled,
+    resolve_registered_lora,
 };
 
 type DitCacheKey = (Option<PathBuf>, u32);
+
+const AUDIO_LATENT_HZ: u32 = 40;
+
+#[derive(Clone, Copy)]
+struct ClipTiming {
+    fps: u32,
+    leading_frames: usize,
+}
+
+impl ClipTiming {
+    fn audio_ticks(self, frame: usize) -> f32 {
+        frame as f32 * (AUDIO_LATENT_HZ as f32 / self.fps as f32)
+    }
+
+    fn latent_frame(self, latent: usize) -> usize {
+        (latent * VIT_PATCH_T).saturating_sub(self.leading_frames)
+    }
+}
 
 pub struct MiniMaxH3Pipeline {
     manifest: ModelManifest,
@@ -52,8 +63,8 @@ pub struct MiniMaxH3Pipeline {
     linear: MediaLinearRunner,
     prompt_cache: PromptCache,
     cached_dit: Option<(DitCacheKey, MiniMaxH3DiT)>,
-    active_vram: u64,
-    total_vram: u64,
+    video_vae: Option<MiniMaxH3VideoVae>,
+    progress: VramProgress,
 }
 
 impl MiniMaxH3Pipeline {
@@ -69,10 +80,10 @@ impl MiniMaxH3Pipeline {
             linear,
             prompt_cache: PromptCache::new(8),
             cached_dit: None,
-            active_vram: 0,
-            total_vram: 0,
+            video_vae: None,
+            progress: VramProgress::default(),
         };
-        pipe.sample_vram_bytes();
+        pipe.progress.sample(&pipe.ctx);
         Ok(pipe)
     }
 
@@ -88,14 +99,6 @@ impl MiniMaxH3Pipeline {
         Ok(())
     }
 
-    fn sample_vram_bytes(&mut self) -> u64 {
-        if let Ok((free, total)) = self.ctx.memory_info() {
-            self.active_vram = total.saturating_sub(free) as u64;
-            self.total_vram = total as u64;
-        }
-        self.active_vram
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn emit(
         &mut self,
@@ -107,19 +110,8 @@ impl MiniMaxH3Pipeline {
         msg: impl Into<String>,
         preview_b64: Option<String>,
     ) {
-        let vram = self.sample_vram_bytes();
-        if let Some(cb) = cb {
-            cb(ProgressEvent {
-                stage,
-                step,
-                total_steps: total,
-                vram_used_mib: vram / (1024 * 1024),
-                vram_total_mib: self.total_vram / (1024 * 1024),
-                elapsed_ms: started.elapsed().as_millis() as u64,
-                message: msg.into(),
-                preview_b64,
-            });
-        }
+        self.progress
+            .emit(&self.ctx, cb, started, stage, step, total, msg, preview_b64);
     }
 }
 
@@ -129,7 +121,7 @@ impl MediaPipeline for MiniMaxH3Pipeline {
     }
 
     fn active_vram_bytes(&self) -> u64 {
-        self.active_vram
+        self.progress.used
     }
 
     fn generate_video(
@@ -144,7 +136,7 @@ impl MediaPipeline for MiniMaxH3Pipeline {
         }
         let _ = self.ops.release_scratch(&self.stream);
         let _ = self.ctx.synchronize();
-        self.sample_vram_bytes();
+        self.progress.sample(&self.ctx);
         res
     }
 }
@@ -160,7 +152,8 @@ impl MiniMaxH3Pipeline {
         check_cancelled(cancel)?;
         let started = Instant::now();
 
-        let dit_cfg = MiniMaxH3DiTConfig::from_json(&self.manifest.read_component_json("transformer")?)?;
+        let dit_cfg =
+            MiniMaxH3DiTConfig::from_json(&self.manifest.read_component_json("transformer")?)?;
         if dit_cfg.patch_size != [1, 2, 2]
             || dit_cfg.latents_dim != 24
             || dit_cfg.audio_latents_dim != 32
@@ -173,8 +166,18 @@ impl MiniMaxH3Pipeline {
                 ),
             });
         }
-        let vvae_cfg = MiniMaxH3VideoVaeConfig::from_json(&self.manifest.read_component_json("video_vae")?)?;
-        let avae_cfg = MiniMaxH3AudioVaeConfig::from_json(&self.manifest.read_component_json("audio_vae")?)?;
+        let vvae_cfg =
+            MiniMaxH3VideoVaeConfig::from_json(&self.manifest.read_component_json("video_vae")?)?;
+        let video_channels = vvae_cfg.latent_channels;
+        let tile_size = video_tile_size(&vvae_cfg)?;
+        if video_channels != dit_cfg.latents_dim {
+            return Err(EngineError::InvalidMediaRequest(format!(
+                "MiniMax-H3 VAE latent channels {video_channels} differ from transformer latent channels {}",
+                dit_cfg.latents_dim,
+            )));
+        }
+        let avae_cfg =
+            MiniMaxH3AudioVaeConfig::from_json(&self.manifest.read_component_json("audio_vae")?)?;
         let te_cfg = Qwen3VlConfig::from_json(&self.manifest.read_component_json("text_encoder")?)?;
         if te_cfg.text_config.hidden_size != dit_cfg.text_dim {
             return Err(EngineError::InvalidWeight {
@@ -185,15 +188,8 @@ impl MiniMaxH3Pipeline {
                 ),
             });
         }
-        let tok_rel = self
-            .manifest
-            .component("tokenizer")?
-            .path
-            .as_deref()
-            .ok_or_else(|| EngineError::InvalidMediaRequest("missing tokenizer path".into()))?;
-        let tok_path = self.manifest.resolve_path(tok_rel);
+        let tok_path = super::tokenizer_path(&self.manifest)?;
 
-        // Stage 1: Encode prompt (+ optional negative prompt for undistilled True CFG) via Qwen3-VL-32B.
         let lora_path = resolve_registered_lora(&self.manifest, req.lora.as_deref())?;
         let need_neg = req.guidance_scale > 1.0 && lora_path.is_none();
         let neg_str = req.negative_prompt.as_deref().unwrap_or("");
@@ -205,17 +201,15 @@ impl MiniMaxH3Pipeline {
             cond_imgs.push(last.clone());
         }
         cond_imgs.extend(req.reference_images.iter().cloned());
-        let cached_pos =
-            self.prompt_cache
-                .get(&req.prompt, &cond_imgs, Qwen3VlPromptStyle::MiniMaxH3);
-        let cached_neg = if need_neg {
-            self.prompt_cache
-                .get(neg_str, &cond_imgs, Qwen3VlPromptStyle::MiniMaxH3)
-        } else {
-            None
-        };
-        let (pos_cond, neg_cond) = match (cached_pos, need_neg, cached_neg) {
-            (Some(pos), false, _) => {
+        let style = Qwen3VlPromptStyle::MiniMaxH3;
+        let prompts = self.prompt_cache.lookup_pair(
+            &req.prompt,
+            need_neg.then_some(neg_str),
+            &cond_imgs,
+            style,
+        );
+        let (pos_cond, neg_cond) = match prompts {
+            PromptPair::Ready(pos, neg) => {
                 self.emit(
                     on_progress,
                     started,
@@ -225,21 +219,9 @@ impl MiniMaxH3Pipeline {
                     "Prompt cache hit",
                     None,
                 );
-                (pos, None)
+                (pos, neg)
             }
-            (Some(pos), true, Some(neg)) => {
-                self.emit(
-                    on_progress,
-                    started,
-                    ProgressStage::EncodingPrompt,
-                    0,
-                    req.steps,
-                    "Prompt cache hit",
-                    None,
-                );
-                (pos, Some(neg))
-            }
-            (cached_pos, _, cached_neg) => {
+            PromptPair::Pending(pending) => {
                 self.evict_cached_dit_if_tight(2_400_000_000)?;
                 self.emit(
                     on_progress,
@@ -262,68 +244,42 @@ impl MiniMaxH3Pipeline {
                     "Encoding prompt (50 layers)",
                     None,
                 );
-                let pos = match cached_pos {
-                    Some(p) => p,
-                    None => {
-                        let encoded = encoder.encode(
-                            &self.ops,
-                            &self.linear,
-                            &self.stream,
-                            &req.prompt,
-                            &cond_imgs,
-                            Qwen3VlPromptStyle::MiniMaxH3,
-                        )?;
-                        self.prompt_cache.insert(
-                            &req.prompt,
-                            &cond_imgs,
-                            Qwen3VlPromptStyle::MiniMaxH3,
-                            encoded.clone(),
-                        );
-                        encoded
-                    }
-                };
-                let neg = if need_neg {
-                    match cached_neg {
-                        Some(n) => Some(n),
-                        None => {
-                            let encoded = encoder.encode(
-                                &self.ops,
-                                &self.linear,
-                                &self.stream,
-                                neg_str,
-                                &cond_imgs,
-                                Qwen3VlPromptStyle::MiniMaxH3,
-                            )?;
-                            self.prompt_cache.insert(
-                                neg_str,
-                                &cond_imgs,
-                                Qwen3VlPromptStyle::MiniMaxH3,
-                                encoded.clone(),
-                            );
-                            Some(encoded)
-                        }
-                    }
-                } else {
-                    None
-                };
+                let encoded = self.prompt_cache.encode_pair(pending, |prompt| {
+                    encoder.encode(
+                        &self.ops,
+                        &self.linear,
+                        &self.stream,
+                        prompt,
+                        &cond_imgs,
+                        style,
+                    )
+                })?;
                 drop(encoder);
                 self.ctx.synchronize()?;
-                (pos, neg)
+                encoded
             }
         };
 
-        // Stage 2: Encode optional first/last frames through MiniMaxH3VideoVAE 3D CNN encoder.
         check_cancelled(cancel)?;
-        let lh = (req.height as usize) / 16;
-        let lw = (req.width as usize) / 16;
-        let lt = ((req.frames as usize) + vvae_cfg.vae_token_drop).div_ceil(4).max(1);
+        let lh = (req.height as usize) / VIT_PATCH_S;
+        let lw = (req.width as usize) / VIT_PATCH_S;
+        let timing = ClipTiming {
+            fps: req.fps,
+            leading_frames: vvae_cfg.vae_token_drop,
+        };
+        let lt = (req.frames as usize + timing.leading_frames).div_ceil(VIT_PATCH_T);
         let ph = lh / dit_cfg.patch_size[1];
         let pw = lw / dit_cfg.patch_size[2];
-        let vvae_weights = self.manifest.component_weight_paths("video_vae")?;
+        let vvae = match self.video_vae.take() {
+            Some(vae) => vae,
+            None => MiniMaxH3VideoVae::open(
+                vvae_cfg,
+                &self.manifest.component_weight_paths("video_vae")?,
+            )?,
+        };
 
         let mut keyframes = Vec::new();
         if req.first_frame.is_some() || req.last_frame.is_some() {
-            // Single-frame 3D CNN keyframe encode needs ~0.7 GiB; keep resident DiT warm when possible.
             self.evict_cached_dit_if_tight(1_200_000_000)?;
             self.emit(
                 on_progress,
@@ -334,30 +290,28 @@ impl MiniMaxH3Pipeline {
                 "Keyframe VAE",
                 None,
             );
-            let vvae = MiniMaxH3VideoVae::open(vvae_cfg.clone(), &vvae_weights)?;
             if let Some(first) = &req.first_frame {
                 check_cancelled(cancel)?;
                 let aligned = resize_image(first, req.width, req.height)?;
-                let lat = vvae.encode_single_frame(&self.ops, &self.linear, &self.stream, &aligned)?;
+                let lat =
+                    vvae.encode_single_frame(&self.ops, &self.linear, &self.stream, &aligned)?;
                 keyframes.push(KeyframeCond {
                     frame_index: 0,
-                    patches_f32: patchify_2x2(&lat, 24, lh, lw),
+                    patches_f32: patchify_2x2(&lat, video_channels, lh, lw),
                 });
             }
             if let Some(last) = &req.last_frame {
                 check_cancelled(cancel)?;
                 let aligned = resize_image(last, req.width, req.height)?;
-                let lat = vvae.encode_single_frame(&self.ops, &self.linear, &self.stream, &aligned)?;
+                let lat =
+                    vvae.encode_single_frame(&self.ops, &self.linear, &self.stream, &aligned)?;
                 keyframes.push(KeyframeCond {
                     frame_index: (req.frames as usize).saturating_sub(1),
-                    patches_f32: patchify_2x2(&lat, 24, lh, lw),
+                    patches_f32: patchify_2x2(&lat, video_channels, lh, lw),
                 });
             }
-            drop(vvae);
-            self.ctx.synchronize()?;
         }
 
-        // Stage 3: Load (or reuse warm resident) MiniMax-H3 DiT and denoise with 2M + True CFG.
         check_cancelled(cancel)?;
         let dit_weights = self.manifest.component_weight_paths("transformer")?;
         let lora_ref = lora_path.as_deref().map(|p| (p, req.lora_strength));
@@ -393,52 +347,90 @@ impl MiniMaxH3Pipeline {
             );
             MiniMaxH3DiT::open(dit_cfg, &dit_weights, lora_ref, &self.ctx)?
         };
-        let refined_txt = dit.refine_text(
-            &self.ops,
-            &self.linear,
-            &self.stream,
-            &pos_cond.hidden_bf16,
-            pos_cond.seq_len,
-        )?;
-        let refined_neg = match &neg_cond {
-            Some(neg) => Some((
-                dit.refine_text(
-                    &self.ops,
-                    &self.linear,
-                    &self.stream,
-                    &neg.hidden_bf16,
-                    neg.seq_len,
-                )?,
-                neg.seq_len,
-            )),
-            None => None,
-        };
-
         let sched_comp = self.manifest.components.get("scheduler");
         let v_shift = sched_comp.and_then(|c| c.video_shift).unwrap_or(12.0);
         let a_shift = sched_comp.and_then(|c| c.audio_shift).unwrap_or(3.0);
-        let audio_scale = if a_shift > 0.0 { v_shift / a_shift } else { 1.0 };
+        let audio_scale = if a_shift > 0.0 {
+            v_shift / a_shift
+        } else {
+            1.0
+        };
         let v_sched = FlowMatchEulerScheduler::new(FlowMatchConfig::fixed_shift(v_shift));
         let a_sched = FlowMatchEulerScheduler::new(FlowMatchConfig::fixed_shift(a_shift));
 
         let audio_steps = if req.generate_audio {
-            // 40 Hz audio latents for duration `frames / fps`.
-            ((req.frames as f32 / req.fps.max(1) as f32) * 40.0).ceil() as usize
+            (u64::from(req.frames) * u64::from(AUDIO_LATENT_HZ)).div_ceil(u64::from(req.fps))
+                as usize
         } else {
             0
         };
-        let mut aud_latents = if audio_steps > 0 {
-            sample_noise_gpu(&self.ops, &self.stream, audio_steps * 2 * 32, req.seed.wrapping_add(1))?
-        } else {
-            Vec::new()
+        let audio_elements = audio_steps * 2 * 32;
+        let audio = (audio_steps > 0)
+            .then(|| {
+                let noise = sample_noise_gpu(
+                    &self.ops,
+                    &self.stream,
+                    audio_elements,
+                    req.seed.wrapping_add(1),
+                )?;
+                self.stream.synchronize()?;
+                Ok::<_, EngineError>(noise)
+            })
+            .transpose()?;
+        let positive_audio = audio
+            .as_ref()
+            .map(|_| GpuBuffer::alloc(audio_elements * 4))
+            .transpose()?;
+        let negative_audio = (audio.is_some() && neg_cond.is_some())
+            .then(|| GpuBuffer::alloc(audio_elements * 4))
+            .transpose()?;
+        let max_text_len = pos_cond
+            .seq_len
+            .max(neg_cond.as_ref().map_or(0, |neg| neg.seq_len));
+        let workspace = dit.workspace(
+            &self.stream,
+            max_text_len,
+            lt,
+            lh,
+            lw,
+            &keyframes,
+            audio_steps,
+        )?;
+        let mut make_conditioning = |cond: &crate::media::qwen3_vl::Qwen3VlOutput| {
+            dit.conditioning(
+                &self.ops,
+                &self.linear,
+                &self.stream,
+                &cond.hidden_bf16,
+                cond.seq_len,
+                lt,
+                lh,
+                lw,
+                &keyframes,
+                timing,
+                audio_steps,
+                &workspace,
+            )
         };
+        let positive = make_conditioning(&pos_cond)?;
+        let negative = neg_cond.as_ref().map(make_conditioning).transpose()?;
 
         let v_traj = v_sched.build_schedule(req.steps as usize, lt * ph * pw);
         let a_traj = a_sched.build_schedule(req.steps as usize, lt * ph * pw);
+        let curves = dit.curve_inputs(&v_traj.sigmas, &a_traj.sigmas)?;
         let use_2m = lora_path.is_none() && v_traj.steps() >= 10;
-        let mut vid_patches =
-            sample_noise_gpu(&self.ops, &self.stream, lt * ph * pw * 96, req.seed)?;
-        let mut prev_v: Option<(Vec<f32>, f32)> = None;
+        let video_tokens = lt * ph * pw;
+        let video = sample_noise_gpu(&self.ops, &self.stream, video_tokens * 96, req.seed)?;
+        self.stream.synchronize()?;
+        let kernels = MediaStep::load()?;
+        let mut sampler = GpuFlowSampler::new(
+            video,
+            video_tokens,
+            96,
+            negative.is_some(),
+            use_2m,
+            on_progress.is_some(),
+        )?;
         self.emit(
             on_progress,
             started,
@@ -454,43 +446,83 @@ impl MiniMaxH3Pipeline {
             let sigma_v = v_traj.sigmas[step_idx];
             let sigma_a = a_traj.sigmas[step_idx];
             let dt_v = -v_traj.dt(step_idx);
-            let (vid_vel, aud_vel) = self.eval_h3_step(
-                &mut dit,
-                &refined_txt,
-                pos_cond.seq_len,
-                refined_neg.as_ref().map(|(b, l)| (b.as_slice(), *l)),
-                req.guidance_scale,
-                &vid_patches,
-                lt,
-                lh,
-                lw,
-                &keyframes,
-                &aud_latents,
-                audio_steps,
-                sigma_v,
-                sigma_a,
-                audio_scale,
-            )?;
-            let preview_b64 = if on_progress.is_some() {
-                let x0_hat: Vec<f32> = vid_patches
-                    .iter()
-                    .zip(vid_vel.iter())
-                    .map(|(&x, &v)| x + sigma_v * v)
-                    .collect();
-                encode_video_latent_filmstrip_png(&x0_hat, lt, lh, lw, 24, 180)
-                    .map(|png| BASE64.encode(png))
+            let scaled_audio = (audio_scale - 1.0).abs() > 1e-6;
+            let carry = if scaled_audio {
+                sigma_a / sigma_v.max(1e-6)
             } else {
-                None
+                1.0
             };
-            let is_final = step_idx + 1 == v_traj.steps();
-            if use_2m {
-                let prev_ref = prev_v.as_ref().map(|(v, d)| (v.as_slice(), *d));
-                v_sched.step_2m_host(&mut vid_patches, &vid_vel, dt_v, prev_ref, is_final);
-                prev_v = Some((vid_vel, dt_v));
-            } else {
-                v_sched.step_host(&mut vid_patches, &vid_vel, dt_v);
+            let input = H3StepInput {
+                video: sampler.sample.ptr(),
+                audio: audio.as_ref().map(GpuBuffer::ptr),
+                video_velocity: sampler.positive.ptr(),
+                audio_velocity: positive_audio.as_ref().map(GpuBuffer::ptr),
+                curves: curves.ptr().offset(step_idx * 256),
+                carry,
+            };
+            dit.forward_step(
+                &self.ops,
+                &self.linear,
+                &kernels,
+                &self.stream,
+                &positive,
+                &workspace,
+                input,
+            )?;
+            if let Some((negative, output)) = negative.as_ref().zip(sampler.negative.as_ref()) {
+                dit.forward_step(
+                    &self.ops,
+                    &self.linear,
+                    &kernels,
+                    &self.stream,
+                    negative,
+                    &workspace,
+                    H3StepInput {
+                        video_velocity: output.ptr(),
+                        audio_velocity: negative_audio.as_ref().map(GpuBuffer::ptr),
+                        ..input
+                    },
+                )?;
             }
-            step_audio_latents(&mut aud_latents, &aud_vel, sigma_v, sigma_a, audio_scale, dt_v);
+            if let Some((audio, velocity)) = audio.as_ref().zip(positive_audio.as_ref()) {
+                unsafe {
+                    if let Some(negative) = &negative_audio {
+                        kernels.true_cfg(
+                            &self.stream,
+                            velocity.ptr(),
+                            negative.ptr(),
+                            audio_steps * 2,
+                            32,
+                            req.guidance_scale,
+                        )?;
+                    }
+                    kernels.audio_update(
+                        &self.stream,
+                        MediaAudioStepArgs {
+                            sample: audio.ptr(),
+                            velocity: velocity.ptr(),
+                            count: audio_elements,
+                            dt: dt_v,
+                            carry,
+                            audio_scale: if scaled_audio { audio_scale } else { 1.0 },
+                            sigma: sigma_a,
+                        },
+                    )?;
+                }
+            }
+            let preview_b64 = sampler
+                .update(
+                    &kernels,
+                    &self.stream,
+                    req.guidance_scale,
+                    dt_v,
+                    sigma_v,
+                    step_idx + 1 == v_traj.steps(),
+                )?
+                .and_then(|preview| {
+                    encode_video_latent_filmstrip_png(&preview, lt, lh, lw, video_channels, 180)
+                })
+                .map(|png| BASE64.encode(png));
             let step_ms = step_t0.elapsed().as_millis() as u64;
             self.emit(
                 on_progress,
@@ -503,10 +535,22 @@ impl MiniMaxH3Pipeline {
             );
         }
 
+        let vid_patches = sampler.read_sample()?;
+        let aud_latents = audio
+            .map(|audio| audio.read_f32(audio_elements))
+            .transpose()?;
+        drop((
+            sampler,
+            workspace,
+            positive,
+            negative,
+            positive_audio,
+            negative_audio,
+            kernels,
+            curves,
+        ));
         self.ops.release_scratch(&self.stream)?;
-        // Keep resident MiniMax-H3 DiT warm across small clips (<= 6 ViT3D tiles),
-        // or drop it before multi-tile HD decode so all 36 ViT3D blocks stay VRAM-resident.
-        let vae_tiles = count_latent_tiles(lh, 16, 4) * count_latent_tiles(lw, 16, 4);
+        let vae_tiles = tile_size.spans(lh).len() * tile_size.spans(lw).len();
         if vae_tiles <= 6 && self.free_vram_bytes() >= 1_800_000_000 {
             self.cached_dit = Some((dit_key, dit));
         } else {
@@ -514,7 +558,6 @@ impl MiniMaxH3Pipeline {
             self.ctx.synchronize()?;
         }
 
-        // Stage 4: Decode video frames via 36-layer ViT3D Video VAE.
         check_cancelled(cancel)?;
         self.emit(
             on_progress,
@@ -525,9 +568,8 @@ impl MiniMaxH3Pipeline {
             "ViT3D Video VAE",
             None,
         );
-        let latents_thwc = unpatchify_2x2(&vid_patches, lt, lh, lw, 24);
+        let latents_thwc = unpatchify_2x2(&vid_patches, lt, lh, lw, video_channels);
         let free_vram = self.ctx.memory_info().map(|(f, _)| f as u64).unwrap_or(0);
-        let vvae = MiniMaxH3VideoVae::open(vvae_cfg, &vvae_weights)?;
         let mut frames = vvae.decode_clip(
             &self.ops,
             &self.linear,
@@ -538,13 +580,19 @@ impl MiniMaxH3Pipeline {
             lw,
             free_vram,
         )?;
+        if frames.len() < req.frames as usize {
+            return Err(EngineError::InvalidMediaRequest(format!(
+                "MiniMax-H3 decoded {} of {} requested frames",
+                frames.len(),
+                req.frames,
+            )));
+        }
         frames.truncate(req.frames as usize);
-        drop(vvae);
-        self.ctx.synchronize()?;
+        vvae.release_decoder();
+        self.video_vae = Some(vvae);
 
-        // Stage 5: Optional stereo audio decode via BigVGAN Audio VAE.
         check_cancelled(cancel)?;
-        let audio = if audio_steps > 0 {
+        let audio = if let Some(mut aud_latents) = aud_latents {
             self.emit(
                 on_progress,
                 started,
@@ -570,13 +618,11 @@ impl MiniMaxH3Pipeline {
                 &aud_latents[half..],
                 audio_steps,
             )?;
-            let target_frames = ((frames.len() as f64 / req.fps.max(1) as f64)
-                * buf.sample_rate as f64)
-                .round() as usize;
-            let target_samples = target_frames * (buf.channels as usize);
-            if buf.samples.len() > target_samples {
-                buf.samples.truncate(target_samples);
-            }
+            let fps = u64::from(req.fps);
+            let target_frames =
+                (u64::from(req.frames) * u64::from(buf.sample_rate) + fps / 2) / fps;
+            let target_samples = target_frames as usize * usize::from(buf.channels);
+            buf.samples.resize(target_samples, 0.0);
             drop(avae);
             self.ctx.synchronize()?;
             Some(buf)
@@ -584,7 +630,7 @@ impl MiniMaxH3Pipeline {
             None
         };
 
-        self.sample_vram_bytes();
+        self.progress.sample(&self.ctx);
         check_cancelled(cancel)?;
         Ok(VideoOutput {
             frames,
@@ -595,127 +641,6 @@ impl MiniMaxH3Pipeline {
             elapsed_ms: started.elapsed().as_millis() as u64,
         })
     }
-
-    #[allow(clippy::too_many_arguments)]
-    fn eval_h3_step(
-        &self,
-        dit: &mut MiniMaxH3DiT,
-        refined_pos: &[u8],
-        pos_len: usize,
-        refined_neg: Option<(&[u8], usize)>,
-        guidance_scale: f32,
-        vid_patches: &[f32],
-        lt: usize,
-        lh: usize,
-        lw: usize,
-        keyframes: &[KeyframeCond],
-        aud_latents: &[f32],
-        audio_steps: usize,
-        sigma_v: f32,
-        sigma_a: f32,
-        audio_scale: f32,
-    ) -> Result<(Vec<f32>, Vec<f32>)> {
-        let carry = if (audio_scale - 1.0).abs() > 1e-6 {
-            sigma_a / sigma_v.max(1e-6)
-        } else {
-            1.0
-        };
-        let aud_input: Vec<f32> = if aud_latents.is_empty() {
-            Vec::new()
-        } else if (carry - 1.0).abs() > 1e-6 {
-            aud_latents.iter().map(|&v| v * carry).collect()
-        } else {
-            aud_latents.to_vec()
-        };
-        let pos = dit.forward_step(
-            &self.ops,
-            &self.linear,
-            &self.stream,
-            refined_pos,
-            pos_len,
-            vid_patches,
-            lt,
-            lh,
-            lw,
-            keyframes,
-            &aud_input,
-            audio_steps,
-            sigma_v,
-            sigma_a,
-        )?;
-        let Some((neg_bytes, neg_len)) = refined_neg else {
-            return Ok((pos.video_patches_f32, pos.audio_f32));
-        };
-        let neg = dit.forward_step(
-            &self.ops,
-            &self.linear,
-            &self.stream,
-            neg_bytes,
-            neg_len,
-            vid_patches,
-            lt,
-            lh,
-            lw,
-            keyframes,
-            &aud_input,
-            audio_steps,
-            sigma_v,
-            sigma_a,
-        )?;
-        let vid = blend_true_cfg(&pos.video_patches_f32, &neg.video_patches_f32, guidance_scale, 96);
-        let aud = if !pos.audio_f32.is_empty() {
-            blend_true_cfg(&pos.audio_f32, &neg.audio_f32, guidance_scale, 32)
-        } else {
-            Vec::new()
-        };
-        Ok((vid, aud))
-    }
-}
-
-fn step_audio_latents(
-    aud_latents: &mut [f32],
-    aud_vel: &[f32],
-    sigma_v: f32,
-    sigma_a: f32,
-    audio_scale: f32,
-    dt_v: f32,
-) {
-    if aud_latents.is_empty() {
-        return;
-    }
-    let carry = if (audio_scale - 1.0).abs() > 1e-6 {
-        sigma_a / sigma_v.max(1e-6)
-    } else {
-        1.0
-    };
-    for (x, &raw) in aud_latents.iter_mut().zip(aud_vel.iter()) {
-        let raw_out = -raw;
-        let vel = if (audio_scale - 1.0).abs() > 1e-6 {
-            let x_real = *x * carry;
-            let vel_scale = 1.0 + (audio_scale - 1.0) * sigma_a;
-            (1.0 - audio_scale) * x_real + vel_scale * raw_out
-        } else {
-            raw_out
-        };
-        *x -= dt_v * vel;
-    }
-}
-
-fn count_latent_tiles(size: usize, tile: usize, overlap: usize) -> usize {
-    if size <= tile {
-        return 1;
-    }
-    let stride = (tile - overlap).max(1);
-    (size - overlap).div_ceil(stride)
-}
-
-fn sample_noise_gpu(ops: &KernelOps, stream: &Stream, n: usize, seed: u64) -> Result<Vec<f32>> {
-    let buf = GpuBuffer::alloc(n * 4)?;
-    unsafe {
-        ops.philox_randn_f32(stream, buf.ptr(), n as u64, seed)?;
-    }
-    stream.synchronize()?;
-    buf.read_f32(n)
 }
 
 fn patchify_2x2(chw: &[f32], c: usize, lh: usize, lw: usize) -> Vec<f32> {

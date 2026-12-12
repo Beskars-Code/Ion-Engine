@@ -1,8 +1,3 @@
-//! NVIDIA Management Library readings for one GPU, bound at runtime.
-//!
-//! Every symbol is resolved on its own, so an old driver that lacks one call
-//! loses only that reading.
-
 use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use std::fmt::Write as _;
 
@@ -61,7 +56,6 @@ struct Memory {
     used: u64,
 }
 
-/// One reading of every GPU sensor; a sensor the driver cannot report is `None`.
 #[derive(Clone, Debug)]
 pub struct GpuSample {
     pub name: Option<String>,
@@ -83,14 +77,12 @@ struct Session {
 impl Session {
     fn start() -> Option<Self> {
         let library = Library::open(NVML_LIBRARY)?;
-        // SAFETY: both types match the `nvmlInit_v2` and `nvmlShutdown` prototypes in `nvml.h`.
         let (init, shutdown) = unsafe {
             (
                 library.function::<Lifecycle>(c"nvmlInit_v2")?,
                 library.function::<Lifecycle>(c"nvmlShutdown"),
             )
         };
-        // SAFETY: `nvmlInit_v2` takes no arguments and may be called from any thread.
         (unsafe { init() } == NVML_SUCCESS).then_some(Self { library, shutdown })
     }
 }
@@ -100,7 +92,6 @@ impl Drop for Session {
         let Some(shutdown) = self.shutdown else {
             return;
         };
-        // SAFETY: balances the successful `nvmlInit_v2` in `start`.
         unsafe { shutdown() };
     }
 }
@@ -118,17 +109,13 @@ pub(super) struct NvmlGpu {
     fan_speed: Option<GetValue>,
 }
 
-// SAFETY: NVML is thread-safe and `device` is an opaque handle valid until `nvmlShutdown`,
-// which runs only when this owner drops.
 unsafe impl Send for NvmlGpu {}
 
 impl NvmlGpu {
-    /// Binds to the NVML device behind CUDA device `ordinal`, or `None` without NVML.
     pub(super) fn open(ordinal: usize) -> Option<Self> {
         let session = Session::start()?;
         let device = device_handle(&session.library, ordinal)?;
         let library = &session.library;
-        // SAFETY: each type matches the prototype of the named function in `nvml.h`.
         let mut gpu = unsafe {
             Self {
                 device,
@@ -168,22 +155,18 @@ impl NvmlGpu {
     }
 
     fn read_name(&self) -> Option<String> {
-        // SAFETY: the type matches the `nvmlDeviceGetName` prototype in `nvml.h`.
         let get_name: GetName = unsafe { self.session.library.function(c"nvmlDeviceGetName") }?;
         let mut buffer = [0 as c_char; NAME_CAPACITY];
-        // SAFETY: valid device handle; the buffer is sized as passed.
         let status = unsafe { get_name(self.device, buffer.as_mut_ptr(), NAME_CAPACITY as c_uint) };
         if status != NVML_SUCCESS {
             return None;
         }
-        // SAFETY: NVML NUL-terminates within the buffer on success.
         let name = unsafe { CStr::from_ptr(buffer.as_ptr()) };
         Some(name.to_string_lossy().into_owned())
     }
 
     fn read_utilization(&self) -> Option<Utilization> {
         let mut utilization = Utilization::default();
-        // SAFETY: valid device handle and out-pointer to a matching struct.
         let status = unsafe { self.utilization?(self.device, &mut utilization) };
         (status == NVML_SUCCESS).then_some(utilization)
     }
@@ -191,7 +174,6 @@ impl NvmlGpu {
     fn read_memory(&self) -> Option<Memory> {
         self.read_memory_v2().or_else(|| {
             let mut memory = Memory::default();
-            // SAFETY: valid device handle and out-pointer to a matching struct.
             let status = unsafe { self.memory?(self.device, &mut memory) };
             (status == NVML_SUCCESS).then_some(memory)
         })
@@ -202,7 +184,6 @@ impl NvmlGpu {
             version: NVML_MEMORY_V2,
             ..MemoryV2::default()
         };
-        // SAFETY: valid device handle and out-pointer to a versioned struct of the stated size.
         let status = unsafe { self.memory_v2?(self.device, &mut memory) };
         (status == NVML_SUCCESS).then_some(Memory {
             total: memory.total,
@@ -213,14 +194,12 @@ impl NvmlGpu {
 
     fn read_temperature(&self) -> Option<f64> {
         let mut celsius = 0;
-        // SAFETY: valid device handle and out-pointer.
         let status = unsafe { self.temperature?(self.device, NVML_TEMPERATURE_GPU, &mut celsius) };
         (status == NVML_SUCCESS).then_some(f64::from(celsius))
     }
 
     fn read_value(&self, getter: Option<GetValue>) -> Option<c_uint> {
         let mut value = 0;
-        // SAFETY: valid device handle and out-pointer.
         let status = unsafe { getter?(self.device, &mut value) };
         (status == NVML_SUCCESS).then_some(value)
     }
@@ -230,26 +209,21 @@ fn milliwatts_to_watts(milliwatts: c_uint) -> f64 {
     f64::from(milliwatts) / 1e3
 }
 
-/// Finds the NVML device with the CUDA device's UUID, falling back to the same index.
 fn device_handle(library: &Library, ordinal: usize) -> Option<NvmlDevice> {
     handle_by_uuid(library, ordinal).or_else(|| handle_by_index(library, ordinal))
 }
 
 fn handle_by_uuid(library: &Library, ordinal: usize) -> Option<NvmlDevice> {
     let uuid = nvml_uuid(&cuda_device_uuid(ordinal)?);
-    // SAFETY: the type matches the `nvmlDeviceGetHandleByUUID` prototype in `nvml.h`.
     let by_uuid: HandleByUuid = unsafe { library.function(c"nvmlDeviceGetHandleByUUID") }?;
     let mut device = std::ptr::null_mut();
-    // SAFETY: `uuid` is NUL-terminated; the out-pointer is a valid local.
     let status = unsafe { by_uuid(uuid.as_ptr().cast(), &mut device) };
     (status == NVML_SUCCESS && !device.is_null()).then_some(device)
 }
 
 fn handle_by_index(library: &Library, ordinal: usize) -> Option<NvmlDevice> {
-    // SAFETY: the type matches the `nvmlDeviceGetHandleByIndex_v2` prototype in `nvml.h`.
     let by_index: HandleByIndex = unsafe { library.function(c"nvmlDeviceGetHandleByIndex_v2") }?;
     let mut device = std::ptr::null_mut();
-    // SAFETY: the out-pointer is a valid local.
     let status = unsafe { by_index(ordinal as c_uint, &mut device) };
     (status == NVML_SUCCESS && !device.is_null()).then_some(device)
 }
@@ -257,7 +231,6 @@ fn handle_by_index(library: &Library, ordinal: usize) -> Option<NvmlDevice> {
 fn cuda_device_uuid(ordinal: usize) -> Option<[u8; 16]> {
     Context::device_count().ok()?;
     let library = Library::open(CUDA_LIBRARY)?;
-    // SAFETY: both names share the `cuDeviceGetUuid` prototype in `cuda.h`.
     let get_uuid: GetCudaUuid = unsafe {
         library
             .function(c"cuDeviceGetUuid_v2")
@@ -265,7 +238,6 @@ fn cuda_device_uuid(ordinal: usize) -> Option<[u8; 16]> {
     }?;
     let mut device = 0;
     let mut uuid = [0u8; 16];
-    // SAFETY: the driver is initialized and both out-pointers are valid locals.
     let status = unsafe {
         match driver::cuDeviceGet(&mut device, ordinal as c_int) {
             CUDA_SUCCESS => get_uuid(&mut uuid, device),
@@ -275,7 +247,6 @@ fn cuda_device_uuid(ordinal: usize) -> Option<[u8; 16]> {
     (status == CUDA_SUCCESS).then_some(uuid)
 }
 
-/// Formats raw UUID bytes the way NVML names devices, NUL-terminated.
 fn nvml_uuid(bytes: &[u8; 16]) -> String {
     let mut text = String::from("GPU-");
     for (index, byte) in bytes.iter().enumerate() {

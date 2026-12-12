@@ -1,16 +1,11 @@
-// Native quantized linear kernels (M3 + M4/M5 4-token weight reuse):
-// - FP8 E4M3fn block-128 (`Fp8Blockwise`)
-// - Blackwell NVFP4 E2M1 + per-16 FP8 E4M3 scale + FP32 tensor scale (`Nvfp4Gemv`)
-// - INT4 AWQ group-128 packed weights + FP16 scales + INT4 zero-points (`Int4Awq`)
-//
-// Each kernel processes up to 4 tokens per warp (`grid.y = ceil(m / 4)`), reading
-// and dequantizing every weight row once from DRAM across 4 tokens.
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_fp4.h>
 #include <stdint.h>
+#include "moe_route.cuh"
+#include "nvfp4_projection.cuh"
 
 __device__ __forceinline__ float warp_reduce_sum(float val) {
     #pragma unroll
@@ -26,16 +21,12 @@ __device__ __forceinline__ float fp8_e4m3_to_f32(uint8_t bits) {
     return static_cast<float>(v);
 }
 
-// OCP FP4 E2M1 signed decode: bit 3 = sign, bits 2..0 -> {0, 0.5, 1, 1.5, 2, 3, 4, 6}.
 __device__ __forceinline__ float fp4_e2m1_to_f32(uint8_t nibble) {
     static constexpr float MAG[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
     float val = MAG[nibble & 7u];
     return (nibble & 8u) ? -val : val;
 }
 
-// Decode a packed byte (2 FP4 E2M1 values: low nibble = even, high nibble = odd) into float2.
-// Uses Blackwell hardware FP4 conversion intrinsics on `sm_120a`/`sm_121a`, with portable
-// LUT fallback on non-`a` targets in the same fatbin.
 __device__ __forceinline__ float2 fp4x2_to_float2(uint8_t packed) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200) && defined(__CUDA_ARCH_FAMILY_SPECIFIC__)
     __half2_raw h2 = __nv_cvt_fp4x2_to_halfraw2(
@@ -49,10 +40,6 @@ __device__ __forceinline__ float2 fp4x2_to_float2(uint8_t packed) {
 #endif
 }
 
-// -----------------------------------------------------------------------------
-// 1. FP8 E4M3fn block-128 GEMV/GEMM: y[m, n] = x[m, k] @ dequant(W[n, k])^T
-// Grid: (ceil(n / 4), ceil(m / 4), 1), Block: (128, 1, 1) -> 4 warps/block, 1 row/warp.
-// -----------------------------------------------------------------------------
 extern "C" __global__ void ion_fp8_block128_gemv(
     const uint8_t* __restrict__ w,
     const float* __restrict__ scale_inv,
@@ -161,17 +148,6 @@ extern "C" __global__ void ion_fp8_block128_gemv(
     }
 }
 
-// -----------------------------------------------------------------------------
-// 2. Blackwell NVFP4 GEMV/GEMM & BF16 dequant for Tensor-Core prefill:
-//    w_packed: [n, k/2] uint8 (2 E2M1 values per byte)
-//    block_scales: [n, ceil(k/16)] uint8 FP8 E4M3 (one scale per 16 values along K)
-//    tensor_scale: FP32 per-tensor multiplier for rows [0, n/2)
-//    tensor_scale_hi: FP32 multiplier for rows [n/2, n) (equals tensor_scale unless split gate_up)
-// -----------------------------------------------------------------------------
-
-// Specialized batch-1 NVFP4 decode GEMV: 8 warps/block (256 threads) + shared-memory
-// activation caching when `k <= 4096`, zero multi-token branching.
-// Grid: (ceil(n / 8), 1, 1), Block: (256, 1, 1).
 #include "nvfp4_tile_read.cuh"
 template<bool Tiled>
 __device__ __forceinline__ void nvfp4_gemv_m1(
@@ -257,7 +233,6 @@ __device__ __forceinline__ void nvfp4_gemv_m1(
     }
 }
 
-// Grid: (ceil(n / 4), ceil(m / 4), 1), Block: (128, 1, 1) -> 4 warps/block, 1 row/warp.
 template<uint32_t TileRows, bool Tiled>
 __device__ __forceinline__ void nvfp4_gemv_rows(
     const uint8_t* __restrict__ w_packed,
@@ -345,7 +320,6 @@ __device__ __forceinline__ void nvfp4_gemv_rows(
     }
 }
 
-
 #define NV1_ARGS const uint8_t* w,const uint8_t* sc,float ts,float hi,const __nv_bfloat16* x,__nv_bfloat16* y,unsigned n,unsigned k
 #define NV_MULT_ARGS const uint8_t* w,const uint8_t* sc,float ts,float hi,const __nv_bfloat16* x,__nv_bfloat16* y,unsigned m,unsigned n,unsigned k
 #define NV_ENTRY(NAME,TILED) extern "C" __global__ void NAME(NV1_ARGS){ nvfp4_gemv_m1<TILED>(w,sc,ts,hi,x,y,n,k); }
@@ -356,15 +330,27 @@ NV_ROWS(ion_nvfp4_gemv,4,false)
 NV_ROWS(ion_nvfp4_tile_gemv,4,true)
 NV_ROWS(ion_nvfp4_gemv_m8,8,false)
 NV_ROWS(ion_nvfp4_tile_gemv_m8,8,true)
-// Each CTA projects 16 output channels across at most eight token rows.
-// Warps split the inner dimension and combine their FP32 accumulators. The
-// tensor scale is applied after the dot product. FP4 * FP8 has an exact BF16
-// representation before scaling. Only accumulation order differs from GEMV.
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200) && defined(__CUDA_ARCH_FAMILY_SPECIFIC__)
+static __device__ __forceinline__ unsigned nvfp4_bf16_pair_h2(unsigned packed, __half2 scale_h2) {
+    const __half2_raw h2_raw = __nv_cvt_fp4x2_to_halfraw2(
+        static_cast<__nv_fp4x2_storage_t>(packed),
+        __NV_E2M1
+    );
+    const __half2 scaled = __hmul2(*reinterpret_cast<const __half2*>(&h2_raw), scale_h2);
+    const float2 fv = __half22float2(scaled);
+    const __nv_bfloat162 pair = __floats2bfloat162_rn(fv.x, fv.y);
+    return reinterpret_cast<const unsigned &>(pair);
+}
+#endif
 static __device__ __forceinline__ unsigned nvfp4_bf16_pair(unsigned packed, float scale) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200) && defined(__CUDA_ARCH_FAMILY_SPECIFIC__)
+    return nvfp4_bf16_pair_h2(packed, __float2half2_rn(scale));
+#else
     const float2 v = fp4x2_to_float2(static_cast<uint8_t>(packed));
     const __nv_bfloat162 pair = __floats2bfloat162_rn(v.x * scale, v.y * scale);
     return reinterpret_cast<const unsigned &>(pair);
+#endif
 }
 static __device__ __forceinline__ void mma_bf16_16x8(float (&sum)[4], unsigned a0, unsigned a1, unsigned a2,
                                                      unsigned a3, unsigned b0, unsigned b1) {
@@ -373,13 +359,25 @@ static __device__ __forceinline__ void mma_bf16_16x8(float (&sum)[4], unsigned a
         : "+f"(sum[0]), "+f"(sum[1]), "+f"(sum[2]), "+f"(sum[3])
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
-// Each HyperConnections projection warp covers 16 rows, eight tokens,
-// and one 128-column FP8 scaling group. The BF16 operands represent the FP8
-// codes exactly, so a single FP32 scale applies to each completed group.
 __device__ __forceinline__ unsigned hc_pair(unsigned fp8) {
+#if defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && (__CUDA_ARCH__ >= 1200) && \
+    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 4))
+    const auto pair = __nv_cvt_fp8x2_to_bf162raw(
+        static_cast<__nv_fp8x2_storage_t>(fp8), __NV_E4M3);
+    return reinterpret_cast<const unsigned&>(pair);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    const __half2_raw h2 = __nv_cvt_fp8x2_to_halfraw2(
+        static_cast<__nv_fp8x2_storage_t>(fp8 & 0xFFFFu),
+        __NV_E4M3
+    );
+    const float2 fv = __half22float2(*reinterpret_cast<const __half2*>(&h2));
+    const auto pair = __floats2bfloat162_rn(fv.x, fv.y);
+    return reinterpret_cast<const unsigned&>(pair);
+#else
     const auto pair = __floats2bfloat162_rn(fp8_e4m3_to_f32(uint8_t(fp8)),
                                            fp8_e4m3_to_f32(uint8_t(fp8 >> 8)));
     return reinterpret_cast<const unsigned&>(pair);
+#endif
 }
 template<unsigned K, unsigned N, unsigned Groups>
 __device__ __forceinline__ void hc_fp8_mma(const uint8_t* w, const float* scales,
@@ -432,8 +430,6 @@ extern "C" __global__ void ion_fp8_hc_down8_reduce(const float* partial, __nv_bf
     y[pos] = __float2bfloat16(sum);
 }
 
-// Single-pass M=16 FP8 Block-128 HyperConnections projection: reads each FP8 weight block ONCE
-// across all 16 tree nodes using two BF16 m16n8k16 MMAs per weight load (exact BF16 activations).
 template<unsigned K, unsigned N, unsigned Groups>
 __device__ __forceinline__ void hc_fp8_mma_m16(const uint8_t* __restrict__ w,
                                                const float* __restrict__ scales,
@@ -492,19 +488,8 @@ __device__ __forceinline__ void hc_fp8_mma_m16(const uint8_t* __restrict__ w,
 
 extern "C" __global__ void ion_fp8_hc_down16(const uint8_t* w, const float* scales,
                                              const __nv_bfloat16* x, float* partial) {
-    hc_fp8_mma_m16<8192, 256, 1>(w, scales, x, nullptr, partial);
+    hc_fp8_mma_m16<8192, 256, 4>(w, scales, x, nullptr, partial);
 }
-extern "C" __global__ void ion_fp8_hc_down16_reduce(const float* partial, __nv_bfloat16* y) {
-    const unsigned pos = blockIdx.x * blockDim.x + threadIdx.x;
-    float sum = 0.f;
-    #pragma unroll
-    for (unsigned block = 0; block < 64; ++block) sum += partial[block * 16 * 256 + pos];
-    y[pos] = __float2bfloat16(sum);
-}
-
-// Co-launched M=16 FP8 HyperConn `in_down` [256, 8192] + BF16 `block_inject` [4, 8192]:
-// eliminates 80 separate `ion_bf16_mma16` launches/step while sharing `x` (`hc_normed`) in L2.
-// Grid: [272, 1, 1] (17 tiles * 64 K-blocks / 4 warps), Block: [128, 1, 1].
 extern "C" __global__ void ion_fp8_hc_down16_pair(
     const uint8_t* __restrict__ w_fp8,
     const float* __restrict__ scales,
@@ -513,22 +498,22 @@ extern "C" __global__ void ion_fp8_hc_down16_pair(
     float* __restrict__ partial
 ) {
     const unsigned warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
-    const unsigned tile = warp >> 6;
+    const unsigned tile = warp >> 4;
     if (tile < 16u) {
-        hc_fp8_mma_m16<8192, 256, 1>(w_fp8, scales, x, nullptr, partial);
+        hc_fp8_mma_m16<8192, 256, 4>(w_fp8, scales, x, nullptr, partial);
         return;
     }
     if (tile != 16u) return;
-    const unsigned part = warp & 63u;
+    const unsigned part = warp & 15u;
     const unsigned lane = threadIdx.x & 31u;
     const unsigned group = lane >> 2;
     const unsigned pair = lane & 3u;
     const bool valid_w = group < 4u;
     float dot0[4] = {};
     float dot1[4] = {};
-    #pragma unroll
-    for (unsigned j = 0u; j < 128u; j += 32u) {
-        const unsigned col = part * 128u + j + pair * 8u;
+    #pragma unroll 4
+    for (unsigned j = 0u; j < 512u; j += 32u) {
+        const unsigned col = part * 512u + j + pair * 8u;
         const uint4 wa = valid_w
             ? *reinterpret_cast<const uint4*>(w_inject + static_cast<size_t>(group) * 8192u + col)
             : make_uint4(0u, 0u, 0u, 0u);
@@ -540,7 +525,7 @@ extern "C" __global__ void ion_fp8_hc_down16_pair(
         mma_bf16_16x8(dot1, wa.z, 0u, wa.w, 0u, b1.z, b1.w);
     }
     if (valid_w) {
-        float* inj_partial = partial + 64u * 16u * 256u + part * 64u;
+        float* inj_partial = partial + 16u * 4096u + part * 64u;
         const unsigned r0 = 2u * pair;
         inj_partial[r0 * 4u + group] = dot0[0];
         inj_partial[(r0 + 1u) * 4u + group] = dot0[1];
@@ -549,23 +534,43 @@ extern "C" __global__ void ion_fp8_hc_down16_pair(
     }
 }
 
-// Grid: [17, 1, 1], Block: [256, 1, 1].
-extern "C" __global__ void ion_fp8_hc_down16_pair_reduce(
+extern "C" __global__ void ion_hc_down16_reduce_p16(
     const float* __restrict__ partial,
     __nv_bfloat16* __restrict__ y_down,
-    __nv_bfloat16* __restrict__ y_inject
+    float silu_scale
+) {
+    const unsigned pos = blockIdx.x * 256u + threadIdx.x;
+    float sum = 0.f;
+    #pragma unroll
+    for (unsigned block = 0u; block < 16u; ++block) sum += partial[block * 4096u + pos];
+    if (silu_scale > 0.f) {
+        const float scaled = __bfloat162float(__float2bfloat16(sum)) * silu_scale;
+        sum = scaled / (1.f + expf(-scaled));
+    }
+    y_down[pos] = __float2bfloat16(sum);
+}
+
+extern "C" __global__ void ion_hc_down16_pair_reduce_p16(
+    const float* __restrict__ partial,
+    __nv_bfloat16* __restrict__ y_down,
+    __nv_bfloat16* __restrict__ y_inject,
+    float silu_scale
 ) {
     if (blockIdx.x < 16u) {
         const unsigned pos = blockIdx.x * 256u + threadIdx.x;
         float sum = 0.f;
         #pragma unroll
-        for (unsigned block = 0u; block < 64u; ++block) sum += partial[block * 4096u + pos];
+        for (unsigned block = 0u; block < 16u; ++block) sum += partial[block * 4096u + pos];
+        if (silu_scale > 0.f) {
+            const float scaled = __bfloat162float(__float2bfloat16(sum)) * silu_scale;
+            sum = scaled / (1.f + expf(-scaled));
+        }
         y_down[pos] = __float2bfloat16(sum);
     } else if (threadIdx.x < 64u) {
-        const float* inj_partial = partial + 64u * 4096u;
+        const float* inj_partial = partial + 16u * 4096u;
         float sum = 0.f;
         #pragma unroll
-        for (unsigned block = 0u; block < 64u; ++block) sum += inj_partial[block * 64u + threadIdx.x];
+        for (unsigned block = 0u; block < 16u; ++block) sum += inj_partial[block * 64u + threadIdx.x];
         y_inject[threadIdx.x] = __float2bfloat16(sum);
     }
 }
@@ -583,7 +588,6 @@ __device__ __forceinline__ void nvfp4_mma8(const uint8_t *w, const uint8_t *scal
     const unsigned slice = threadIdx.x / 32, slices = blockDim.x / 32;
     const unsigned group = lane / 4, part = lane % 4;
     const unsigned low = tile * 16 + group, high = low + 8;
-    // Dispatch requires n divisible by 16 and k divisible by 32.
     const unsigned token_low = tok0 + 2 * part, token_high = token_low + 1;
     const unsigned kw = k / 8, ks = k / 16;
     const uint32_t *w_lo = reinterpret_cast<const uint32_t *>(w) + size_t(low) * kw;
@@ -592,28 +596,46 @@ __device__ __forceinline__ void nvfp4_mma8(const uint8_t *w, const uint8_t *scal
     float sum[4] = {};
     for (unsigned pack = part + 4 * slice; pack < kw; pack += 4 * slices) {
         uint32_t a, b;
-        float ls, hs;
+        unsigned p0, q0, p1, q1, p2, q2, p3, q3;
         if constexpr (Layout == MatrixStorage::RowMajor) {
             a = w_lo[pack];
             b = w_hi[pack];
-            ls = fp8_e4m3_to_f32(scales[size_t(low) * ks + pack / 2]);
-            hs = fp8_e4m3_to_f32(scales[size_t(high) * ks + pack / 2]);
+            const float ls = fp8_e4m3_to_f32(scales[size_t(low) * ks + pack / 2]);
+            const float hs = fp8_e4m3_to_f32(scales[size_t(high) * ks + pack / 2]);
+            p0 = nvfp4_bf16_pair(a, ls); q0 = nvfp4_bf16_pair(b, hs);
+            p1 = nvfp4_bf16_pair(a >> 8, ls); q1 = nvfp4_bf16_pair(b >> 8, hs);
+            p2 = nvfp4_bf16_pair(a >> 16, ls); q2 = nvfp4_bf16_pair(b >> 16, hs);
+            p3 = nvfp4_bf16_pair(a >> 24, ls); q3 = nvfp4_bf16_pair(b >> 24, hs);
         } else {
             const size_t index = size_t(tile) * (k / 32) + pack / 4;
             const uint8_t* tile_weights = w + index * (Layout == MatrixStorage::Planes ? 256 : 288);
             const uint8_t* tile_scales = Layout == MatrixStorage::Planes ? scales + 32 * index : tile_weights + 256;
-            const uint2 fragment = reinterpret_cast<const uint2*>(tile_weights)[lane];
-            const unsigned pair = reinterpret_cast<const uint16_t*>(tile_scales)[lane / 2];
+            const uint2 fragment = __ldg(reinterpret_cast<const uint2*>(tile_weights) + lane);
+            const unsigned pair = __ldg(reinterpret_cast<const uint16_t*>(tile_scales) + lane / 2);
             a = fragment.x;
             b = fragment.y;
-            ls = fp8_e4m3_to_f32(pair & 255);
-            hs = fp8_e4m3_to_f32(pair >> 8);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200) && defined(__CUDA_ARCH_FAMILY_SPECIFIC__)
+            const __half2_raw sh_raw = __nv_cvt_fp8x2_to_halfraw2(
+                static_cast<__nv_fp8x2_storage_t>(pair), __NV_E4M3);
+            const __half2 sh = *reinterpret_cast<const __half2*>(&sh_raw);
+            const __half2 ls_h2 = __low2half2(sh);
+            const __half2 hs_h2 = __high2half2(sh);
+            p0 = nvfp4_bf16_pair_h2(a, ls_h2); q0 = nvfp4_bf16_pair_h2(b, hs_h2);
+            p1 = nvfp4_bf16_pair_h2(a >> 8, ls_h2); q1 = nvfp4_bf16_pair_h2(b >> 8, hs_h2);
+            p2 = nvfp4_bf16_pair_h2(a >> 16, ls_h2); q2 = nvfp4_bf16_pair_h2(b >> 16, hs_h2);
+            p3 = nvfp4_bf16_pair_h2(a >> 24, ls_h2); q3 = nvfp4_bf16_pair_h2(b >> 24, hs_h2);
+#else
+            const float ls = fp8_e4m3_to_f32(pair & 255);
+            const float hs = fp8_e4m3_to_f32(pair >> 8);
+            p0 = nvfp4_bf16_pair(a, ls); q0 = nvfp4_bf16_pair(b, hs);
+            p1 = nvfp4_bf16_pair(a >> 8, ls); q1 = nvfp4_bf16_pair(b >> 8, hs);
+            p2 = nvfp4_bf16_pair(a >> 16, ls); q2 = nvfp4_bf16_pair(b >> 16, hs);
+            p3 = nvfp4_bf16_pair(a >> 24, ls); q3 = nvfp4_bf16_pair(b >> 24, hs);
+#endif
         }
         uint4 in = group < tile_m ? x_row[pack] : make_uint4(0, 0, 0, 0);
-        mma_bf16_16x8(sum, nvfp4_bf16_pair(a, ls), nvfp4_bf16_pair(b, hs), nvfp4_bf16_pair(a >> 8, ls),
-                      nvfp4_bf16_pair(b >> 8, hs), in.x, in.y);
-        mma_bf16_16x8(sum, nvfp4_bf16_pair(a >> 16, ls), nvfp4_bf16_pair(b >> 16, hs),
-                      nvfp4_bf16_pair(a >> 24, ls), nvfp4_bf16_pair(b >> 24, hs), in.z, in.w);
+        mma_bf16_16x8(sum, p0, q0, p1, q1, in.x, in.y);
+        mma_bf16_16x8(sum, p2, q2, p3, q3, in.z, in.w);
     }
     extern __shared__ float shared[];
     if (slices > 1) {
@@ -650,14 +672,11 @@ NV_MMA(ion_nvfp4_mma8, RowMajor)
 NV_MMA(ion_nvfp4_tile_mma_planes, Planes)
 NV_MMA(ion_nvfp4_tile_mma_interleaved, Interleaved)
 
-// Single-pass weight-reusing Tensor-Core NVFP4 GEMM for M in 9..=16 (e.g. M=16 speculative trees):
-// reads each weight block ONCE from VRAM and runs two m16n8k16 MMAs across token rows 0..8 and 8..m.
 template<MatrixStorage Layout>
 __device__ __forceinline__ void nvfp4_mma16(const uint8_t *w, const uint8_t *scales, float tensor_scale,
                                             float tensor_scale_hi, const __nv_bfloat16 *x, __nv_bfloat16 *y,
-                                            unsigned m, unsigned n, unsigned k) {
+                                            unsigned m, unsigned n, unsigned k, unsigned tile) {
     const unsigned lane = threadIdx.x % 32;
-    const unsigned tile = blockIdx.x;
     const unsigned slice = threadIdx.x / 32, slices = blockDim.x / 32;
     const unsigned group = lane / 4, part = lane % 4;
     const unsigned low = tile * 16 + group, high = low + 8;
@@ -671,27 +690,43 @@ __device__ __forceinline__ void nvfp4_mma16(const uint8_t *w, const uint8_t *sca
     float sum1[4] = {};
     for (unsigned pack = part + 4 * slice; pack < kw; pack += 4 * slices) {
         uint32_t a, b;
-        float ls, hs;
+        unsigned p0, q0, p1, q1, p2, q2, p3, q3;
         if constexpr (Layout == MatrixStorage::RowMajor) {
             a = w_lo[pack];
             b = w_hi[pack];
-            ls = fp8_e4m3_to_f32(scales[size_t(low) * ks + pack / 2]);
-            hs = fp8_e4m3_to_f32(scales[size_t(high) * ks + pack / 2]);
+            const float ls = fp8_e4m3_to_f32(scales[size_t(low) * ks + pack / 2]);
+            const float hs = fp8_e4m3_to_f32(scales[size_t(high) * ks + pack / 2]);
+            p0 = nvfp4_bf16_pair(a, ls); q0 = nvfp4_bf16_pair(b, hs);
+            p1 = nvfp4_bf16_pair(a >> 8, ls); q1 = nvfp4_bf16_pair(b >> 8, hs);
+            p2 = nvfp4_bf16_pair(a >> 16, ls); q2 = nvfp4_bf16_pair(b >> 16, hs);
+            p3 = nvfp4_bf16_pair(a >> 24, ls); q3 = nvfp4_bf16_pair(b >> 24, hs);
         } else {
             const size_t index = size_t(tile) * (k / 32) + pack / 4;
             const uint8_t* tile_weights = w + index * (Layout == MatrixStorage::Planes ? 256 : 288);
             const uint8_t* tile_scales = Layout == MatrixStorage::Planes ? scales + 32 * index : tile_weights + 256;
-            const uint2 fragment = reinterpret_cast<const uint2*>(tile_weights)[lane];
-            const unsigned pair = reinterpret_cast<const uint16_t*>(tile_scales)[lane / 2];
+            const uint2 fragment = __ldg(reinterpret_cast<const uint2*>(tile_weights) + lane);
+            const unsigned pair = __ldg(reinterpret_cast<const uint16_t*>(tile_scales) + lane / 2);
             a = fragment.x;
             b = fragment.y;
-            ls = fp8_e4m3_to_f32(pair & 255);
-            hs = fp8_e4m3_to_f32(pair >> 8);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200) && defined(__CUDA_ARCH_FAMILY_SPECIFIC__)
+            const __half2_raw sh_raw = __nv_cvt_fp8x2_to_halfraw2(
+                static_cast<__nv_fp8x2_storage_t>(pair), __NV_E4M3);
+            const __half2 sh = *reinterpret_cast<const __half2*>(&sh_raw);
+            const __half2 ls_h2 = __low2half2(sh);
+            const __half2 hs_h2 = __high2half2(sh);
+            p0 = nvfp4_bf16_pair_h2(a, ls_h2); q0 = nvfp4_bf16_pair_h2(b, hs_h2);
+            p1 = nvfp4_bf16_pair_h2(a >> 8, ls_h2); q1 = nvfp4_bf16_pair_h2(b >> 8, hs_h2);
+            p2 = nvfp4_bf16_pair_h2(a >> 16, ls_h2); q2 = nvfp4_bf16_pair_h2(b >> 16, hs_h2);
+            p3 = nvfp4_bf16_pair_h2(a >> 24, ls_h2); q3 = nvfp4_bf16_pair_h2(b >> 24, hs_h2);
+#else
+            const float ls = fp8_e4m3_to_f32(pair & 255);
+            const float hs = fp8_e4m3_to_f32(pair >> 8);
+            p0 = nvfp4_bf16_pair(a, ls); q0 = nvfp4_bf16_pair(b, hs);
+            p1 = nvfp4_bf16_pair(a >> 8, ls); q1 = nvfp4_bf16_pair(b >> 8, hs);
+            p2 = nvfp4_bf16_pair(a >> 16, ls); q2 = nvfp4_bf16_pair(b >> 16, hs);
+            p3 = nvfp4_bf16_pair(a >> 24, ls); q3 = nvfp4_bf16_pair(b >> 24, hs);
+#endif
         }
-        const unsigned p0 = nvfp4_bf16_pair(a, ls), q0 = nvfp4_bf16_pair(b, hs);
-        const unsigned p1 = nvfp4_bf16_pair(a >> 8, ls), q1 = nvfp4_bf16_pair(b >> 8, hs);
-        const unsigned p2 = nvfp4_bf16_pair(a >> 16, ls), q2 = nvfp4_bf16_pair(b >> 16, hs);
-        const unsigned p3 = nvfp4_bf16_pair(a >> 24, ls), q3 = nvfp4_bf16_pair(b >> 24, hs);
         uint4 in0 = x_row0[pack];
         mma_bf16_16x8(sum0, p0, q0, p1, q1, in0.x, in0.y);
         mma_bf16_16x8(sum0, p2, q2, p3, q3, in0.z, in0.w);
@@ -736,15 +771,39 @@ __device__ __forceinline__ void nvfp4_mma16(const uint8_t *w, const uint8_t *sca
 }
 
 #define NV_MMA16(NAME,LAYOUT) extern "C" __global__ void NAME(NV_MULT_ARGS) { \
-    nvfp4_mma16<MatrixStorage::LAYOUT>(w,sc,ts,hi,x,y,m,n,k); \
+    nvfp4_mma16<MatrixStorage::LAYOUT>(w,sc,ts,hi,x,y,m,n,k,blockIdx.x); \
 }
 NV_MMA16(ion_nvfp4_mma16, RowMajor)
 NV_MMA16(ion_nvfp4_tile_mma16_planes, Planes)
 NV_MMA16(ion_nvfp4_tile_mma16_interleaved, Interleaved)
+
+extern "C" __global__ void ion_nvfp4_tile_mma16_planes_pair(
+    const __grid_constant__ Nvfp4Projection first, const __grid_constant__ Nvfp4Projection second,
+    const __nv_bfloat16* x, unsigned m, unsigned k
+) {
+    const unsigned first_tiles = first.outputs / 16u;
+    const bool use_first = blockIdx.x < first_tiles;
+    const Nvfp4Projection& p = use_first ? first : second;
+    const unsigned tile = use_first ? blockIdx.x : blockIdx.x - first_tiles;
+    nvfp4_mma16<MatrixStorage::Planes>(p.weights, p.scales, p.tensor_scale, p.tensor_scale_hi,
+                                      x, p.out, m, p.outputs, k, tile);
+}
+
+extern "C" __global__ __launch_bounds__(512, 2) void ion_nvfp4_mma16_moe_route(
+    const __grid_constant__ Nvfp4Projection p, const __nv_bfloat16* x,
+    const __nv_bfloat16* logits, uint32_t* ids, float* weights,
+    unsigned experts, unsigned topk
+) {
+    const unsigned tiles = p.outputs / 16u;
+    if (blockIdx.x < tiles) {
+        nvfp4_mma16<MatrixStorage::Planes>(p.weights, p.scales, p.tensor_scale, p.tensor_scale_hi,
+                                          x, p.out, 16u, p.outputs, 2048u, blockIdx.x);
+    } else if (threadIdx.x < 32u) {
+        moe_route_warp(logits, ids, weights, blockIdx.x - tiles, experts, topk);
+    }
+}
 #endif
 
-// Fast coalesced NVFP4 -> BF16 dequantizer for cuBLASLt Tensor-Core prefill (`k` even).
-// Grid: (ceil(n * (k / 2) / 256), 1, 1), Block: (256, 1, 1).
 template<bool Tiled>
 __device__ __forceinline__ void nvfp4_dequant_bf16(
     const uint8_t* __restrict__ w_packed,
@@ -768,15 +827,10 @@ __device__ __forceinline__ void nvfp4_dequant_bf16(
     out_bf16_pairs[idx] = __floats2bfloat162_rn(v.x * sc, v.y * sc);
 }
 
-
 #define NV_DEQUANT(NAME,TILED) extern "C" __global__ void NAME(const uint8_t* w,const uint8_t* sc,float ts,float hi,__nv_bfloat162* y,unsigned n,unsigned k){ nvfp4_dequant_bf16<TILED>(w,sc,ts,hi,y,n,k); }
 NV_DEQUANT(ion_nvfp4_dequant_bf16,false)
 NV_DEQUANT(ion_nvfp4_tile_dequant_bf16,true)
 
-// Tile-native warp NVFP4 -> BF16 dequantizer for 16x32 tiled weights (`n % 16 == 0, k % 32 == 0`).
-// 1 warp (32 lanes) owns 1 16x32 tile (512 weights): 1 coalesced `uint2` load + 1 `uint16_t` scale
-// load + 2 128-bit `uint4` BF16 stores per lane, zero integer division.
-// Grid: (ceil((k / 32) / 4), n / 16, 1), Block: (128, 1, 1).
 extern "C" __global__ void ion_nvfp4_tile_dequant_bf16_warp(
     const uint8_t* __restrict__ w_packed,
     const uint8_t* __restrict__ block_scales,
@@ -825,9 +879,6 @@ extern "C" __global__ void ion_nvfp4_tile_dequant_bf16_warp(
     *reinterpret_cast<uint4*>(out_bf16 + static_cast<size_t>(row_hi) * k + col) = out_hi;
 }
 
-// Vectorized 16-element row-major NVFP4 -> BF16 dequantizer (`k % 16 == 0`).
-// 1 thread per 16-weight scale group: 1 `uint2` load + 1 scale load + 2 `uint4` stores, zero division.
-// Grid: (ceil((k / 16) / block), n, 1), Block: (block, 1, 1).
 extern "C" __global__ void ion_nvfp4_dequant_bf16_vec16(
     const uint8_t* __restrict__ w_packed,
     const uint8_t* __restrict__ block_scales,
@@ -862,8 +913,6 @@ extern "C" __global__ void ion_nvfp4_dequant_bf16_vec16(
     row_out[grp * 2u + 1u] = out1;
 }
 
-// Fast coalesced FP8 block-128 -> BF16 dequantizer for cuBLASLt Tensor-Core prefill.
-// Grid: (ceil(n * k / 256), 1, 1), Block: (256, 1, 1).
 extern "C" __global__ void ion_fp8_block128_dequant_bf16(
     const uint8_t* __restrict__ w,
     const float* __restrict__ scale_inv,
@@ -881,8 +930,6 @@ extern "C" __global__ void ion_fp8_block128_dequant_bf16(
     out_bf16[idx] = __float2bfloat16(fp8_e4m3_to_f32(w[idx]) * sc);
 }
 
-// Vectorized 8-element FP8 block-128 -> BF16 dequantizer (`k % 8 == 0`, zero division).
-// Grid: (ceil((k / 8) / block), n, 1), Block: (block, 1, 1).
 extern "C" __global__ void ion_fp8_block128_dequant_bf16_vec8(
     const uint8_t* __restrict__ w,
     const float* __restrict__ scale_inv,
@@ -911,13 +958,6 @@ extern "C" __global__ void ion_fp8_block128_dequant_bf16_vec8(
     reinterpret_cast<uint4*>(out_bf16 + static_cast<size_t>(row) * k)[g] = out4;
 }
 
-// -----------------------------------------------------------------------------
-// 3. INT4 AWQ group-128 GEMV/GEMM (Ampere+ fallback):
-//    qweight: [n, k/8] uint32 (8 unsigned 4-bit weights per word along K)
-//    scales:  [n, ceil(k/128)] __half
-//    qzeros:  [n, ceil(k/128)] uint8 (4-bit zero-point per group)
-// Grid: (ceil(n / 4), ceil(m / 4), 1), Block: (128, 1, 1) -> 4 warps/block, 1 row/warp.
-// -----------------------------------------------------------------------------
 extern "C" __global__ void ion_awq_int4_gemv(
     const uint32_t* __restrict__ qweight,
     const __half* __restrict__ scales,

@@ -1,6 +1,5 @@
 use crate::error::{HalError, Result};
 
-/// Bump sub-allocation shared by every arena backend.
 pub(super) struct BumpCursor {
     backend: &'static str,
     capacity: usize,
@@ -16,7 +15,6 @@ impl BumpCursor {
         }
     }
 
-    /// Returns the aligned byte offset of a fresh `bytes`-long span.
     pub(super) fn take(&mut self, bytes: usize, align: usize) -> Result<usize> {
         let offset = self.used.next_multiple_of(align.max(1));
         let end = offset

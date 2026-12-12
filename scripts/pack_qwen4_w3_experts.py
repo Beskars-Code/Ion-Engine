@@ -1,11 +1,3 @@
-"""Build Ion's full-width Qwen4 W3 target on CPU.
-
-uv run --with numpy python scripts/pack_qwen4_w3_experts.py FP8_DIR DENSE_OR_IQ_DIR NEW_DIR --workers 4 --palette-version 2
-
-Requires Python 3.11+, NumPy and a native C++17 compiler (GCC or Clang).
-The ordinary NVFP4 source or an existing Ion IQ fork supplies the dense weights,
-head, MTP, tokenizer and configuration. Only routed target weights come from FP8.
-"""
 import argparse
 import ctypes
 import hashlib
@@ -15,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 from concurrent.futures import ProcessPoolExecutor
 
@@ -24,12 +17,10 @@ from pack_qwen4_iq_experts import INDEX, copy_dense, link_or_copy, read_header, 
 
 LAYERS, EXPERTS, HIDDEN, INTERMEDIATE = 40, 256, 2048, 512
 PROJECTION_BYTES = 409600
-# A format tag selects one fixed nibble mapping in both the loader and encoder.
 FORMATS = {1: "ION_W3_E2M1_G64", 2: "ION_W3_E2M1_G64_V2"}
 SHARDS = {1: "ion-w3tc-experts.safetensors", 2: "ion-w3tc-v2-experts.safetensors"}
 SOURCE_PREFIX = "model.language_model.layers."
 GROUP_SCALE = 1 / 512
-
 
 def e4m3_table():
     codes = np.arange(256)
@@ -39,21 +30,17 @@ def e4m3_table():
     values[[127, 255]] = np.nan
     return values
 
-
 E4M3 = e4m3_table()
-
 
 def tensor_name(layer, gate_up):
     suffix = "ion_gate_up" if gate_up else "ion_down"
     return f"{SOURCE_PREFIX}{layer}.mlp.experts.{suffix}"
-
 
 def indexed_file(root, name):
     path = (root / name).resolve()
     if not path.is_relative_to(root):
         raise ValueError(f"Shard outside checkpoint: {name}")
     return path
-
 
 class Fp8Source:
     def __init__(self, root):
@@ -88,39 +75,44 @@ class Fp8Source:
             raise ValueError(f"Nonfinite FP8 weight in {prefix}")
         return weight
 
-
-def compile_encoder(folder, compiler, version=1):
-    exe = shutil.which(compiler)
-    if not exe:
-        raise ValueError(f"C++ compiler unavailable: {compiler}")
-    library = folder / ("fit.dll" if os.name == "nt" else "libfit.so")
-    args = [exe, "-std=c++17", "-O3", "-march=native", "-shared"]
-    args += ["-static"] if os.name == "nt" else ["-fPIC"]
-    source = "fit_v2.cpp" if version == 2 else "fit.cpp"
-    subprocess.run([*args, str(Path(__file__).parent / "w3tc" / source), "-o", str(library)], check=True)
+def build_encoder(folder):
+    scripts = Path(__file__).resolve().parent
+    target = scripts.parent / "target" / "w3tc"
+    subprocess.run(
+        ["cargo", "build", "--release", "--locked", "-p", "ion-w3tc",
+         "--manifest-path", str(scripts / "w3tc" / "Cargo.toml"), "--target-dir", str(target)],
+        cwd=scripts.parent,
+        check=True,
+    )
+    name = {"win32": "ion_w3tc.dll", "darwin": "libion_w3tc.dylib"}.get(sys.platform, "libion_w3tc.so")
+    library = folder / name
+    shutil.copyfile(target / "release" / name, library)
     return library
 
+def load_encoder_library(library, workers):
+    native = ctypes.CDLL(str(library))
+    configure = native.configure_encoder_threads
+    configure.argtypes = [ctypes.c_uint]
+    configure.restype = None
+    configure(workers)
+    return native
 
 def pack_fragments(codes, metadata):
     rows, width = codes.shape
     tiles = codes.reshape(rows // 16, 16, width // 64, 64).transpose(0, 2, 1, 3)
-    # Each lane supplies eight consecutive K nibbles in each of four MMA registers:
-    # [low row, high row] x [low K, high K], with row offset 8 and K offset 32.
     lane_codes = tiles.reshape(-1, 2, 8, 2, 4, 8).transpose(0, 3, 1, 2, 4, 5).reshape(-1, 4, 32, 8)
     shift = np.arange(8, dtype=np.uint32) * 4
     words = np.bitwise_or.reduce((lane_codes.astype(np.uint32) << 1) << shift, axis=3)
-    # Put the missing fourth register's three bit planes in the unused low nibbles.
     planes = [words[:, plane] | ((words[:, 3] >> (plane + 1)) & 0x11111111) for plane in range(3)]
     packed = np.stack(planes, axis=1).astype("<u4", copy=False).tobytes()
     flags = metadata.reshape(rows // 16, 16, width // 64).transpose(0, 2, 1).tobytes()
     return packed + flags
 
-
 class Encoder:
-    def __init__(self, library):
-        self.library = ctypes.CDLL(str(library))
+    def __init__(self, library, version=1, workers=1):
+        self.library = load_encoder_library(library, workers)
         pointer = ctypes.c_void_p
-        self.fit = self.library.encode_w3_groups
+        self.fit = self.library.encode_w3_groups_v2 if version == 2 else self.library.encode_w3_groups
         self.fit.argtypes = [pointer, ctypes.c_uint, pointer, pointer, pointer]
         self.fit.restype = None
 
@@ -134,17 +126,14 @@ class Encoder:
             raise ValueError("Unexpected W3 projection size")
         return encoded
 
-
-def init_worker(source, library):
+def init_worker(source, library, version, workers):
     global worker_source, worker_encoder
-    worker_source, worker_encoder = Fp8Source(source), Encoder(library)
-
+    worker_source, worker_encoder = Fp8Source(source), Encoder(library, version, workers)
 
 def convert_expert(item):
     layer, expert = item
     parts = [worker_encoder.encode(worker_source.projection(layer, expert, p)) for p in ("gate", "up", "down")]
     return layer, expert, b"".join(parts)
-
 
 def write_bank(stage, pool, workers, layers=LAYERS, experts=EXPERTS, version=1):
     header = {"__metadata__": {"format": FORMATS[version], "global_scale": str(GROUP_SCALE)}}
@@ -161,7 +150,6 @@ def write_bank(stage, pool, workers, layers=LAYERS, experts=EXPERTS, version=1):
         start = out.tell()
         out.truncate(start + offset)
         for layer in range(layers):
-            # Keep completed worker results bounded even if an earlier expert stalls.
             for first in range(0, experts, workers * 2):
                 batch = [(layer, e) for e in range(first, min(experts, first + workers * 2))]
                 for l, e, data in pool.map(convert_expert, batch):
@@ -195,10 +183,8 @@ def write_bank(stage, pool, workers, layers=LAYERS, experts=EXPERTS, version=1):
             raise ValueError("Unexpected bytes after routed bank")
     return offset, digest.hexdigest()
 
-
 def is_routed(name):
     return name.startswith(SOURCE_PREFIX) and ".mlp.experts." in name
-
 
 def preserve_file(src, dest):
     link_or_copy(src, dest)
@@ -208,9 +194,7 @@ def preserve_file(src, dest):
         if hashlib.file_digest(a, "sha256").digest() != hashlib.file_digest(b, "sha256").digest():
             raise ValueError(f"Copied file checksum mismatch: {src}")
 
-
 def prepare_dense(source, stage, mapping):
-    """Preserve indexed dense tensors, splitting original mixed NVFP4 shards when needed."""
     original = dict(mapping)
     shards = set(original.values())
     dense_bytes = 0
@@ -251,21 +235,18 @@ def prepare_dense(source, stage, mapping):
         preserve_file(src, dest)
     return dense_bytes
 
-
 def configure_w3(config, version=1):
     config.get("text_config", config)["ion_dense_fp4_residual_m8"] = True
     config["ion_routed_experts"] = {
         "version": version, "encoding": FORMATS[version].lower(), "group_size": 64, "global_scale": GROUP_SCALE,
         "decode_activations": "w3a4r_verify8", "layer_formats": [{"gate_up": FORMATS[version], "down": FORMATS[version]} for _ in range(LAYERS)],
     }
-    # The original NVFP4 source also declares an expert regex in the dense quantizer.
     for group in config.get("quantization_config", {}).get("config_groups", {}).values():
         if "targets" in group:
             group["targets"] = [s for s in group["targets"] if s != r"re:.*mlp\.experts\.\d+\.(gate|up|down)_proj$"]
     return config
 
-
-def convert(fp8, dense, dest, workers, compiler, version=1):
+def convert(fp8, dense, dest, workers, version=1):
     if workers < 1 or dest.exists() or any(dest.is_relative_to(p) for p in (fp8, dense)):
         raise ValueError("Choose a positive worker count and a new directory outside both inputs")
     configs = [json.loads((p / "config.json").read_bytes()) for p in (fp8, dense)]
@@ -281,9 +262,9 @@ def convert(fp8, dense, dest, workers, compiler, version=1):
     with tempfile.TemporaryDirectory(dir=dest.parent, prefix=".ion-w3-") as tmp:
         stage = Path(tmp) / "checkpoint"
         stage.mkdir()
-        lib = compile_encoder(Path(tmp), compiler, version)
+        lib = build_encoder(Path(tmp))
         dense_bytes = prepare_dense(dense, stage, index["weight_map"])
-        with ProcessPoolExecutor(max_workers=workers, initializer=init_worker, initargs=(fp8, lib)) as pool:
+        with ProcessPoolExecutor(max_workers=workers, initializer=init_worker, initargs=(fp8, lib, version, workers)) as pool:
             size, digest = write_bank(stage, pool, workers, version=version)
         for layer in range(LAYERS):
             for gate_up in (True, False):
@@ -316,14 +297,22 @@ def convert(fp8, dense, dest, workers, compiler, version=1):
         stage.rename(dest)
     print(f"Created {dest} with {size:,} routed bytes. SHA-256 {digest}")
 
-
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=(
+            "Build Ion's full-width Qwen4 W3 target on CPU.\n"
+            '\n'
+            'uv run --with numpy python scripts/pack_qwen4_w3_experts.py FP8_DIR DENSE_OR_IQ_DIR NEW_DIR --workers 4 --palette-version 2\n'
+            '\n'
+            'Requires Python 3.11+, NumPy and a Rust toolchain with Cargo.\n'
+            'The ordinary NVFP4 source or an existing Ion IQ fork supplies the dense weights,\n'
+            'head, MTP, tokenizer and configuration. Only routed target weights come from FP8.\n'
+        ) if sys.flags.optimize < 2 else None,
+    )
     parser.add_argument("fp8", type=Path)
     parser.add_argument("dense", type=Path)
     parser.add_argument("destination", type=Path)
     parser.add_argument("--palette-version", type=int, choices=(1, 2), default=1, help="routed W3 codebook version (default: 1)")
     parser.add_argument("--workers", type=int, default=4)
-    parser.add_argument("--cxx", default=os.environ.get("CXX", "g++"), help="native GCC/Clang C++ compiler")
     args = parser.parse_args()
-    convert(args.fp8.resolve(), args.dense.resolve(), args.destination.resolve(), args.workers, args.cxx, args.palette_version)
+    convert(args.fp8.resolve(), args.dense.resolve(), args.destination.resolve(), args.workers, args.palette_version)

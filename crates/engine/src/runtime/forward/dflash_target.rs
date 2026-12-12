@@ -1,18 +1,23 @@
 use std::path::Path;
 
 use ion_hal::{DiscreteVramArena, MemoryBackend, Region};
-
-use super::super::dflash::{Dflash, ProposalSampling, TAPS};
-use super::{EngineError, Qwen4Runtime, Result, SamplingParams, SequenceId};
 use ion_kernels::ops::SparseProposal;
 
-// The five training taps follow the output of layers 19, 23, 27, 31, 35.
-// Qwen4 reduces its four residual branches on entry to the following layer.
+use super::super::dflash::{Dflash, ProposalSampling, TAPS};
+use super::super::ple::GpuOfficialPle;
+use super::Qwen4Runtime;
+use super::ple::PleSource;
+
+use crate::error::{EngineError, Result};
+use crate::scheduler::{SamplingParams, SequenceId};
+
 const TAP_ROW_BYTES: usize = TAPS.len() * 2048 * 2;
 
 pub(super) struct DflashTarget {
     pub(super) model: Dflash,
     pub(super) taps: Region,
+    pub(super) tree_ple: Option<GpuOfficialPle>,
+    pub(super) prefill_skip: usize,
     stochastic_proposals: bool,
 }
 
@@ -24,12 +29,10 @@ impl DflashTarget {
 }
 
 impl Qwen4Runtime {
-    /// Attaches a trained block drafter to a freshly loaded Qwen4-35B-A3B target.
     pub fn enable_dflash(&mut self, checkpoint: &Path) -> Result<()> {
         self.enable_dflash_with_sampling(checkpoint, false)
     }
 
-    /// Enables optional temperature-conditioned lattice proposals for sampled requests.
     pub fn enable_dflash_with_sampling(
         &mut self,
         checkpoint: &Path,
@@ -55,17 +58,19 @@ impl Qwen4Runtime {
                 name: "DFlash2 checkpoint".to_owned(),
                 detail: "checkpoint path must be valid UTF-8".to_owned(),
             })?;
-        let model = Dflash::load(
-            path,
-            self.max_context,
-            self.slots.len() + self.snapshots.len(),
-        )?;
+        let model = Dflash::load(path, self.max_context, self.slots.len())?;
         let taps = DflashTarget::allocate_taps(self.scratch.max_tokens)?;
+        let tree_ple = self.ple_ring.as_ref().and_then(|ring| match &ring.source {
+            PleSource::Official(official) => unsafe { official.pin_for_tree(&self.model) },
+            PleSource::Legacy { .. } => None,
+        });
         self.stream.synchronize()?;
         self.graphs.clear();
         self.dflash = Some(DflashTarget {
             model,
             taps,
+            tree_ple,
+            prefill_skip: 0,
             stochastic_proposals,
         });
         Ok(())
@@ -134,7 +139,6 @@ impl Qwen4Runtime {
         let Some(df) = &mut self.dflash else {
             return Ok(Vec::new());
         };
-        // Both models and the target embedding/head live on this runtime's stream.
         unsafe {
             df.model.draft(
                 slot,
@@ -160,8 +164,6 @@ impl Qwen4Runtime {
         let Some(df) = &mut self.dflash else {
             return Ok(Vec::new());
         };
-        // The target verifier advances this counter only for emitted positions.
-        // Computing unused proposal rows does not consume any target randomness.
         let sample = ProposalSampling {
             temperature: sampling.temperature,
             seed: sampling.seed.unwrap_or(0x9E37_79B9_7F4A_7C15),
@@ -182,15 +184,19 @@ impl Qwen4Runtime {
 
     pub(super) fn capture_dflash(&self, layer: usize, rows: usize) -> Result<()> {
         if let Some(df) = &self.dflash
+            && df.prefill_skip < rows
             && let Some(tap) = TAPS.iter().position(|&index| index + 1 == layer)
         {
-            // x_norm holds the mixed layer input for all rows. taps is sized with scratch.
+            let start = df.prefill_skip;
             unsafe {
                 self.ops.dflash_copy_tap(
                     &self.stream,
-                    self.scratch.x_norm.device_ptr(),
-                    df.taps.device_ptr(),
-                    rows as u32,
+                    self.scratch
+                        .x_norm
+                        .device_ptr()
+                        .offset(start * self.config.hidden_size as usize * size_of::<u16>()),
+                    df.taps.device_ptr().offset(start * TAP_ROW_BYTES),
+                    (rows - start) as u32,
                     self.config.hidden_size,
                     tap as u32,
                 )?;
@@ -210,11 +216,49 @@ impl Qwen4Runtime {
             let taps = df
                 .taps
                 .subregion(row * TAP_ROW_BYTES, rows * TAP_ROW_BYTES)?;
-            // Verification writes all tentative taps, but only accepted rows become draft KV.
             unsafe {
                 df.model
                     .commit(slot, position, taps.device_ptr(), rows, &self.stream)?;
             }
+        }
+        Ok(())
+    }
+
+    pub fn forward_capture_dflash_taps(
+        &mut self,
+        tokens: &[u32],
+        mut sink: impl FnMut(&[u8], &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        if self.dflash.is_none() {
+            return Err(EngineError::InvalidWeight {
+                name: "DFlash2 target".to_owned(),
+                detail: "enable_dflash must be called before forward_capture_dflash_taps"
+                    .to_owned(),
+            });
+        }
+        self.validate_input_tokens_slot(0, tokens)?;
+        let h_bytes = self.config.hidden_size as usize * 2;
+        for chunk in tokens.chunks(self.scratch.max_tokens) {
+            self.forward_chunk_slot(0, chunk, None, None)?;
+            let t = chunk.len();
+            let tap_bytes = t * TAP_ROW_BYTES;
+            let fn_bytes = t * h_bytes;
+            let mut tap_buf = vec![0u8; tap_bytes];
+            let mut fn_buf = vec![0u8; fn_bytes];
+            if let Some(df) = &self.dflash {
+                df.taps
+                    .subregion(0, tap_bytes)?
+                    .read_to_host_on_stream(&mut tap_buf, &self.stream)?;
+            }
+            self.scratch
+                .final_norm
+                .subregion(0, fn_bytes)?
+                .read_to_host_on_stream(&mut fn_buf, &self.stream)?;
+            self.stream.synchronize()?;
+            sink(&tap_buf, &fn_buf)?;
         }
         Ok(())
     }

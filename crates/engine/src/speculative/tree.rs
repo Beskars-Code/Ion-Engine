@@ -1,24 +1,14 @@
-//! Dynamic `M <= 16` speculative tree representation and GPU metadata builder (Stage 2b).
-//!
-//! Represents any rooted tree of `<= 16` verification nodes in DFS topological order
-//! (`node 0 = anchor`, `parent[i] < i`), along with exact lossless acceptance walking
-//! and compact fixed-size device metadata (`TreeVerifyMeta`) so every dynamic tree
-//! shape replays through ONE captured `M=16` CUDA Graph with zero recapture.
-
 pub use ion_kernels::ops::{MAX_TREE_CHECKPOINTS, MAX_TREE_NODES, TreeVerifyMeta};
 
-/// Opt-in speculative acceptance policy seam (default: [`AcceptancePolicy::Exact`], 100% lossless).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum AcceptancePolicy {
-    /// 100% lossless exact verification (identical to standard autoregressive decode).
     #[default]
     Exact,
-    /// Accepts the highest-logit draft child `c` of `u` when
-    /// `exp((logit(c) - logit(target)) / temp) >= ratio` (`p_target(c) >= ratio * p_target(target)`).
-    TypicalRatio { ratio: f32 },
+    TypicalRatio {
+        ratio: f32,
+    },
 }
 
-/// Verified speculative tree in DFS topological order (`tokens[0] = anchor`).
 #[derive(Clone, Debug)]
 pub struct DraftTree {
     pub tokens: Vec<u32>,
@@ -29,10 +19,6 @@ pub struct DraftTree {
 }
 
 impl DraftTree {
-    /// Builds a DFS-ordered `DraftTree` from arbitrary topological `(tokens, parents)`
-    /// (for example the best-first beam emitted by `ion_dflash_select_tree`).
-    /// Preserves sibling priority order so the highest-probability spine stays
-    /// contiguous (`parent[t] == t - 1`) with minimal GDN checkpoint restores.
     pub fn from_raw_nodes(raw_tokens: &[u32], raw_parents: &[i32]) -> Option<Self> {
         let n = raw_tokens.len();
         if n == 0 || n > MAX_TREE_NODES || raw_parents.len() != n || raw_parents[0] != -1 {
@@ -46,7 +32,6 @@ impl DraftTree {
             raw_children[p as usize].push(i);
         }
 
-        // Iterative DFS in sibling priority order (push children in reverse so child 0 runs first).
         let mut tokens = Vec::with_capacity(n);
         let mut parents = Vec::with_capacity(n);
         let mut depths = Vec::with_capacity(n);
@@ -79,6 +64,34 @@ impl DraftTree {
         })
     }
 
+    pub fn from_dfs_nodes(dfs_tokens: &[u32], dfs_parents: &[i32]) -> Option<Self> {
+        let n = dfs_tokens.len();
+        if n == 0 || n > MAX_TREE_NODES || dfs_parents.len() != n || dfs_parents[0] != -1 {
+            return None;
+        }
+        let mut depths = vec![0u32; n];
+        let mut ancestor_masks = vec![0u32; n];
+        let mut children: Vec<Vec<usize>> = vec![Vec::new(); n];
+        ancestor_masks[0] = 1u32;
+        for i in 1..n {
+            let p = dfs_parents[i];
+            if p < 0 || (p as usize) >= i {
+                return None;
+            }
+            let pu = p as usize;
+            depths[i] = depths[pu] + 1;
+            ancestor_masks[i] = ancestor_masks[pu] | (1u32 << i);
+            children[pu].push(i);
+        }
+        Some(Self {
+            tokens: dfs_tokens.to_vec(),
+            parents: dfs_parents.to_vec(),
+            depths,
+            ancestor_masks,
+            children,
+        })
+    }
+
     pub fn len(&self) -> usize {
         self.tokens.len()
     }
@@ -91,8 +104,6 @@ impl DraftTree {
         self.tokens.len().saturating_sub(1)
     }
 
-    /// Merges a suffix-matched continuation `branch` (tokens after root `0`, max depth 7) into
-    /// this tree while keeping total nodes `<= MAX_TREE_NODES` (16) and DFS topological order.
     pub fn merge_branch(&self, branch: &[u32]) -> Self {
         let mut cur = 0usize;
         let mut matched = 0usize;
@@ -123,13 +134,21 @@ impl DraftTree {
                 kept += 1;
             }
         }
-        for i in 0..n {
+        for depth in 1u32..=7 {
             if kept >= budget {
                 break;
             }
-            if !keep[i] && (self.parents[i] < 0 || keep[self.parents[i] as usize]) {
-                keep[i] = true;
-                kept += 1;
+            for i in 0..n {
+                if kept >= budget {
+                    break;
+                }
+                if !keep[i]
+                    && self.depths[i] == depth
+                    && (self.parents[i] < 0 || keep[self.parents[i] as usize])
+                {
+                    keep[i] = true;
+                    kept += 1;
+                }
             }
         }
         let mut remap = vec![usize::MAX; n];
@@ -157,11 +176,6 @@ impl DraftTree {
         Self::from_raw_nodes(&raw_tokens, &raw_parents).unwrap_or_else(|| self.clone())
     }
 
-    /// Walks the tree from root `0` using target draws `target_tokens[0..n]`
-    /// (greedy argmax or exact independent target samples) under [`AcceptancePolicy`].
-    /// Under [`AcceptancePolicy::Exact`] (default), output is 100% lossless.
-    /// Under [`AcceptancePolicy::TypicalRatio`], accepts the highest-logit child `c`
-    /// when `exp((logit(c) - logit(target)) / eff_temp) >= ratio`.
     pub fn accept_path_with_policy(
         &self,
         target_tokens: &[u32],
@@ -216,14 +230,10 @@ impl DraftTree {
         (accepted_nodes, emitted)
     }
 
-    /// Walks the tree from root `0` using exact lossless matching.
     pub fn accept_path(&self, target_tokens: &[u32]) -> (Vec<usize>, Vec<u32>) {
         self.accept_path_with_policy(target_tokens, None, AcceptancePolicy::Exact, 1.0)
     }
 
-    /// Precomputes fixed-size GPU metadata (`TreeVerifyMeta`) for all `<= 16` nodes:
-    /// RoPE depths, QSA ancestor masks, GDN DFS checkpoint load/save schedule,
-    /// GDN conv1d (`conv_k = 4`) parent chains, and PLE dilated conv1d parent chains.
     pub fn build_gpu_meta(&self, conv_k: u32, ple_k: u32, ple_dilation: u32) -> TreeVerifyMeta {
         let n = self.tokens.len();
         let mut meta = TreeVerifyMeta::default();
@@ -235,18 +245,12 @@ impl DraftTree {
             meta.ple_anc[i] = [-1; 4];
         }
 
-        // 1. Depths, ancestor masks, and parent links.
         for i in 0..n {
             meta.node_depths[i] = self.depths[i];
             meta.ancestor_masks[i] = self.ancestor_masks[i];
             meta.gdn_parent[i] = self.parents[i];
         }
 
-        // 2. GDN DFS checkpoint schedule:
-        // Any node `u` with >= 2 children saves its post-update recurrent state into a free
-        // checkpoint slot. Its first child runs immediately after `u` (no restore needed);
-        // every subsequent child reloads `u`'s checkpoint slot before running. When `u`'s
-        // last child reloads it, the slot is returned to the free pool.
         let mut free_slots: Vec<i32> = (0..MAX_TREE_CHECKPOINTS as i32).rev().collect();
         let mut node_slot: [i32; MAX_TREE_NODES] = [-1; MAX_TREE_NODES];
         let mut remaining_children: [usize; MAX_TREE_NODES] = [0; MAX_TREE_NODES];
@@ -279,9 +283,6 @@ impl DraftTree {
             prev_node = i as i32;
         }
 
-        // 3. GDN conv1d (kernel <= 4) preceding-node table.
-        // Entry `j` in `0..history` represents lag `history - j` before node `i`:
-        // non-negative = node index in `raw_qkv`; negative `-k` (`1..=history`) = `conv_tail[history - k]`.
         let gdn_hist = conv_k.saturating_sub(1).min(3) as usize;
         for i in 0..n {
             for j in 0..gdn_hist {
@@ -290,8 +291,6 @@ impl DraftTree {
             }
         }
 
-        // 4. PLE dilated conv1d (`state_len = (ple_k - 1) * ple_dilation`, up to 4 taps).
-        // Entry `k` in `0..ple_k.min(4)` represents tap `k` with lag `(ple_k - 1 - k) * ple_dilation`.
         let taps = (ple_k as usize).min(4);
         for i in 0..n {
             for k in 0..taps {
@@ -303,8 +302,6 @@ impl DraftTree {
         meta
     }
 
-    /// Walks `lag` edges up from `node`. Returns node index `>= 0` if still inside the
-    /// tree, or `-(steps_past_root)` (`< 0`) if it steps into the committed prefix tail.
     fn walk_back(&self, node: usize, lag: usize) -> i32 {
         let mut cur = node as i32;
         for step in 0..lag {

@@ -1,4 +1,4 @@
-// Gated DeltaNet kernels: causal depthwise conv1d + SiLU and gated delta recurrence (M0).
+#include "gdn_tree_conv.cuh"
 
 #include <cuda_bf16.h>
 #include <math.h>
@@ -17,7 +17,6 @@ __device__ __forceinline__ float softplus_f32(float x) {
     return log1pf(expf(x));
 }
 
-// One thread per QKV channel processes all `tokens` steps in order, updating `conv_tail` in place.
 extern "C" __global__ void ion_gdn_conv1d_silu(
     const __nv_bfloat16* qkv_in,
     const __nv_bfloat16* conv_w,
@@ -118,8 +117,49 @@ extern "C" __global__ void ion_gdn_conv1d_silu(
     }
 }
 
-// A speculative tail is the concatenation of the live prefix tail and this layer's
-// retained projection rows. The final accepted length is still unknown here.
+extern "C" __global__ void ion_gdn_conv1d_silu_prefill(
+    const __nv_bfloat16* __restrict__ qkv_in,
+    const __nv_bfloat16* __restrict__ conv_w,
+    __nv_bfloat16* __restrict__ conv_tail,
+    __nv_bfloat16* __restrict__ qkv_out,
+    uint32_t tokens,
+    uint32_t qkv_dim
+) {
+    constexpr uint32_t tile = 16u;
+    const uint32_t channel = blockIdx.x * blockDim.x + threadIdx.x;
+    if (channel >= qkv_dim) return;
+
+    const uint32_t start = blockIdx.y * tile;
+    const uint32_t count = min(tile, tokens - start);
+    const uint64_t stride = qkv_dim;
+    const auto* in = qkv_in + start * stride + channel;
+    auto* out = qkv_out + start * stride + channel;
+    auto* tail = conv_tail + 3ull * channel;
+    const auto* weight = conv_w + 4ull * channel;
+    const float w0 = __bfloat162float(weight[0]);
+    const float w1 = __bfloat162float(weight[1]);
+    const float w2 = __bfloat162float(weight[2]);
+    const float w3 = __bfloat162float(weight[3]);
+    float x0 = __bfloat162float(start == 0u ? tail[0] : in[-3ll * qkv_dim]);
+    float x1 = __bfloat162float(start == 0u ? tail[1] : in[-2ll * qkv_dim]);
+    float x2 = __bfloat162float(start == 0u ? tail[2] : in[-1ll * qkv_dim]);
+
+    #pragma unroll 4
+    for (uint32_t t = 0u; t < count; ++t) {
+        const float x3 = __bfloat162float(in[t * stride]);
+        out[t * stride] = __float2bfloat16(silu_f32(((x0 * w0 + x1 * w1) + x2 * w2) + x3 * w3));
+        x0 = x1;
+        x1 = x2;
+        x2 = x3;
+    }
+    if (start == 0u) {
+        const auto* last = qkv_in + (tokens - 3u) * stride + channel;
+        tail[0] = last[0];
+        tail[1] = last[stride];
+        tail[2] = last[2u * stride];
+    }
+}
+
 extern "C" __global__ void ion_gdn_conv_readonly(
     const __nv_bfloat16* raw, const __nv_bfloat16* weight, const __nv_bfloat16* tail,
     __nv_bfloat16* out, uint32_t rows, uint32_t channels, uint32_t kernel
@@ -139,8 +179,6 @@ extern "C" __global__ void ion_gdn_conv_readonly(
     }
 }
 
-// One block per V head; blockDim.x == head_dim (power of two or general <= 256).
-// Shared memory layout: 4 * head_dim + blockDim.x floats.
 extern "C" __global__ void ion_gdn_recurrence(
     const __nv_bfloat16* qkv_conv,
     const __nv_bfloat16* z_raw,
@@ -189,7 +227,6 @@ extern "C" __global__ void ion_gdn_recurrence(
             s_v[tid] = __bfloat162float(step_qkv[2 * qk_dim + v_head * head_dim + tid]);
         }
 
-        // L2 norm for Q
         s_red[tid] = q_raw * q_raw;
         __syncthreads();
         for (uint32_t stride = blockDim.x / 2; stride > 0; stride >>= 1) {
@@ -199,7 +236,6 @@ extern "C" __global__ void ion_gdn_recurrence(
         float q_inv = (1.0f / sqrtf(s_red[0] + eps)) * q_scale;
         __syncthreads();
 
-        // L2 norm for K
         s_red[tid] = k_raw * k_raw;
         __syncthreads();
         for (uint32_t stride = blockDim.x / 2; stride > 0; stride >>= 1) {
@@ -223,8 +259,6 @@ extern "C" __global__ void ion_gdn_recurrence(
 
         float o_bf16_f32 = 0.0f;
         if (tid < head_dim) {
-            // Coalesced [k_dim (j), v_dim (tid)] layout: adjacent threads read/write
-            // contiguous 128-byte cache lines on every iteration of j.
             float v_pred = 0.0f;
             #pragma unroll 4
             for (uint32_t j = 0; j < head_dim; ++j) {
@@ -244,7 +278,6 @@ extern "C" __global__ void ion_gdn_recurrence(
             s_o[tid] = o_bf16_f32;
         }
 
-        // Gated RMSNorm on o_t
         s_red[tid] = (tid < head_dim) ? (o_bf16_f32 * o_bf16_f32) : 0.0f;
         __syncthreads();
         for (uint32_t stride = blockDim.x / 2; stride > 0; stride >>= 1) {
@@ -267,11 +300,6 @@ extern "C" __global__ void ion_gdn_recurrence(
     }
 }
 
-// Register-resident 8-way split-V GDN prefill recurrence (`head_dim == 128`).
-// Grid: (v_heads, 8, 1) -> 256 CTAs (3.05 waves on 84 SMs); Block: (16, 8, 1) -> each thread
-// holds 16 contiguous K rows of one V column (`col_s[16]`), halving register pressure while
-// eliminating all per-token global state reads/writes. Writes BF16 pre-norm `o_t` to `out`
-// for `ion_gdn_rms_gate128` to apply RMSNorm + output gate in-place.
 extern "C" __global__ void ion_gdn_recurrence_reg128(
     const __nv_bfloat16* __restrict__ qkv_conv,
     const __nv_bfloat16* __restrict__ ab_raw,
@@ -309,92 +337,197 @@ extern "C" __global__ void ion_gdn_recurrence_reg128(
         col_s[j] = state_head[static_cast<size_t>(row0 + j) * dim + v_col];
     }
 
-    __shared__ float s_q_raw[2][dim];
-    __shared__ float s_k_raw[2][dim];
-    __shared__ float s_v[2][16];
-    __shared__ float s_part_vp[8][16];
-    __shared__ float s_part_ov[2][8][16];
-    __shared__ float s_red_q[2][4];
-    __shared__ float s_red_k[2][4];
-    __shared__ float s_alpha[2];
-    __shared__ float s_beta[2];
+    __shared__ float s_q[16][dim];
+    __shared__ float s_k[16][dim];
+    __shared__ float s_v[16][16];
+    __shared__ float s_sk[16][16];
+    __shared__ float s_sq[16][16];
+    __shared__ float s_delta[16][16];
+    __shared__ union {
+        float part[8][8][16];
+        struct {
+            float kk[16][16];
+            float kq[16][16];
+        } gram;
+    } u_smem;
+    __shared__ float s_alpha[16];
+    __shared__ float s_beta[16];
+    __shared__ float s_p_full;
 
     const float a_log_h = a_log[v_head];
     const float dt_bias_h = dt_bias[v_head];
 
-    for (uint32_t t = 0u; t < tokens; ++t) {
-        const uint32_t b = t & 1u;
-        const __nv_bfloat16* step_qkv = qkv_conv + static_cast<size_t>(t) * qkv_stride;
-        float a_raw = 0.0f;
-        float b_raw = 0.0f;
-        if (tid == 0u) {
-            const __nv_bfloat16* ab = ab_raw + static_cast<size_t>(t) * (2u * v_heads);
-            a_raw = __bfloat162float(ab[v_head]);
-            b_raw = __bfloat162float(ab[v_heads + v_head]);
+    for (uint32_t t0 = 0u; t0 < tokens; t0 += 16u) {
+        const uint32_t len = min(16u, tokens - t0);
+
+        for (uint32_t c = warp; c < len; c += 4u) {
+            const __nv_bfloat16* step_qkv = qkv_conv + static_cast<size_t>(t0 + c) * qkv_stride;
+            const __nv_bfloat16* q_src = step_qkv + qk_head * dim;
+            const __nv_bfloat16* k_src = step_qkv + qk_dim + qk_head * dim;
+            float qr[4], kr[4];
+            float q2 = 0.0f, k2 = 0.0f;
+            #pragma unroll
+            for (uint32_t u = 0u; u < 4u; ++u) {
+                const uint32_t d = wlane + u * 32u;
+                qr[u] = __bfloat162float(q_src[d]);
+                kr[u] = __bfloat162float(k_src[d]);
+                q2 = fmaf(qr[u], qr[u], q2);
+                k2 = fmaf(kr[u], kr[u], k2);
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                q2 += __shfl_xor_sync(0xffffffffu, q2, off);
+                k2 += __shfl_xor_sync(0xffffffffu, k2, off);
+            }
+            const float q_inv = rsqrtf(q2 + eps) * 0.08838834764831845f;
+            const float k_inv = rsqrtf(k2 + eps);
+            #pragma unroll
+            for (uint32_t u = 0u; u < 4u; ++u) {
+                const uint32_t d = wlane + u * 32u;
+                s_q[c][d] = qr[u] * q_inv;
+                s_k[c][d] = kr[u] * k_inv;
+            }
+            if (wlane < 16u) {
+                s_v[c][wlane] = __bfloat162float(
+                    step_qkv[2u * qk_dim + v_head * dim + v_tile * 16u + wlane]
+                );
+            }
+            if (wlane == 0u) {
+                const __nv_bfloat16* ab = ab_raw + static_cast<size_t>(t0 + c) * (2u * v_heads);
+                const float a_raw = __bfloat162float(ab[v_head]);
+                const float b_raw = __bfloat162float(ab[v_heads + v_head]);
+                s_alpha[c] = expf(-expf(a_log_h) * softplus_f32(a_raw + dt_bias_h));
+                s_beta[c] = sigmoid_f32(b_raw);
+            }
         }
-        const float q_raw = __bfloat162float(step_qkv[qk_head * dim + tid]);
-        const float k_raw = __bfloat162float(step_qkv[qk_dim + qk_head * dim + tid]);
-        s_q_raw[b][tid] = q_raw;
-        s_k_raw[b][tid] = k_raw;
+        __syncthreads();
+
+        float acc_k[16] = {};
+        float acc_q[16] = {};
+        if (len == 16u) {
+            #pragma unroll
+            for (uint32_t j = 0u; j < 16u; ++j) {
+                const float sv = col_s[j];
+                const uint32_t r = row0 + j;
+                #pragma unroll
+                for (uint32_t c = 0u; c < 16u; ++c) {
+                    acc_k[c] = fmaf(sv, s_k[c][r], acc_k[c]);
+                    acc_q[c] = fmaf(sv, s_q[c][r], acc_q[c]);
+                }
+            }
+        } else {
+            #pragma unroll
+            for (uint32_t j = 0u; j < 16u; ++j) {
+                const float sv = col_s[j];
+                const uint32_t r = row0 + j;
+                for (uint32_t c = 0u; c < len; ++c) {
+                    acc_k[c] = fmaf(sv, s_k[c][r], acc_k[c]);
+                    acc_q[c] = fmaf(sv, s_q[c][r], acc_q[c]);
+                }
+            }
+        }
+        for (uint32_t b0 = 0u; b0 < len; b0 += 4u) {
+            #pragma unroll
+            for (uint32_t dt = 0u; dt < 4u; ++dt) {
+                const uint32_t c = b0 + dt;
+                if (c < len) {
+                    u_smem.part[chunk][dt][v_sub] = acc_k[c];
+                    u_smem.part[chunk][4u + dt][v_sub] = acc_q[c];
+                }
+            }
+            __syncthreads();
+            const uint32_t c = b0 + (chunk & 3u);
+            if (c < len) {
+                const float s =
+                    ((u_smem.part[0][chunk][v_sub] + u_smem.part[1][chunk][v_sub])
+                   + (u_smem.part[2][chunk][v_sub] + u_smem.part[3][chunk][v_sub]))
+                  + ((u_smem.part[4][chunk][v_sub] + u_smem.part[5][chunk][v_sub])
+                   + (u_smem.part[6][chunk][v_sub] + u_smem.part[7][chunk][v_sub]));
+                if (chunk < 4u) s_sk[c][v_sub] = s;
+                else s_sq[c][v_sub] = s;
+            }
+            __syncthreads();
+        }
+
+        for (uint32_t idx = warp; idx < len * len; idx += 4u) {
+            const uint32_t c = idx / len;
+            const uint32_t a = idx - c * len;
+            if (a > c) continue;
+            float dkk = 0.0f, dkq = 0.0f;
+            #pragma unroll
+            for (uint32_t u = 0u; u < 4u; ++u) {
+                const uint32_t d = wlane + u * 32u;
+                const float ka = s_k[a][d];
+                dkk = fmaf(ka, s_k[c][d], dkk);
+                dkq = fmaf(ka, s_q[c][d], dkq);
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                dkk += __shfl_xor_sync(0xffffffffu, dkk, off);
+                dkq += __shfl_xor_sync(0xffffffffu, dkq, off);
+            }
+            if (wlane == 0u) {
+                u_smem.gram.kk[a][c] = dkk;
+                u_smem.gram.kq[a][c] = dkq;
+            }
+        }
+        __syncthreads();
+
         if (chunk == 0u) {
-            s_v[b][v_sub] = __bfloat162float(step_qkv[2u * qk_dim + v_head * dim + v_col]);
-        }
+            for (uint32_t c = 0u; c < len; ++c) {
+                float p = s_alpha[c];
+                float v_pred = 0.0f;
+                for (int a = static_cast<int>(c) - 1; a >= 0; --a) {
+                    v_pred = fmaf(p * u_smem.gram.kk[a][c], s_delta[a][v_sub], v_pred);
+                    p *= s_alpha[a];
+                }
+                v_pred = fmaf(p, s_sk[c][v_sub], v_pred);
+                const float delta = s_beta[c] * (s_v[c][v_sub] - v_pred);
+                s_delta[c][v_sub] = delta;
 
-        float q2 = q_raw * q_raw;
-        float k2 = k_raw * k_raw;
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            q2 += __shfl_xor_sync(0xffffffffu, q2, off);
-            k2 += __shfl_xor_sync(0xffffffffu, k2, off);
-        }
-        if (wlane == 0u) {
-            s_red_q[b][warp] = q2;
-            s_red_k[b][warp] = k2;
-        }
-        if (tid == 0u) {
-            s_alpha[b] = expf(-expf(a_log_h) * softplus_f32(a_raw + dt_bias_h));
-            s_beta[b] = sigmoid_f32(b_raw);
+                float po = 1.0f;
+                float o_val = 0.0f;
+                for (int a = static_cast<int>(c); a >= 0; --a) {
+                    o_val = fmaf(po * u_smem.gram.kq[a][c], s_delta[a][v_sub], o_val);
+                    po *= s_alpha[a];
+                }
+                o_val = fmaf(po, s_sq[c][v_sub], o_val);
+                out[static_cast<size_t>(t0 + c) * v_dim + v_head * dim + v_col] =
+                    __float2bfloat16(o_val);
+            }
+            float p_tail = 1.0f;
+            for (int c = static_cast<int>(len) - 1; c >= 0; --c) {
+                s_delta[c][v_sub] *= p_tail;
+                p_tail *= s_alpha[c];
+            }
+            if (v_sub == 0u) s_p_full = p_tail;
         }
         __syncthreads();
 
-        const float q_tot = (s_red_q[b][0] + s_red_q[b][1]) + (s_red_q[b][2] + s_red_q[b][3]);
-        const float k_tot = (s_red_k[b][0] + s_red_k[b][1]) + (s_red_k[b][2] + s_red_k[b][3]);
-        const float q_inv = rsqrtf(q_tot + eps) * 0.08838834764831845f;
-        const float k_inv = rsqrtf(k_tot + eps);
-        const float alpha = s_alpha[b];
-        const float beta = s_beta[b];
-
-        float rk[16];
-        float vp = 0.0f;
-        #pragma unroll
-        for (uint32_t j = 0u; j < 16u; ++j) {
-            rk[j] = s_k_raw[b][row0 + j] * k_inv;
-            vp = fmaf(__fmul_rn(alpha, col_s[j]), rk[j], vp);
+        const float p_full = s_p_full;
+        if (len == 16u) {
+            #pragma unroll
+            for (uint32_t j = 0u; j < 16u; ++j) {
+                float upd = 0.0f;
+                const uint32_t r = row0 + j;
+                #pragma unroll
+                for (uint32_t c = 0u; c < 16u; ++c) {
+                    upd = fmaf(s_delta[c][v_sub], s_k[c][r], upd);
+                }
+                col_s[j] = fmaf(p_full, col_s[j], upd);
+            }
+        } else {
+            #pragma unroll
+            for (uint32_t j = 0u; j < 16u; ++j) {
+                float upd = 0.0f;
+                const uint32_t r = row0 + j;
+                for (uint32_t c = 0u; c < len; ++c) {
+                    upd = fmaf(s_delta[c][v_sub], s_k[c][r], upd);
+                }
+                col_s[j] = fmaf(p_full, col_s[j], upd);
+            }
         }
-        s_part_vp[chunk][v_sub] = vp;
         __syncthreads();
-
-        const float v_pred =
-            ((s_part_vp[0][v_sub] + s_part_vp[1][v_sub]) + (s_part_vp[2][v_sub] + s_part_vp[3][v_sub]))
-            + ((s_part_vp[4][v_sub] + s_part_vp[5][v_sub]) + (s_part_vp[6][v_sub] + s_part_vp[7][v_sub]));
-        const float delta = beta * (s_v[b][v_sub] - v_pred);
-
-        float ov = 0.0f;
-        #pragma unroll
-        for (uint32_t j = 0u; j < 16u; ++j) {
-            const float s_new = fmaf(alpha, col_s[j], __fmul_rn(delta, rk[j]));
-            col_s[j] = s_new;
-            ov = fmaf(s_new, s_q_raw[b][row0 + j] * q_inv, ov);
-        }
-        s_part_ov[b][chunk][v_sub] = ov;
-        __syncthreads();
-
-        if (chunk == 0u) {
-            const float o_val =
-                ((s_part_ov[b][0][v_sub] + s_part_ov[b][1][v_sub]) + (s_part_ov[b][2][v_sub] + s_part_ov[b][3][v_sub]))
-                + ((s_part_ov[b][4][v_sub] + s_part_ov[b][5][v_sub]) + (s_part_ov[b][6][v_sub] + s_part_ov[b][7][v_sub]));
-            out[static_cast<size_t>(t) * v_dim + v_head * dim + v_col] = __float2bfloat16(o_val);
-        }
     }
 
     #pragma unroll
@@ -403,8 +536,6 @@ extern "C" __global__ void ion_gdn_recurrence_reg128(
     }
 }
 
-// In-place head RMSNorm + SiLU/Sigmoid output gate for split-V GDN (`head_dim == 128`).
-// Grid: (tokens, v_heads, 1), Block: (128, 1, 1).
 extern "C" __global__ void ion_gdn_rms_gate128(
     const __nv_bfloat16* __restrict__ z_raw,
     const __nv_bfloat16* __restrict__ norm_w,
@@ -439,8 +570,6 @@ extern "C" __global__ void ion_gdn_rms_gate128(
     out[idx] = __float2bfloat16(norm_val * gate_val);
 }
 
-// One CTA owns a V head and one lane owns a complete column of [K,V] state.
-// Verify and decode use the same reduction tree, delta update and BF16 rounding.
 template <unsigned FixedDim, bool Verify, bool Replay = false>
 __device__ __forceinline__ void decode_position(
     const __nv_bfloat16* qkv_conv,
@@ -531,8 +660,6 @@ __device__ __forceinline__ void decode_position(
         for (uint32_t j = 0; j < head_dim; ++j) {
             const uint32_t idx = j * head_dim + tid;
             const float old = FixedDim ? column[j] : state_head[idx];
-            // Preserve the decode kernel's FP32 contraction order when the
-            // compiler can also reuse alpha * old from the prediction.
             const float s_new = fmaf(alpha, old, __fmul_rn(delta, s_k[j]));
             if constexpr (Verify && !Replay) snapshot[idx] = s_new;
             if constexpr (FixedDim) column[j] = s_new;
@@ -594,8 +721,6 @@ __device__ __forceinline__ void verify_positions(
 ) {
     const uint32_t dim = FixedDim ? FixedDim : dynamic_dim;
     const size_t head_offset = static_cast<size_t>(blockIdx.x) * dim * dim;
-    // For Qwen4's 128-dimensional heads, retain the evolving FP32 column in
-    // registers across positions. The dynamic path also supports smaller models.
     float column[FixedDim ? FixedDim : 1];
     if constexpr (FixedDim) {
         #pragma unroll
@@ -633,16 +758,11 @@ extern "C" __global__ void ion_gdn_verify(
     }
 }
 
-
-// 4x-parallel read-only GDN verification for 128-dim heads (`block = [128, 4, 1]`).
-// Splitting each 128-row state column across 4 threads (`col_s[32]` vs `column[128]`)
-// drops register pressure from 255 to ~60 regs/thread and increases state MLP and
-// inner-product parallelism 4x while recording the exact same FP32 replay updates.
 extern "C" __global__ void ion_gdn_verify_readonly128(
     const __nv_bfloat16* qkv_conv, const __nv_bfloat16* z_raw, const __nv_bfloat16* ab_raw,
     const float* a_log, const float* dt_bias, const __nv_bfloat16* norm_w,
     float* rec_state, __nv_bfloat16* out, uint32_t tokens, uint32_t qk_heads,
-    uint32_t v_heads, uint32_t /*dim*/, float eps, uint32_t sigmoid_gate,
+    uint32_t v_heads, uint32_t , float eps, uint32_t sigmoid_gate,
     uint8_t* updates, uint64_t update_stride
 ) {
     constexpr uint32_t dim = 128u;
@@ -775,9 +895,6 @@ extern "C" __global__ void ion_gdn_verify_readonly128(
     }
 }
 
-// Replay the exact FP32 update factors observed by read-only verification. Each
-// thread updates four consecutive value cells (`float4`, 16-byte coalesced) so
-// state read/write bandwidth approaches peak DRAM throughput.
 static __device__ __forceinline__ void commit_gdn_layer(float* state, __nv_bfloat16* tail,
     const float* updates, const __nv_bfloat16* raw, uint32_t rows, uint32_t heads,
     uint32_t channels, uint32_t kernel) {
@@ -832,10 +949,6 @@ extern "C" __global__ void ion_gdn_commit_layers(const __grid_constant__ GdnComm
                      layer.heads, layer.channels, layer.kernel);
 }
 
-// Read-only tree causal conv1d + SiLU (`M <= 16`, `kernel <= 4`).
-// `conv_anc[t * 3 + j]` gives the source node index >= 0 or negative offset into `tail`.
-// Broadcasts `conv_anc[48]` via shared memory and keeps conv weights + tail history in
-// registers (zero local-memory spills) across 128 CTAs filling all 84 SMs.
 extern "C" __global__ void ion_gdn_conv_readonly_tree(
     const __nv_bfloat16* __restrict__ raw,
     const __nv_bfloat16* __restrict__ weight,
@@ -846,42 +959,14 @@ extern "C" __global__ void ion_gdn_conv_readonly_tree(
     uint32_t channels,
     uint32_t kernel
 ) {
-    __shared__ int32_t s_anc[48];
-    if (rows <= 16u && kernel == 4u) {
-        if (threadIdx.x < 48u) {
-            s_anc[threadIdx.x] = conv_anc[threadIdx.x];
-        }
-        __syncthreads();
-    }
-    const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= channels) return;
-    const uint32_t history = kernel - 1u;
-    if (rows <= 16u && kernel == 4u) {
-        const uint2 w_pack = *reinterpret_cast<const uint2*>(weight + static_cast<size_t>(c) * 4u);
-        const float2 w01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w_pack.x));
-        const float2 w23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w_pack.y));
-        const float th0 = __bfloat162float(tail[static_cast<size_t>(c) * 3u + 0u]);
-        const float th1 = __bfloat162float(tail[static_cast<size_t>(c) * 3u + 1u]);
-        const float th2 = __bfloat162float(tail[static_cast<size_t>(c) * 3u + 2u]);
-        for (uint32_t t = 0u; t < rows; ++t) {
-            const int32_t a0 = s_anc[t * 3u + 0u];
-            const int32_t a1 = s_anc[t * 3u + 1u];
-            const int32_t a2 = s_anc[t * 3u + 2u];
-            const float x0 = (a0 < 0)
-                ? (a0 == -3 ? th0 : (a0 == -2 ? th1 : th2))
-                : __bfloat162float(raw[static_cast<uint64_t>(a0) * channels + c]);
-            const float x1 = (a1 < 0)
-                ? (a1 == -3 ? th0 : (a1 == -2 ? th1 : th2))
-                : __bfloat162float(raw[static_cast<uint64_t>(a1) * channels + c]);
-            const float x2 = (a2 < 0)
-                ? (a2 == -3 ? th0 : (a2 == -2 ? th1 : th2))
-                : __bfloat162float(raw[static_cast<uint64_t>(a2) * channels + c]);
-            const float x3 = __bfloat162float(raw[static_cast<uint64_t>(t) * channels + c]);
-            float sum = fmaf(x0, w01.x, fmaf(x1, w01.y, fmaf(x2, w23.x, x3 * w23.y)));
-            out[static_cast<uint64_t>(t) * channels + c] = __float2bfloat16(silu_f32(sum));
-        }
+    const uint32_t tx = threadIdx.x;
+    const uint32_t c = blockIdx.x * blockDim.x + tx;
+    if (rows <= 16u && kernel == 4u && blockDim.x == 64u) {
+        gdn_tree_conv4_tile<64>(raw, weight, tail, out, conv_anc, rows, channels, blockIdx.x);
         return;
     }
+    if (c >= channels) return;
+    const uint32_t history = kernel - 1u;
     for (uint32_t t = 0u; t < rows; ++t) {
         float sum = 0.0f;
         for (uint32_t j = 0u; j < history; ++j) {
@@ -897,16 +982,12 @@ extern "C" __global__ void ion_gdn_conv_readonly_tree(
     }
 }
 
-// 8-way split-V x 8-way split-K read-only GDN tree verification (`grid = [v_heads, 8, 1]`,
-// `block = [16, 8, 1]`, `M <= 16`). Launches 256 CTAs (3.05 full waves on 84 RTX 5080 SMs)
-// with half the register footprint (`col_s[16]`) and writes BF16 pre-norm `o_t` for
-// `ion_gdn_rms_gate128`.
-extern "C" __global__ void ion_gdn_verify_readonly128_tree(
+extern "C" __global__ __launch_bounds__(256, 3) void ion_gdn_verify_readonly128_tree(
     const __nv_bfloat16* __restrict__ qkv_conv,
     const __nv_bfloat16* __restrict__ ab_raw,
     const float* __restrict__ a_log,
     const float* __restrict__ dt_bias,
-    float* __restrict__ rec_state,
+    const float* __restrict__ rec_state,
     __nv_bfloat16* __restrict__ out,
     uint32_t tokens,
     uint32_t qk_heads,
@@ -914,139 +995,236 @@ extern "C" __global__ void ion_gdn_verify_readonly128_tree(
     float eps,
     uint8_t* __restrict__ updates,
     uint64_t update_stride,
-    float* __restrict__ tree_checkpoints,
-    const int32_t* __restrict__ load_slots,
-    const int32_t* __restrict__ save_slots
+    const int32_t* __restrict__ gdn_parent
 ) {
     constexpr uint32_t dim = 128u;
     const uint32_t v_head = blockIdx.x;
     const uint32_t v_tile = blockIdx.y;
-    if (v_head >= v_heads || v_tile >= 8u) return;
+    if (v_head >= v_heads || v_tile >= 4u || tokens == 0u || tokens > 16u) return;
 
     const uint32_t v_sub = threadIdx.x;
-    const uint32_t chunk = threadIdx.y;
-    const uint32_t tid = chunk * 16u + v_sub;
+    const uint32_t chunk = threadIdx.y & 7u;
+    const uint32_t tid = threadIdx.y * 16u + v_sub;
     const uint32_t warp = tid >> 5;
     const uint32_t wlane = tid & 31u;
-    const uint32_t v_col = v_tile * 16u + v_sub;
+    const uint32_t v_local = (threadIdx.y >> 3u) * 16u + v_sub;
+    const uint32_t v_col = v_tile * 32u + v_local;
     const uint32_t row0 = chunk * 16u;
     const uint32_t qk_head = v_head / (v_heads / qk_heads);
     const uint32_t qk_dim = qk_heads * dim;
     const uint32_t qkv_stride = (2u * qk_heads + v_heads) * dim;
 
-    const size_t head_elems = static_cast<size_t>(dim) * dim;
-    const size_t ckpt_stride = static_cast<size_t>(v_heads) * head_elems;
-    const size_t head_offset = static_cast<size_t>(v_head) * head_elems;
-    float col_s[16];
-    #pragma unroll
-    for (uint32_t j = 0u; j < 16u; ++j) {
-        col_s[j] = rec_state[head_offset + static_cast<size_t>(row0 + j) * dim + v_col];
-    }
+    const size_t head_offset = static_cast<size_t>(v_head) * dim * dim;
 
-    __shared__ float s_q[dim];
-    __shared__ float s_k[dim];
-    __shared__ float s_v[16];
-    __shared__ float s_part[8][16];
-    __shared__ float s_red_q[4];
-    __shared__ float s_red_k[4];
-    __shared__ float s_alpha;
-    __shared__ float s_beta;
+    __shared__ float s_q[16][dim];
+    __shared__ float s_k[16][dim];
+    __shared__ float s_v[16][32];
+    __shared__ float s_sk[16][32];
+    __shared__ float s_sq[16][32];
+    __shared__ float s_delta[16][32];
+    __shared__ union {
+        float part[4][16][32];
+        struct {
+            float kk[16][16];
+            float kq[16][16];
+        } gram;
+    } u_smem;
+    __shared__ float s_alpha[16];
+    __shared__ float s_beta[16];
+    __shared__ int32_t s_par[16];
 
-    const float a_log_h = a_log[v_head];
-    const float dt_bias_h = dt_bias[v_head];
+    const float a_log_h = __ldg(&a_log[v_head]);
+    const float dt_bias_h = __ldg(&dt_bias[v_head]);
 
-    for (uint32_t t = 0u; t < tokens; ++t) {
-        const int32_t ld = load_slots[t];
-        if (ld >= 0) {
-            const float* src = tree_checkpoints + static_cast<size_t>(ld) * ckpt_stride + head_offset;
-            #pragma unroll
-            for (uint32_t j = 0u; j < 16u; ++j) {
-                col_s[j] = src[static_cast<size_t>(row0 + j) * dim + v_col];
-            }
-        }
-
+    for (uint32_t t = warp; t < tokens; t += 8u) {
         const __nv_bfloat16* qkv_t = qkv_conv + static_cast<size_t>(t) * qkv_stride;
-        const float q_raw = __bfloat162float(qkv_t[qk_head * dim + tid]);
-        const float k_raw = __bfloat162float(qkv_t[qk_dim + qk_head * dim + tid]);
-        if (chunk == 0u) {
-            s_v[v_sub] = __bfloat162float(qkv_t[2u * qk_dim + v_head * dim + v_col]);
+        const __nv_bfloat16* q_src = qkv_t + qk_head * dim;
+        const __nv_bfloat16* k_src = qkv_t + qk_dim + qk_head * dim;
+        float qr[4], kr[4];
+        float q2 = 0.0f, k2 = 0.0f;
+        #pragma unroll
+        for (uint32_t u = 0u; u < 4u; ++u) {
+            const uint32_t d = wlane + u * 32u;
+            qr[u] = __bfloat162float(__ldg(&q_src[d]));
+            kr[u] = __bfloat162float(__ldg(&k_src[d]));
+            q2 = fmaf(qr[u], qr[u], q2);
+            k2 = fmaf(kr[u], kr[u], k2);
         }
-        float q2 = q_raw * q_raw;
-        float k2 = k_raw * k_raw;
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
             q2 += __shfl_xor_sync(0xffffffffu, q2, off);
             k2 += __shfl_xor_sync(0xffffffffu, k2, off);
         }
+        const float q_inv = rsqrtf(q2 + eps) * 0.08838834764831845f;
+        const float k_inv = rsqrtf(k2 + eps);
+        float* saved = (v_tile == 0u)
+            ? (reinterpret_cast<float*>(updates + static_cast<size_t>(t) * update_stride)
+               + static_cast<size_t>(v_head) * (2u * dim + 1u))
+            : nullptr;
+        #pragma unroll
+        for (uint32_t u = 0u; u < 4u; ++u) {
+            const uint32_t d = wlane + u * 32u;
+            const float kn = kr[u] * k_inv;
+            s_q[t][d] = qr[u] * q_inv;
+            s_k[t][d] = kn;
+            if (saved) saved[d] = kn;
+        }
+        s_v[t][wlane] = __bfloat162float(
+            __ldg(&qkv_t[2u * qk_dim + v_head * dim + v_tile * 32u + wlane])
+        );
         if (wlane == 0u) {
-            s_red_q[warp] = q2;
-            s_red_k[warp] = k2;
-        }
-        if (tid == 0u) {
             const __nv_bfloat16* ab_t = ab_raw + static_cast<size_t>(t) * 2u * v_heads;
-            float a_raw = __bfloat162float(ab_t[v_head]);
-            float b_raw = __bfloat162float(ab_t[v_heads + v_head]);
-            s_alpha = expf(-expf(a_log_h) * softplus_f32(a_raw + dt_bias_h));
-            s_beta = sigmoid_f32(b_raw);
+            const float a_raw = __bfloat162float(__ldg(&ab_t[v_head]));
+            const float b_raw = __bfloat162float(__ldg(&ab_t[v_heads + v_head]));
+            const float alpha = expf(-expf(a_log_h) * softplus_f32(a_raw + dt_bias_h));
+            s_alpha[t] = alpha;
+            s_beta[t] = sigmoid_f32(b_raw);
+            s_par[t] = __ldg(&gdn_parent[t]);
+            if (saved) saved[2u * dim] = alpha;
         }
-        __syncthreads();
+    }
+    __syncthreads();
 
-        const float q_tot = (s_red_q[0] + s_red_q[1]) + (s_red_q[2] + s_red_q[3]);
-        const float k_tot = (s_red_k[0] + s_red_k[1]) + (s_red_k[2] + s_red_k[3]);
-        s_q[tid] = q_raw * (rsqrtf(q_tot + eps) * 0.08838834764831845f);
-        s_k[tid] = k_raw * rsqrtf(k_tot + eps);
-        __syncthreads();
-
-        const float alpha = s_alpha;
-        const float beta = s_beta;
-        float vp = 0.0f;
+    float acc_k[16] = {};
+    float acc_q[16] = {};
+    const float* state_col = rec_state + head_offset + static_cast<size_t>(row0) * dim + v_col;
+    if (tokens == 16u) {
         #pragma unroll
         for (uint32_t j = 0u; j < 16u; ++j) {
-            vp = fmaf(__fmul_rn(alpha, col_s[j]), s_k[row0 + j], vp);
-        }
-        s_part[chunk][v_sub] = vp;
-        __syncthreads();
-
-        const float v_pred =
-            ((s_part[0][v_sub] + s_part[1][v_sub]) + (s_part[2][v_sub] + s_part[3][v_sub]))
-            + ((s_part[4][v_sub] + s_part[5][v_sub]) + (s_part[6][v_sub] + s_part[7][v_sub]));
-        const float delta = beta * (s_v[v_sub] - v_pred);
-
-        if (chunk == 0u) {
-            float* saved = reinterpret_cast<float*>(updates + static_cast<size_t>(t) * update_stride)
-                + static_cast<size_t>(v_head) * (2u * dim + 1u);
-            saved[v_col] = s_k[v_col];
-            saved[dim + v_col] = delta;
-            if (v_tile == 0u && v_sub == 0u) saved[2u * dim] = alpha;
-        }
-
-        float ov = 0.0f;
-        #pragma unroll
-        for (uint32_t j = 0u; j < 16u; ++j) {
-            const float s_new = fmaf(alpha, col_s[j], __fmul_rn(delta, s_k[row0 + j]));
-            col_s[j] = s_new;
-            ov = fmaf(s_new, s_q[row0 + j], ov);
-        }
-        s_part[chunk][v_sub] = ov;
-        __syncthreads();
-
-        if (chunk == 0u) {
-            const float o_val =
-                ((s_part[0][v_sub] + s_part[1][v_sub]) + (s_part[2][v_sub] + s_part[3][v_sub]))
-                + ((s_part[4][v_sub] + s_part[5][v_sub]) + (s_part[6][v_sub] + s_part[7][v_sub]));
-            const uint64_t out_idx = static_cast<uint64_t>(t) * v_heads * dim + v_head * dim + v_col;
-            out[out_idx] = __float2bfloat16(o_val);
-        }
-
-        const int32_t sv = save_slots[t];
-        if (sv >= 0) {
-            float* dst = tree_checkpoints + static_cast<size_t>(sv) * ckpt_stride + head_offset;
+            const float sv = __ldg(state_col + static_cast<size_t>(j) * dim);
+            const uint32_t r = row0 + j;
             #pragma unroll
-            for (uint32_t j = 0u; j < 16u; ++j) {
-                dst[static_cast<size_t>(row0 + j) * dim + v_col] = col_s[j];
+            for (uint32_t t = 0u; t < 16u; ++t) {
+                acc_k[t] = fmaf(sv, s_k[t][r], acc_k[t]);
+                acc_q[t] = fmaf(sv, s_q[t][r], acc_q[t]);
             }
         }
+    } else {
+        #pragma unroll
+        for (uint32_t j = 0u; j < 16u; ++j) {
+            const float sv = __ldg(state_col + static_cast<size_t>(j) * dim);
+            const uint32_t r = row0 + j;
+            for (uint32_t t = 0u; t < tokens; ++t) {
+                acc_k[t] = fmaf(sv, s_k[t][r], acc_k[t]);
+                acc_q[t] = fmaf(sv, s_q[t][r], acc_q[t]);
+            }
+        }
+    }
+    if (tokens == 16u) {
+        #pragma unroll
+        for (uint32_t t = 0u; t < 16u; ++t) {
+            const float pk = acc_k[t] + __shfl_xor_sync(0xffffffffu, acc_k[t], 16);
+            if ((chunk & 1u) == 0u) u_smem.part[warp & 3u][t][v_local] = pk;
+        }
         __syncthreads();
+        #pragma unroll
+        for (uint32_t step = 0u; step < 2u; ++step) {
+            const uint32_t t = chunk + step * 8u;
+            s_sk[t][v_local] =
+                (u_smem.part[0][t][v_local] + u_smem.part[1][t][v_local])
+              + (u_smem.part[2][t][v_local] + u_smem.part[3][t][v_local]);
+        }
+        __syncthreads();
+        #pragma unroll
+        for (uint32_t t = 0u; t < 16u; ++t) {
+            const float pq = acc_q[t] + __shfl_xor_sync(0xffffffffu, acc_q[t], 16);
+            if ((chunk & 1u) == 0u) u_smem.part[warp & 3u][t][v_local] = pq;
+        }
+        __syncthreads();
+        #pragma unroll
+        for (uint32_t step = 0u; step < 2u; ++step) {
+            const uint32_t t = chunk + step * 8u;
+            s_sq[t][v_local] =
+                (u_smem.part[0][t][v_local] + u_smem.part[1][t][v_local])
+              + (u_smem.part[2][t][v_local] + u_smem.part[3][t][v_local]);
+        }
+        __syncthreads();
+    } else {
+        for (uint32_t t = 0u; t < tokens; ++t) {
+            const float pk = acc_k[t] + __shfl_xor_sync(0xffffffffu, acc_k[t], 16);
+            if ((chunk & 1u) == 0u) u_smem.part[warp & 3u][t][v_local] = pk;
+        }
+        __syncthreads();
+        for (uint32_t t = chunk; t < tokens; t += 8u) {
+            s_sk[t][v_local] =
+                (u_smem.part[0][t][v_local] + u_smem.part[1][t][v_local])
+              + (u_smem.part[2][t][v_local] + u_smem.part[3][t][v_local]);
+        }
+        __syncthreads();
+        for (uint32_t t = 0u; t < tokens; ++t) {
+            const float pq = acc_q[t] + __shfl_xor_sync(0xffffffffu, acc_q[t], 16);
+            if ((chunk & 1u) == 0u) u_smem.part[warp & 3u][t][v_local] = pq;
+        }
+        __syncthreads();
+        for (uint32_t t = chunk; t < tokens; t += 8u) {
+            s_sq[t][v_local] =
+                (u_smem.part[0][t][v_local] + u_smem.part[1][t][v_local])
+              + (u_smem.part[2][t][v_local] + u_smem.part[3][t][v_local]);
+        }
+        __syncthreads();
+    }
+
+    for (uint32_t t = warp; t < tokens; t += 8u) {
+        int32_t a = static_cast<int32_t>(t);
+        for (uint32_t depth = 0u; a >= 0 && depth < 16u; ++depth, a = s_par[a]) {
+            float dkk = 0.0f, dkq = 0.0f;
+            #pragma unroll
+            for (uint32_t u = 0u; u < 4u; ++u) {
+                const uint32_t d = wlane + u * 32u;
+                const float ka = s_k[a][d];
+                dkk = fmaf(ka, s_k[t][d], dkk);
+                dkq = fmaf(ka, s_q[t][d], dkq);
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                dkk += __shfl_xor_sync(0xffffffffu, dkk, off);
+                dkq += __shfl_xor_sync(0xffffffffu, dkq, off);
+            }
+            if (wlane == 0u) {
+                u_smem.gram.kk[a][t] = dkk;
+                u_smem.gram.kq[a][t] = dkq;
+            }
+        }
+    }
+    __syncthreads();
+
+    if (tid < 32u) {
+        const uint32_t output_col = v_tile * 32u + tid;
+        for (uint32_t t = 0u; t < tokens; ++t) {
+            const float alpha_t = s_alpha[t];
+            const int32_t par_t = s_par[t];
+            float p = alpha_t;
+            float v_pred = 0.0f;
+            int32_t a = par_t;
+            uint32_t steps = 0u;
+            while (a >= 0 && steps < 15u) {
+                v_pred = fmaf(p * u_smem.gram.kk[a][t], s_delta[a][tid], v_pred);
+                p *= s_alpha[a];
+                a = s_par[a];
+                ++steps;
+            }
+            v_pred = fmaf(p, s_sk[t][tid], v_pred);
+            const float delta = s_beta[t] * (s_v[t][tid] - v_pred);
+            s_delta[t][tid] = delta;
+
+            float* saved = reinterpret_cast<float*>(updates + static_cast<size_t>(t) * update_stride)
+                + static_cast<size_t>(v_head) * (2u * dim + 1u);
+            saved[dim + output_col] = delta;
+
+            float o_val = u_smem.gram.kq[t][t] * delta;
+            float po = alpha_t;
+            int32_t ao = par_t;
+            uint32_t osteps = 0u;
+            while (ao >= 0 && osteps < 15u) {
+                o_val = fmaf(po * u_smem.gram.kq[ao][t], s_delta[ao][tid], o_val);
+                po *= s_alpha[ao];
+                ao = s_par[ao];
+                ++osteps;
+            }
+            o_val = fmaf(po, s_sq[t][tid], o_val);
+            const uint64_t out_idx = static_cast<uint64_t>(t) * v_heads * dim + v_head * dim + output_col;
+            out[out_idx] = __float2bfloat16(o_val);
+        }
     }
 }
 
@@ -1055,8 +1233,6 @@ struct GdnAcceptedPath {
     uint32_t len;
 };
 
-// Replays ONLY the winning root-to-leaf accepted path into GDN state and conv tail,
-// using 128-bit `float4` state transactions (4x fewer memory transactions and CTAs).
 extern "C" __global__ void ion_gdn_commit_layers_tree(
     const __grid_constant__ GdnCommitBatch batch, GdnAcceptedPath path
 ) {

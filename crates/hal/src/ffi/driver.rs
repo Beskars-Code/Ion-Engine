@@ -1,8 +1,3 @@
-//! CUDA Driver API declarations (subset of `cuda.h`).
-//!
-//! Symbol names follow the exported ABI, so versioned entry points keep their
-//! `_v2` suffix (`cuMemAlloc_v2`), exactly as `cuda.h` maps them.
-
 use std::ffi::{c_char, c_int, c_uint, c_void};
 
 pub type CUresult = c_int;
@@ -18,7 +13,6 @@ pub type CUfunction = *mut c_void;
 
 pub const CUDA_SUCCESS: CUresult = 0;
 
-/// `CUdevice_attribute` values used by [`crate::DeviceProfile`].
 pub mod attr {
     use std::ffi::c_int;
     pub const MULTIPROCESSOR_COUNT: c_int = 16;
@@ -35,6 +29,8 @@ pub const CU_EVENT_DISABLE_TIMING: c_uint = 0x2;
 pub const CU_STREAM_CAPTURE_MODE_THREAD_LOCAL: c_int = 1;
 pub const CU_MEMHOSTALLOC_PORTABLE: c_uint = 0x1;
 pub const CU_MEMHOSTALLOC_DEVICEMAP: c_uint = 0x2;
+pub const CU_MEMHOSTREGISTER_DEVICEMAP: c_uint = 0x2;
+pub const CU_MEMHOSTREGISTER_READ_ONLY: c_uint = 0x8;
 pub const CU_MEM_ATTACH_GLOBAL: c_uint = 0x1;
 
 #[cfg_attr(windows, link(name = "nvcuda", kind = "raw-dylib"))]
@@ -66,6 +62,8 @@ unsafe extern "C" {
         flags: c_uint,
     ) -> CUresult;
     pub fn cuMemFreeHost(ptr: *mut c_void) -> CUresult;
+    pub fn cuMemHostRegister_v2(host: *mut c_void, bytes: usize, flags: c_uint) -> CUresult;
+    pub fn cuMemHostUnregister(host: *mut c_void) -> CUresult;
     pub fn cuMemcpyDtoH_v2(dst: *mut c_void, src: CUdeviceptr, bytes: usize) -> CUresult;
     pub fn cuMemcpyDtoHAsync_v2(
         dst: *mut c_void,

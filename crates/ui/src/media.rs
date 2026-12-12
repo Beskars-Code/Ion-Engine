@@ -1,6 +1,4 @@
-//! Pure-Rust MJPEG AVI frame decoder, 16-bit PCM WAV waveform extractor, and
-//! in-memory native audio playback for Ion Studio.
-
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -8,76 +6,68 @@ use gpui::RenderImage;
 
 use crate::workflow::decode_render_image;
 
-/// One decoded frame from a generated MJPEG AVI clip.
-#[derive(Clone)]
-pub struct DecodedVideoFrame {
-    pub image: Arc<RenderImage>,
-    /// Original JPEG frame bytes for zero-copy "Use current frame as input".
-    pub encoded_bytes: Vec<u8>,
+#[derive(Clone, Default)]
+pub struct VideoFrames {
+    bytes: Arc<Vec<u8>>,
+    frames: Arc<[Range<usize>]>,
 }
 
-/// Extracts every `00dc`/`00db` JPEG frame from a RIFF MJPEG AVI container into
-/// GPUI `RenderImage` frames for smooth in-app playback and scrubbing.
-pub fn decode_avi_frames(avi_bytes: &[u8]) -> Vec<DecodedVideoFrame> {
-    if avi_bytes.len() < 12 || &avi_bytes[0..4] != b"RIFF" || &avi_bytes[8..12] != b"AVI " {
-        return Vec::new();
-    }
-    let mut frames = Vec::new();
-    let mut pos = 12usize;
-    while pos + 8 <= avi_bytes.len() {
-        let tag = &avi_bytes[pos..pos + 4];
-        let size = u32::from_le_bytes([
-            avi_bytes[pos + 4],
-            avi_bytes[pos + 5],
-            avi_bytes[pos + 6],
-            avi_bytes[pos + 7],
-        ]) as usize;
-        let data_start = pos + 8;
-        let data_end = data_start.saturating_add(size).min(avi_bytes.len());
-
-        if tag == b"LIST"
-            && size >= 4
-            && data_start + 4 <= data_end
-            && &avi_bytes[data_start..data_start + 4] == b"movi"
-        {
-            let mut cur = data_start + 4;
-            while cur + 8 <= data_end {
-                let sub_tag = &avi_bytes[cur..cur + 4];
-                let sub_size = u32::from_le_bytes([
-                    avi_bytes[cur + 4],
-                    avi_bytes[cur + 5],
-                    avi_bytes[cur + 6],
-                    avi_bytes[cur + 7],
-                ]) as usize;
-                let payload_start = cur + 8;
-                let payload_end = payload_start.saturating_add(sub_size).min(data_end);
-                if (sub_tag == b"00dc" || sub_tag == b"00db") && payload_end > payload_start {
-                    let chunk = &avi_bytes[payload_start..payload_end];
-                    if let Some(image) = decode_render_image(chunk) {
-                        frames.push(DecodedVideoFrame {
-                            image,
-                            encoded_bytes: chunk.to_vec(),
-                        });
-                    }
+impl VideoFrames {
+    pub fn from_avi(bytes: Vec<u8>) -> Self {
+        let mut frames = Vec::new();
+        if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"AVI ") {
+            for (tag, list) in avi_chunks(&bytes, 12..bytes.len()) {
+                if tag == b"LIST" && bytes[list.clone()].starts_with(b"movi") {
+                    frames.extend(
+                        avi_chunks(&bytes, list.start + 4..list.end)
+                            .filter(|(tag, range)| {
+                                (tag == b"00dc" || tag == b"00db") && !range.is_empty()
+                            })
+                            .map(|(_, range)| range),
+                    );
                 }
-                let next = payload_end.saturating_add(sub_size & 1);
-                if next <= cur {
-                    break;
-                }
-                cur = next;
             }
         }
-        let next = data_end.saturating_add(size & 1);
-        if next <= pos {
-            break;
+        Self {
+            bytes: Arc::new(bytes),
+            frames: frames.into(),
         }
-        pos = next;
     }
-    frames
+
+    pub fn len(&self) -> usize {
+        self.frames.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+
+    pub fn encoded(&self, index: usize) -> Option<&[u8]> {
+        self.frames
+            .get(index)
+            .map(|range| &self.bytes[range.clone()])
+    }
+
+    pub fn decode(&self, index: usize) -> Option<Arc<RenderImage>> {
+        decode_render_image(self.encoded(index)?)
+    }
 }
 
-/// Extracts `num_bars` normalized peak amplitudes (`0.0..=1.0`) and duration in
-/// seconds from a 16-bit PCM RIFF WAV buffer.
+fn avi_chunks(bytes: &[u8], range: Range<usize>) -> impl Iterator<Item = (&[u8], Range<usize>)> {
+    let mut pos = range.start;
+    std::iter::from_fn(move || {
+        let header = bytes.get(pos..range.end)?.get(..8)?;
+        let size = u32::from_le_bytes(header[4..8].try_into().ok()?) as usize;
+        let start = pos + 8;
+        let end = start.checked_add(size)?;
+        if end > range.end {
+            return None;
+        }
+        pos = end.checked_add(size & 1)?;
+        Some((&header[..4], start..end))
+    })
+}
+
 pub fn extract_wav_waveform(wav_bytes: &[u8], num_bars: usize) -> (Vec<f32>, f32) {
     if num_bars == 0
         || wav_bytes.len() < 12
@@ -134,7 +124,9 @@ pub fn extract_wav_waveform(wav_bytes: &[u8], num_bars: usize) -> (Vec<f32>, f32
     let mut bars = Vec::with_capacity(num_bars);
     for bi in 0..num_bars {
         let f0 = (bi * total_frames) / num_bars;
-        let f1 = (((bi + 1) * total_frames) / num_bars).max(f0 + 1).min(total_frames);
+        let f1 = (((bi + 1) * total_frames) / num_bars)
+            .max(f0 + 1)
+            .min(total_frames);
         let mut peak = 0.0f32;
         for f in f0..f1 {
             let base = f * frame_bytes;
@@ -147,7 +139,6 @@ pub fn extract_wav_waveform(wav_bytes: &[u8], num_bars: usize) -> (Vec<f32>, f32
                 }
             }
         }
-        // Mild square-root lift keeps quiet ambience legible alongside loud transients.
         bars.push(peak.clamp(0.0, 1.0).sqrt());
     }
     (bars, duration_secs)
@@ -164,8 +155,6 @@ const SND_ASYNC: u32 = 0x0001;
 #[cfg(windows)]
 const SND_MEMORY: u32 = 0x0004;
 
-/// Native in-memory WAV audio player keeping the played byte buffer pinned
-/// until playback stops or the player drops.
 #[derive(Default)]
 pub struct AudioPlayer {
     active_wav: Option<Arc<Vec<u8>>>,
@@ -184,8 +173,6 @@ impl AudioPlayer {
         {
             self.active_wav = Some(wav);
             let ptr = self.active_wav.as_ref().expect("stored").as_ptr();
-            // SAFETY: `ptr` points into `self.active_wav`, which stays alive and
-            // unmoved inside `Arc<Vec<u8>>` until `self.stop()` terminates playback.
             let ok = unsafe { PlaySoundW(ptr, core::ptr::null_mut(), SND_MEMORY | SND_ASYNC) } != 0;
             if ok {
                 self.playing_item_id = Some(item_id);
@@ -207,8 +194,6 @@ impl AudioPlayer {
     pub fn stop(&mut self) {
         #[cfg(windows)]
         if self.active_wav.is_some() {
-            // SAFETY: Passing NULL stops any active asynchronous `PlaySoundW`
-            // playback synchronously before dropping the backing `Arc<Vec<u8>>`.
             unsafe {
                 PlaySoundW(core::ptr::null(), core::ptr::null_mut(), 0);
             }
@@ -223,8 +208,6 @@ impl AudioPlayer {
         self.playing_item_id.as_deref() == Some(item_id) && self.started_at.is_some()
     }
 
-    /// Returns playback progress `0.0..=1.0` for `item_id`, automatically
-    /// clearing state once playback completes.
     pub fn poll_progress(&mut self, item_id: &str) -> Option<f32> {
         let started = self.started_at?;
         let elapsed = started.elapsed().as_secs_f32();

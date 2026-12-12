@@ -1,16 +1,10 @@
-//! Paged hybrid prefix cache (`HybridCacheManager` + concrete `PagedHybridCache`, M4).
-//!
-//! QSA layers store KV in 64-token pages shared copy-on-write across sequences
-//! with a common prefix, keyed by a rolling 64-bit hash chain. Gated DeltaNet
-//! layers fold history into fixed-size recurrent state matrices, so a prefix is
-//! reusable at chunk boundaries where a recurrent-state snapshot was saved.
-
-use std::collections::{BTreeMap, HashMap};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashMap};
+use std::io::{Read, Write};
 
 use crate::error::{EngineError, Result};
 use crate::scheduler::SequenceId;
 
-/// Tokens per QSA KV page (16 indexer blocks of 4 tokens).
 pub const KV_PAGE_TOKENS: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -19,8 +13,12 @@ pub struct KvBlockId(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct StateSnapshotId(pub u32);
 
-/// A reusable prefix: `tokens` tokens covered by shared KV pages and the
-/// recurrent state captured right after the last of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapshotKind {
+    Rewind,
+    Turn,
+}
+
 #[derive(Clone, Debug)]
 pub struct PrefixHit {
     pub tokens: usize,
@@ -28,27 +26,32 @@ pub struct PrefixHit {
     pub snapshot: StateSnapshotId,
 }
 
+pub trait PrefixSnapshotStorage {
+    fn prefix_snapshot_bytes(&self, pages: usize) -> usize;
+    fn write_prefix_snapshot(&self, hit: &PrefixHit, output: &mut dyn Write) -> Result<()>;
+    fn read_prefix_snapshot(
+        &mut self,
+        hit: &PrefixHit,
+        tokens: &[u32],
+        input: &mut dyn Read,
+    ) -> Result<()>;
+}
+
 pub trait HybridCacheManager {
-    /// Longest cached prefix of `tokens` that ends on a snapshot boundary.
     fn lookup_prefix(&self, tokens: &[u32]) -> Option<PrefixHit>;
-    /// Grows `sequence` to hold `tokens` total tokens, starting from `prefix`
-    /// when given. Fails when pages or state slots run out.
     fn reserve(
         &mut self,
         sequence: SequenceId,
         tokens: usize,
         prefix: Option<&PrefixHit>,
     ) -> Result<()>;
-    /// Records the sequence's current prefix tokens as a reusable snapshot
-    /// boundary so later requests can resume from this token.
-    fn snapshot(&mut self, sequence: SequenceId) -> Result<StateSnapshotId>;
-    /// Registers the exact token prefix covered by a saved `snapshot` so future
-    /// `lookup_prefix` queries match it.
+    fn snapshot(&mut self, kind: SnapshotKind) -> Result<StateSnapshotId>;
     fn register_prefix_snapshot(
         &mut self,
         sequence: SequenceId,
         prefix_tokens: &[u32],
         snapshot: StateSnapshotId,
+        kind: SnapshotKind,
     );
     fn release(&mut self, sequence: SequenceId);
     fn free_kv_blocks(&self) -> usize;
@@ -75,23 +78,19 @@ struct PrefixNode {
     token_ids: Vec<u32>,
     kv_blocks: Vec<KvBlockId>,
     snapshot: StateSnapshotId,
+    kind: SnapshotKind,
     last_used: u64,
     snapshot_bytes: u64,
     block_bytes: u64,
 }
 
-/// Concrete refcounted paged KV + recurrent-state prefix cache with LRU eviction
-/// weighing recurrent snapshot bytes against unlocked KV pages.
 pub struct PagedHybridCache {
     blocks: Vec<BlockMeta>,
-    free_blocks: Vec<KvBlockId>,
+    free_blocks: BinaryHeap<Reverse<u32>>,
     free_snapshots: Vec<StateSnapshotId>,
+    rewind_slots: usize,
     sequences: HashMap<SequenceId, SequenceAlloc>,
-    /// Keyed by `(hash_chain, prefix_len)` with exact `token_ids` verification
-    /// inside each bucket so hash collisions can never alias distinct prompts (F13).
     prefix_tree: BTreeMap<(u64, usize), Vec<PrefixNode>>,
-    /// Active cached prefix node count per token length (supports both 64-token
-    /// chunk boundaries and exact end-of-turn lengths).
     length_counts: HashMap<usize, usize>,
     snapshot_refcounts: HashMap<StateSnapshotId, u32>,
     clock: u64,
@@ -110,7 +109,7 @@ impl PagedHybridCache {
     ) -> Self {
         let total = total_kv_blocks.max(1);
         let blocks = (0..total).map(|_| BlockMeta { refcount: 0 }).collect();
-        let free_blocks = (0..total).rev().map(|i| KvBlockId(i as u32)).collect();
+        let free_blocks: BinaryHeap<Reverse<u32>> = (0..total).map(|i| Reverse(i as u32)).collect();
         let free_snapshots = (0..max_snapshots)
             .rev()
             .map(|i| StateSnapshotId(i as u32))
@@ -119,6 +118,7 @@ impl PagedHybridCache {
             blocks,
             free_blocks,
             free_snapshots,
+            rewind_slots: max_snapshots.div_ceil(2),
             sequences: HashMap::new(),
             prefix_tree: BTreeMap::new(),
             length_counts: HashMap::new(),
@@ -139,10 +139,53 @@ impl PagedHybridCache {
         self.prefix_tree.values().map(Vec::len).sum()
     }
 
-    /// Checks whether an exact token prefix already has a snapshot.
     pub fn contains_prefix_snapshot(&self, tokens: &[u32]) -> bool {
         self.length_counts.contains_key(&tokens.len())
             && self.prefix_node(hash_tokens(tokens), tokens).is_some()
+    }
+
+    pub fn lookup_page_aligned_prefix(
+        &self,
+        tokens: &[u32],
+        max_tokens: usize,
+    ) -> Option<PrefixHit> {
+        self.lookup_matching_prefix(tokens, max_tokens, true)
+    }
+
+    pub fn import_prefix(
+        &mut self,
+        tokens: &[u32],
+        read: impl FnOnce(&PrefixHit) -> Result<()>,
+    ) -> Result<()> {
+        if tokens.is_empty()
+            || tokens.len() % KV_PAGE_TOKENS != 0
+            || self.contains_prefix_snapshot(tokens)
+        {
+            return Err(EngineError::InvalidPrefixSnapshot);
+        }
+        let kind = SnapshotKind::Rewind;
+        let snapshot = self.snapshot(kind)?;
+        let result = self
+            .alloc_blocks(tokens.len() / KV_PAGE_TOKENS)
+            .and_then(|kv_blocks| {
+                let hit = PrefixHit {
+                    tokens: tokens.len(),
+                    kv_blocks,
+                    snapshot,
+                };
+                if let Err(error) = read(&hit) {
+                    for block in hit.kv_blocks {
+                        self.decref_block(block);
+                    }
+                    return Err(error);
+                }
+                self.insert_prefix(tokens, hit.kv_blocks, snapshot, kind);
+                Ok(())
+            });
+        if result.is_err() {
+            self.decref_snapshot(snapshot);
+        }
+        result
     }
 
     fn prefix_node(&self, hash: u64, tokens: &[u32]) -> Option<&PrefixNode> {
@@ -152,13 +195,10 @@ impl PagedHybridCache {
             .find(|node| node.token_ids.as_slice() == tokens)
     }
 
-    /// Returns the physical KV block ids currently assigned to `sequence`.
     pub fn sequence_blocks(&self, sequence: SequenceId) -> Option<&[KvBlockId]> {
         self.sequences.get(&sequence).map(|s| s.blocks.as_slice())
     }
 
-    /// Takes any pending copy-on-write partial tail-page transfer `(src, dst, rem_tokens)`
-    /// produced when `sequence` matched an exact non-page-aligned end-of-turn prefix.
     pub fn take_pending_tail_copy(
         &mut self,
         sequence: SequenceId,
@@ -170,7 +210,7 @@ impl PagedHybridCache {
 
     fn alloc_blocks(&mut self, count: usize) -> Result<Vec<KvBlockId>> {
         while self.free_blocks.len() < count {
-            if !self.evict_one_prefix() {
+            if !self.evict_one_prefix(None) {
                 return Err(EngineError::DoesNotFit {
                     what: "KV cache blocks",
                     needed: count as u64,
@@ -180,7 +220,8 @@ impl PagedHybridCache {
         }
         let mut out = Vec::with_capacity(count);
         for _ in 0..count {
-            let id = self.free_blocks.pop().expect("checked length above");
+            let Reverse(raw) = self.free_blocks.pop().expect("checked length above");
+            let id = KvBlockId(raw);
             self.blocks[id.0 as usize].refcount = 1;
             out.push(id);
         }
@@ -192,7 +233,7 @@ impl PagedHybridCache {
         if meta.refcount > 0 {
             meta.refcount -= 1;
             if meta.refcount == 0 {
-                self.free_blocks.push(id);
+                self.free_blocks.push(Reverse(id.0));
             }
         }
     }
@@ -209,10 +250,7 @@ impl PagedHybridCache {
         }
     }
 
-    /// Evicts one unpinned prefix node chosen by LRU weighted by
-    /// `snapshot_bytes / freed_kv_bytes` (preferring heavy snapshots with few
-    /// uniquely held pages when under memory pressure).
-    fn evict_one_prefix(&mut self) -> bool {
+    fn evict_one_prefix(&mut self, kind: Option<SnapshotKind>) -> bool {
         let victim = self
             .prefix_tree
             .iter()
@@ -223,11 +261,13 @@ impl PagedHybridCache {
                     .map(move |(idx, node)| (key, idx, node))
             })
             .filter(|(_, _, node)| {
-                self.snapshot_refcounts
-                    .get(&node.snapshot)
-                    .copied()
-                    .unwrap_or(0)
-                    <= 1
+                kind.is_none_or(|kind| node.kind == kind)
+                    && self
+                        .snapshot_refcounts
+                        .get(&node.snapshot)
+                        .copied()
+                        .unwrap_or(0)
+                        <= 1
             })
             .min_by_key(|(_, _, node)| {
                 let unique_blocks = node
@@ -236,9 +276,10 @@ impl PagedHybridCache {
                     .filter(|b| self.blocks[b.0 as usize].refcount <= 1)
                     .count() as u64;
                 let freed_kv = unique_blocks.saturating_mul(node.block_bytes).max(1);
-                // Older `last_used` and higher snapshot-to-KV ratio evict first.
                 let weight_penalty = node.snapshot_bytes / freed_kv;
                 (
+                    kind.is_none() && unique_blocks == 0,
+                    node.kind == SnapshotKind::Turn,
                     node.last_used
                         .saturating_sub(weight_penalty.min(node.last_used)),
                     node.last_used,
@@ -276,23 +317,27 @@ impl PagedHybridCache {
             false
         }
     }
-}
-
-impl HybridCacheManager for PagedHybridCache {
-    fn lookup_prefix(&self, tokens: &[u32]) -> Option<PrefixHit> {
+    fn lookup_matching_prefix(
+        &self,
+        tokens: &[u32],
+        max_tokens: usize,
+        page_aligned: bool,
+    ) -> Option<PrefixHit> {
         if tokens.len() <= 1 || self.length_counts.is_empty() {
             return None;
         }
-        // Leave at least 1 trailing token uncached so prefill always produces logits.
-        let max_prefix = tokens.len() - 1;
+        let max_prefix = max_tokens.min(tokens.len() - 1);
         let mut h = HASH_BASIS;
         let mut best: Option<&PrefixNode> = None;
         for len in 1..=max_prefix {
             h = hash_token(h, tokens[len - 1]);
-            if !self.length_counts.contains_key(&len) {
+            if (page_aligned && len % KV_PAGE_TOKENS != 0) || !self.length_counts.contains_key(&len)
+            {
                 continue;
             }
-            if let Some(node) = self.prefix_node(h, &tokens[..len]) {
+            if let Some(node) = self.prefix_node(h, &tokens[..len])
+                && (!page_aligned || node.kind == SnapshotKind::Rewind)
+            {
                 best = Some(node);
             }
         }
@@ -301,6 +346,34 @@ impl HybridCacheManager for PagedHybridCache {
             kv_blocks: node.kv_blocks.clone(),
             snapshot: node.snapshot,
         })
+    }
+
+    fn insert_prefix(
+        &mut self,
+        tokens: &[u32],
+        kv_blocks: Vec<KvBlockId>,
+        snapshot: StateSnapshotId,
+        kind: SnapshotKind,
+    ) {
+        self.clock += 1;
+        *self.length_counts.entry(tokens.len()).or_insert(0) += 1;
+        let key = (hash_tokens(tokens), tokens.len());
+        self.prefix_tree.entry(key).or_default().push(PrefixNode {
+            tokens: tokens.len(),
+            token_ids: tokens.to_vec(),
+            kv_blocks,
+            snapshot,
+            kind,
+            last_used: self.clock,
+            snapshot_bytes: self.snapshot_bytes,
+            block_bytes: self.block_bytes,
+        });
+    }
+}
+
+impl HybridCacheManager for PagedHybridCache {
+    fn lookup_prefix(&self, tokens: &[u32]) -> Option<PrefixHit> {
+        self.lookup_matching_prefix(tokens, usize::MAX, false)
     }
 
     fn reserve(
@@ -338,8 +411,6 @@ impl HybridCacheManager for PagedHybridCache {
             *self.snapshot_refcounts.entry(hit.snapshot).or_insert(0) += 1;
             snapshots_pinned.push(hit.snapshot);
 
-            // Copy-on-write partial tail page when an exact end-of-turn prefix is not
-            // aligned to a 64-token KV page boundary.
             let rem_tokens = hit.tokens % KV_PAGE_TOKENS;
             if rem_tokens > 0 && full_pages < needed_blocks && hit.kv_blocks.len() > full_pages {
                 match self.alloc_blocks(1) {
@@ -400,15 +471,30 @@ impl HybridCacheManager for PagedHybridCache {
         Ok(())
     }
 
-    fn snapshot(&mut self, _sequence: SequenceId) -> Result<StateSnapshotId> {
-        while self.free_snapshots.is_empty() {
-            if !self.evict_one_prefix() {
-                return Err(EngineError::DoesNotFit {
-                    what: "recurrent state snapshots",
-                    needed: 1,
-                    available: 0,
-                });
-            }
+    fn snapshot(&mut self, kind: SnapshotKind) -> Result<StateSnapshotId> {
+        let rewinds = self
+            .prefix_tree
+            .values()
+            .flatten()
+            .filter(|node| node.kind == SnapshotKind::Rewind)
+            .count();
+        let room = if kind == SnapshotKind::Rewind
+            && (rewinds >= self.rewind_slots || self.free_snapshots.is_empty())
+        {
+            self.evict_one_prefix(Some(SnapshotKind::Rewind))
+        } else if self.free_snapshots.is_empty() {
+            (rewinds > 2 && self.evict_one_prefix(Some(SnapshotKind::Rewind)))
+                || self.evict_one_prefix(Some(SnapshotKind::Turn))
+                || self.evict_one_prefix(Some(SnapshotKind::Rewind))
+        } else {
+            true
+        };
+        if !room {
+            return Err(EngineError::DoesNotFit {
+                what: "recurrent state snapshots",
+                needed: 1,
+                available: 0,
+            });
         }
         let id = self.free_snapshots.pop().expect("checked non-empty");
         self.snapshot_refcounts.insert(id, 1);
@@ -420,6 +506,7 @@ impl HybridCacheManager for PagedHybridCache {
         sequence: SequenceId,
         prefix_tokens: &[u32],
         snapshot: StateSnapshotId,
+        kind: SnapshotKind,
     ) {
         if prefix_tokens.is_empty() {
             self.decref_snapshot(snapshot);
@@ -443,18 +530,7 @@ impl HybridCacheManager for PagedHybridCache {
         for &b in &kv_blocks {
             self.blocks[b.0 as usize].refcount += 1;
         }
-        self.clock += 1;
-        *self.length_counts.entry(prefix_tokens.len()).or_insert(0) += 1;
-        let key = (hash, prefix_tokens.len());
-        self.prefix_tree.entry(key).or_default().push(PrefixNode {
-            tokens: prefix_tokens.len(),
-            token_ids: prefix_tokens.to_vec(),
-            kv_blocks,
-            snapshot,
-            last_used: self.clock,
-            snapshot_bytes: self.snapshot_bytes,
-            block_bytes: self.block_bytes,
-        });
+        self.insert_prefix(prefix_tokens, kv_blocks, snapshot, kind);
     }
 
     fn release(&mut self, sequence: SequenceId) {

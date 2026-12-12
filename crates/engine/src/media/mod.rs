@@ -1,19 +1,23 @@
-//! Media generation seams (`MediaPipeline`, `NoiseScheduler`, `WorkflowStage`)
-//! for pure Rust + CUDA image, video, and 3D mesh models.
-
 pub mod birefnet;
 pub mod blip3d;
 pub mod codec;
 pub mod dinov3;
 pub mod factory;
 pub mod flux2;
+pub mod ideogram46;
+mod latent_layout;
 pub mod mesh;
 pub mod minimax_h3;
+mod progress;
+mod qwen3;
 pub mod qwen3_vl;
 pub mod qwen_image21;
 pub mod resample;
 pub mod scheduler;
 pub mod streaming;
+mod tiling;
+mod vae_blocks;
+mod vae_weights;
 pub mod workflow;
 
 use std::path::PathBuf;
@@ -29,27 +33,18 @@ pub use mesh::{MeshOutput, MeshRequest, MeshSampling, StageSampling};
 pub use scheduler::{FlowMatchConfig, FlowMatchEulerScheduler, NoiseScheduler, SigmaSchedule};
 pub use workflow::{WorkflowArtifact, WorkflowGraph, WorkflowNode, WorkflowStage};
 
-/// Maximum decoded input image dimension on either axis.
 pub const MAX_INPUT_IMAGE_DIM: u32 = 4096;
-/// Maximum aggregate pixels across all input images on one request (32 MP).
 pub const MAX_AGGREGATE_INPUT_PIXELS: u64 = 33_554_432;
-/// Maximum prompt byte length accepted at the boundary.
 pub const MAX_PROMPT_BYTES: usize = 16_384;
-/// Maximum input reference images for image editing.
 pub const MAX_IMAGE_INPUTS: usize = 10;
-/// Maximum extra reference images for video generation.
 pub const MAX_VIDEO_REFERENCES: usize = 4;
-/// Maximum output image pixel area (`4096 x 4096`, 16.8 MP).
 pub const MAX_IMAGE_OUTPUT_PIXELS: u64 = 16_777_216;
-/// Maximum MiniMax-H3 latent patch tokens (`1280 x 768 x 97` = 24,000 tokens).
 pub const MAX_VIDEO_LATENT_TOKENS: u64 = 24_576;
 
-/// Uncompressed image pixels (8-bit RGBA, row-major).
 #[derive(Clone, Debug)]
 pub struct ImageBuffer {
     pub width: u32,
     pub height: u32,
-    /// Tightly packed `width * height * 4` RGBA bytes.
     pub rgba: Vec<u8>,
 }
 
@@ -73,7 +68,6 @@ impl ImageBuffer {
     }
 }
 
-/// Interleaved floating-point PCM audio (`[-1.0, 1.0]`).
 #[derive(Clone, Debug)]
 pub struct AudioBuffer {
     pub sample_rate: u32,
@@ -81,19 +75,16 @@ pub struct AudioBuffer {
     pub samples: Vec<f32>,
 }
 
-/// Validated image generation or editing request.
 #[derive(Clone, Debug)]
 pub struct ImageRequest {
     pub prompt: String,
     pub negative_prompt: Option<String>,
-    /// Optional reference / source images for editing (empty for pure T2I).
     pub input_images: Vec<ImageBuffer>,
     pub width: u32,
     pub height: u32,
     pub steps: u32,
     pub guidance_scale: f32,
     pub seed: u64,
-    /// Optional LoRA name or path (such as `"turbo-4step"`).
     pub lora: Option<String>,
     pub lora_strength: f32,
 }
@@ -136,18 +127,7 @@ impl ImageRequest {
                 self.steps
             )));
         }
-        if !self.guidance_scale.is_finite() || !(0.0..=30.0).contains(&self.guidance_scale) {
-            return Err(EngineError::InvalidMediaRequest(format!(
-                "guidance_scale {} must be finite within 0.0..=30.0",
-                self.guidance_scale
-            )));
-        }
-        if !self.lora_strength.is_finite() || !(0.0..=4.0).contains(&self.lora_strength) {
-            return Err(EngineError::InvalidMediaRequest(format!(
-                "lora_strength {} must be finite within 0.0..=4.0",
-                self.lora_strength
-            )));
-        }
+        validate_guidance_and_lora(self.guidance_scale, self.lora_strength)?;
         let _ = resolve_registered_lora(manifest, self.lora.as_deref())?;
         if !self.input_images.is_empty() && !manifest.has_capability(ModelCapability::ImageEdit) {
             return Err(EngineError::UnsupportedCapability {
@@ -169,7 +149,17 @@ pub struct ImageOutput {
     pub elapsed_ms: u64,
 }
 
-/// Validated video (+ optional stereo audio) generation request.
+impl ImageOutput {
+    fn from_request(image: ImageBuffer, req: &ImageRequest, started: std::time::Instant) -> Self {
+        Self {
+            image,
+            seed: req.seed,
+            steps: req.steps,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct VideoRequest {
     pub prompt: String,
@@ -220,18 +210,7 @@ impl VideoRequest {
                 self.fps
             )));
         }
-        if !self.guidance_scale.is_finite() || !(0.0..=30.0).contains(&self.guidance_scale) {
-            return Err(EngineError::InvalidMediaRequest(format!(
-                "guidance_scale {} must be finite within 0.0..=30.0",
-                self.guidance_scale
-            )));
-        }
-        if !self.lora_strength.is_finite() || !(0.0..=4.0).contains(&self.lora_strength) {
-            return Err(EngineError::InvalidMediaRequest(format!(
-                "lora_strength {} must be finite within 0.0..=4.0",
-                self.lora_strength
-            )));
-        }
+        validate_guidance_and_lora(self.guidance_scale, self.lora_strength)?;
         let _ = resolve_registered_lora(manifest, self.lora.as_deref())?;
         let has_frame_cond = self.first_frame.is_some()
             || self.last_frame.is_some()
@@ -267,9 +246,31 @@ impl VideoRequest {
     }
 }
 
-/// Resolves an optional LoRA selector exclusively against manifest-registered
-/// LoRAs (or explicit `"none"` / empty to disable). Rejects arbitrary paths or
-/// misspelled names at the boundary.
+fn validate_guidance_and_lora(guidance: f32, strength: f32) -> Result<()> {
+    if !guidance.is_finite() || !(0.0..=30.0).contains(&guidance) {
+        return Err(EngineError::InvalidMediaRequest(format!(
+            "guidance_scale {} must be finite within 0.0..=30.0",
+            guidance
+        )));
+    }
+    if !strength.is_finite() || !(0.0..=4.0).contains(&strength) {
+        return Err(EngineError::InvalidMediaRequest(format!(
+            "lora_strength {} must be finite within 0.0..=4.0",
+            strength
+        )));
+    }
+    Ok(())
+}
+
+fn tokenizer_path(manifest: &ModelManifest) -> Result<PathBuf> {
+    let path = manifest
+        .component("tokenizer")?
+        .path
+        .as_deref()
+        .ok_or_else(|| EngineError::InvalidMediaRequest("missing tokenizer path".into()))?;
+    Ok(manifest.resolve_path(path))
+}
+
 pub fn resolve_registered_lora(
     manifest: &ModelManifest,
     requested: Option<&str>,
@@ -299,7 +300,11 @@ pub fn resolve_registered_lora(
 pub fn validate_input_image_extents(images: &[ImageBuffer]) -> Result<()> {
     let mut total_pixels = 0u64;
     for img in images {
-        if img.width == 0 || img.height == 0 || img.width > MAX_INPUT_IMAGE_DIM || img.height > MAX_INPUT_IMAGE_DIM {
+        if img.width == 0
+            || img.height == 0
+            || img.width > MAX_INPUT_IMAGE_DIM
+            || img.height > MAX_INPUT_IMAGE_DIM
+        {
             return Err(EngineError::InvalidMediaRequest(format!(
                 "input image {}x{} exceeds maximum 1..={MAX_INPUT_IMAGE_DIM}",
                 img.width, img.height
@@ -332,7 +337,6 @@ pub struct VideoOutput {
     pub elapsed_ms: u64,
 }
 
-/// Lifecycle phase emitted while a multi-stage media generation runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProgressStage {
@@ -357,7 +361,6 @@ pub enum ProgressStage {
     BakingTexture,
 }
 
-/// Live telemetry event streamed over SSE to CLI and GPUI clients.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProgressEvent {
     pub stage: ProgressStage,
@@ -369,17 +372,12 @@ pub struct ProgressEvent {
     #[serde(default)]
     pub elapsed_ms: u64,
     pub message: String,
-    /// Optional base64-encoded PNG preview of the live `x0_hat` latent estimate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview_b64: Option<String>,
 }
 
 pub type ProgressCallback = Arc<dyn Fn(ProgressEvent) + Send + Sync>;
 
-/// Core execution seam for image, video, and mesh pipelines.
-///
-/// Pipelines live on the dedicated CUDA worker thread (CUDA streams and contexts
-/// are thread-bound, matching `Qwen4Runtime`).
 pub trait MediaPipeline {
     fn manifest(&self) -> &ModelManifest;
 

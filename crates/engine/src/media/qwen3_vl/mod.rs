@@ -1,39 +1,30 @@
-//! Parameterized `Qwen3-VL` multimodal text/vision encoder shared by
-//! `Qwen-Image-2.1` (8B, 36 layers, INT8 ConvRot), `MiniMax-H3` (32B,
-//! 50 layers, NVFP4-AWQ) and `BLIP-3D` (2B, 28 layers, BF16).
-//!
-//! Streams one transformer layer at a time into GPU VRAM so even the 15.69 GB
-//! `Qwen3-VL-32B` encoder runs in under ~1.2 GB peak VRAM on an RTX 5080.
-
 pub mod mrope;
 pub mod vision;
 
 use std::path::Path;
 
-use ion_hal::{DevicePtr, Stream};
+use ion_hal::Stream;
 use ion_kernels::KernelOps;
-use ion_kernels::linear::{MediaLinearRunner, MediaLinearWeight};
-use ion_kernels::ops::{AttentionMaskMode, DenseSdpaArgs, RmsNormArgs, RopeTableArgs};
-use ion_model::{
-    ChatMessage, Dtype, QuantScheme, Qwen3VlConfig, Tokenizer, WeightIndex, tensor_quant_scheme,
-};
+use ion_kernels::linear::MediaLinearRunner;
+use ion_kernels::ops::RmsNormArgs;
+use ion_model::{ChatMessage, Qwen3VlConfig, Tokenizer, WeightIndex};
 
 use crate::error::{EngineError, Result};
 use crate::media::ImageBuffer;
-use crate::media::streaming::{
-    DoubleBufferedStaging, GpuBuffer, StagingSlot, estimate_staged_bytes,
-};
+use crate::media::qwen3::{Qwen3Text, TextSequence, user_turn};
+use crate::media::streaming::GpuBuffer;
 
 use self::mrope::{build_mrope_tables, build_qwen3vl_positions};
-use self::vision::{EncodedImage, VisionPreprocess, encode_image_vit};
+use self::vision::{
+    EncodedImage, ImageNormalization, PixelWindow, encode_image_vit_with_normalization,
+};
 
-/// Prompt formatting mode for Qwen3-VL conditioning.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Qwen3VlPromptStyle {
-    /// `Qwen-Image-2.1`: system prompt dropped from output, pre-final-norm hidden states.
     QwenImage21,
-    /// `MiniMax-H3`: raw prompt + optional vision tags, final-layer hidden states.
     MiniMaxH3,
+    Ideogram46T2i,
+    Ideogram46I2i,
     /// `BLIP-3D`: one ChatML user turn whose `<|image_pad|>` markers expand to the
     /// matching image's tokens, final-layer hidden states after the final norm.
     Blip3d,
@@ -44,10 +35,10 @@ impl Qwen3VlPromptStyle {
         matches!(self, Self::MiniMaxH3 | Self::Blip3d)
     }
 
-    fn vision_preprocess(self) -> VisionPreprocess {
+    fn pixel_window(self) -> PixelWindow {
         match self {
-            Self::QwenImage21 | Self::MiniMaxH3 => VisionPreprocess::CLIP_WINDOW,
-            Self::Blip3d => VisionPreprocess::QWEN3_VL,
+            Self::Blip3d => PixelWindow::QWEN3_VL,
+            _ => PixelWindow::MEDIA_PIPELINE,
         }
     }
 
@@ -58,14 +49,11 @@ impl Qwen3VlPromptStyle {
     }
 }
 
-/// Output of one Qwen3-VL encoding pass.
 #[derive(Clone, Debug)]
 pub struct Qwen3VlOutput {
-    /// Row-major `[seq_len, hidden_size]` BF16 hidden states.
     pub hidden_bf16: Vec<u8>,
     pub seq_len: usize,
     pub hidden_size: usize,
-    /// True at `<|image_pad|>` positions in `hidden_bf16` (used by Qwen-Image-2.1).
     pub image_pad_mask: Vec<bool>,
     /// Token id behind each row of `hidden_bf16` (BLIP-3D filters rows by id).
     pub token_ids: Vec<u32>,
@@ -95,15 +83,18 @@ impl PromptCacheKey {
 }
 
 fn hash_images_128(images: &[ImageBuffer]) -> u128 {
-    // Two independent 64-bit FNV-1a lanes with distinct offsets/primes over all RGBA bytes.
     let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
     let mut h2: u64 = 0xaf63_dc4c_8601_ec8c;
     for img in images {
-        for b in img.width.to_le_bytes().into_iter().chain(img.height.to_le_bytes()) {
+        for b in img
+            .width
+            .to_le_bytes()
+            .into_iter()
+            .chain(img.height.to_le_bytes())
+        {
             h1 = (h1 ^ (b as u64)).wrapping_mul(0x0000_0100_0000_01b3);
             h2 = (h2 ^ (b as u64)).wrapping_mul(0x0000_0100_0000_01e5);
         }
-        // Hash 8 bytes at a time for fast hashing of multi-megapixel reference images.
         let mut chunks = img.rgba.chunks_exact(8);
         for chunk in chunks.by_ref() {
             let word = u64::from_le_bytes(chunk.try_into().unwrap());
@@ -118,7 +109,6 @@ fn hash_images_128(images: &[ImageBuffer]) -> u128 {
     ((h1 as u128) << 64) | (h2 as u128)
 }
 
-/// Bounded host-RAM LRU cache for Qwen3-VL prompt (+ conditioning image) embeddings.
 pub struct PromptCache {
     capacity: usize,
     entries: std::collections::VecDeque<(PromptCacheKey, Qwen3VlOutput)>,
@@ -138,8 +128,11 @@ impl PromptCache {
         images: &[ImageBuffer],
         style: Qwen3VlPromptStyle,
     ) -> Option<Qwen3VlOutput> {
-        let key = PromptCacheKey::new(prompt, images, style);
-        let pos = self.entries.iter().position(|(k, _)| *k == key)?;
+        self.lookup(&PromptCacheKey::new(prompt, images, style))
+    }
+
+    fn lookup(&mut self, key: &PromptCacheKey) -> Option<Qwen3VlOutput> {
+        let pos = self.entries.iter().position(|(k, _)| k == key)?;
         let entry = self.entries.remove(pos)?;
         let val = entry.1.clone();
         self.entries.push_front(entry);
@@ -153,7 +146,10 @@ impl PromptCache {
         style: Qwen3VlPromptStyle,
         val: Qwen3VlOutput,
     ) {
-        let key = PromptCacheKey::new(prompt, images, style);
+        self.store(PromptCacheKey::new(prompt, images, style), val);
+    }
+
+    fn store(&mut self, key: PromptCacheKey, val: Qwen3VlOutput) {
         if let Some(pos) = self.entries.iter().position(|(k, _)| *k == key) {
             self.entries.remove(pos);
         }
@@ -162,12 +158,66 @@ impl PromptCache {
             self.entries.pop_back();
         }
     }
+
+    pub(super) fn lookup_pair(
+        &mut self,
+        positive: &str,
+        negative: Option<&str>,
+        images: &[ImageBuffer],
+        style: Qwen3VlPromptStyle,
+    ) -> PromptPair {
+        let pos_key = PromptCacheKey::new(positive, images, style);
+        let neg_key = negative.map(|prompt| PromptCacheKey {
+            prompt: prompt.to_owned(),
+            style,
+            image_dims: pos_key.image_dims.clone(),
+            images_hash: pos_key.images_hash,
+        });
+        let pos = self.lookup(&pos_key);
+        let neg = neg_key.as_ref().map(|key| self.lookup(key));
+        match (pos, neg) {
+            (Some(pos), None) => PromptPair::Ready(pos, None),
+            (Some(pos), Some(Some(neg))) => PromptPair::Ready(pos, Some(neg)),
+            (pos, neg) => PromptPair::Pending(PendingPromptPair {
+                positive: (pos_key, pos),
+                negative: neg_key.map(|key| (key, neg.flatten())),
+            }),
+        }
+    }
+
+    pub(super) fn encode_pair(
+        &mut self,
+        pending: PendingPromptPair,
+        mut encode: impl FnMut(&str) -> Result<Qwen3VlOutput>,
+    ) -> Result<(Qwen3VlOutput, Option<Qwen3VlOutput>)> {
+        let mut resolve = |(key, cached): (PromptCacheKey, Option<Qwen3VlOutput>)| -> Result<_> {
+            if let Some(output) = cached {
+                return Ok(output);
+            }
+            let output = encode(&key.prompt)?;
+            self.store(key, output.clone());
+            Ok(output)
+        };
+        let pos = resolve(pending.positive)?;
+        let neg = pending.negative.map(resolve).transpose()?;
+        Ok((pos, neg))
+    }
 }
 
-/// Layer-streamed Qwen3-VL encoder runtime.
+pub(super) enum PromptPair {
+    Ready(Qwen3VlOutput, Option<Qwen3VlOutput>),
+    Pending(PendingPromptPair),
+}
+
+pub(super) struct PendingPromptPair {
+    positive: (PromptCacheKey, Option<Qwen3VlOutput>),
+    negative: Option<(PromptCacheKey, Option<Qwen3VlOutput>)>,
+}
+
 pub struct Qwen3VlEncoder {
     cfg: Qwen3VlConfig,
     tokenizer: Tokenizer,
+    image_normalization: ImageNormalization,
     weights: WeightIndex,
     effective_layers: usize,
     visual_prefix: &'static str,
@@ -182,6 +232,7 @@ impl Qwen3VlEncoder {
         num_layers_override: Option<usize>,
     ) -> Result<Self> {
         let tokenizer = Tokenizer::from_file(tokenizer_path)?;
+        let image_normalization = ImageNormalization::load(tokenizer_path)?;
         let weights = WeightIndex::open_files(weight_paths)?;
         let effective_layers = cfg.effective_text_layers(num_layers_override);
         let visual_prefix = if weights.contains("model.visual.patch_embed.proj.weight") {
@@ -189,15 +240,16 @@ impl Qwen3VlEncoder {
         } else {
             "visual."
         };
-        let text_prefix = if weights.contains("model.language_model.layers.0.input_layernorm.weight")
-        {
-            "model.language_model."
-        } else {
-            "model."
-        };
+        let text_prefix =
+            if weights.contains("model.language_model.layers.0.input_layernorm.weight") {
+                "model.language_model."
+            } else {
+                "model."
+            };
         Ok(Self {
             cfg,
             tokenizer,
+            image_normalization,
             weights,
             effective_layers,
             visual_prefix,
@@ -213,8 +265,6 @@ impl Qwen3VlEncoder {
         &self.tokenizer
     }
 
-    /// Encodes `prompt` and optional `images` on GPU via `ops` and `linear`,
-    /// releasing all temporary GPU buffers before returning.
     pub fn encode(
         &self,
         ops: &KernelOps,
@@ -226,7 +276,7 @@ impl Qwen3VlEncoder {
     ) -> Result<Qwen3VlOutput> {
         let mut encoded_imgs = Vec::with_capacity(images.len());
         for img in images {
-            encoded_imgs.push(encode_image_vit(
+            encoded_imgs.push(encode_image_vit_with_normalization(
                 &self.cfg.vision_config,
                 &self.weights,
                 self.visual_prefix,
@@ -234,7 +284,8 @@ impl Qwen3VlEncoder {
                 linear,
                 stream,
                 img,
-                &style.vision_preprocess(),
+                self.image_normalization,
+                style.pixel_window(),
             )?);
         }
 
@@ -242,117 +293,44 @@ impl Qwen3VlEncoder {
         let seq_len = token_ids.len();
         let h_dim = self.cfg.text_config.hidden_size;
 
-        // 1. Gather token embeddings (supports BF16 and INT8 per-row quantized tables).
-        let mut hidden = self.embed_tokens(ops, stream, &token_ids)?;
+        let mut hidden = self.text().embed(Some(ops), stream, &token_ids)?;
 
-        // 2. Replace `<|image_pad|>` slots with ViT merged features.
-        let image_positions = self.inject_visual_tokens(stream, &mut hidden, &token_ids, &encoded_imgs)?;
+        let image_positions =
+            self.inject_visual_tokens(stream, &mut hidden, &token_ids, &encoded_imgs)?;
 
-        // 3. Build 3D MRoPE tables.
-        let grids: Vec<(usize, usize, usize)> = encoded_imgs
+        let grids: Vec<_> = encoded_imgs
             .iter()
             .map(|e| (e.grid_t, e.merged_h, e.merged_w))
             .collect();
-        let pos3d = build_qwen3vl_positions(&token_ids, self.cfg.image_token_id, &grids);
-        let (mrope_section, interleaved) = self
-            .cfg
-            .text_config
-            .rope_scaling
-            .as_ref()
-            .map_or(([24, 20, 20], true), |r| (r.mrope_section, r.mrope_interleaved));
-        let (cos_h, sin_h) = build_mrope_tables(
-            &pos3d,
-            self.cfg.text_config.head_dim,
-            self.cfg.text_config.rope_theta,
-            mrope_section,
-            interleaved,
-        );
-        let cos_gpu = GpuBuffer::from_f32(&cos_h)?;
-        let sin_gpu = GpuBuffer::from_f32(&sin_h)?;
-
-        // 4. Double-buffered async pinned-host -> VRAM streaming across all text layers:
-        //    prefetch layer `i + 1` on `copy_stream` while GPU computes layer `i`.
+        let positions = build_qwen3vl_positions(&token_ids, self.cfg.image_token_id, &grids);
         let tc = &self.cfg.text_config;
-        let q_dim = tc.num_attention_heads * tc.head_dim;
-        let kv_dim = tc.num_key_value_heads * tc.head_dim;
-
-        let norm_buf = GpuBuffer::alloc(seq_len * h_dim * 2)?;
-        let q_buf = GpuBuffer::alloc(seq_len * q_dim * 2)?;
-        let k_buf = GpuBuffer::alloc(seq_len * kv_dim * 2)?;
-        let v_buf = GpuBuffer::alloc(seq_len * kv_dim * 2)?;
-        let attn_buf = GpuBuffer::alloc(seq_len * q_dim * 2)?;
-        let proj_buf = GpuBuffer::alloc(seq_len * h_dim * 2)?;
-        let gate_buf = GpuBuffer::alloc(seq_len * tc.intermediate_size * 2)?;
-        let up_buf = GpuBuffer::alloc(seq_len * tc.intermediate_size * 2)?;
-
-        if self.effective_layers > 0 {
-            let slot_bytes = self.estimate_text_layer_bytes(0);
-            let mut staging = DoubleBufferedStaging::new(slot_bytes)?;
-            let mut cur_layer = {
-                let slot = staging.begin_pack(0)?;
-                let w = self.stage_text_layer(slot, 0)?;
-                staging.commit_copy(0)?;
-                w
-            };
-
-            for layer_idx in 0..self.effective_layers {
-                let cur_slot = layer_idx & 1;
-                staging.begin_compute(cur_slot, stream)?;
-                self.dispatch_text_layer(
-                    ops,
-                    linear,
-                    stream,
-                    &cur_layer,
-                    seq_len,
-                    &hidden,
-                    &norm_buf,
-                    &q_buf,
-                    &k_buf,
-                    &v_buf,
-                    &attn_buf,
-                    &proj_buf,
-                    &gate_buf,
-                    &up_buf,
-                    cos_gpu.ptr(),
-                    sin_gpu.ptr(),
-                    style.needs_exact_attention(),
-                )?;
-                staging.end_compute(cur_slot, stream)?;
-
-                // Overlap packing + PCIe DMA of layer `i + 1` while GPU computes layer `i`.
-                let next_layer = if layer_idx + 1 < self.effective_layers {
-                    let next_slot = cur_slot ^ 1;
-                    let slot = staging.begin_pack(next_slot)?;
-                    let w = self.stage_text_layer(slot, layer_idx + 1)?;
-                    staging.commit_copy(next_slot)?;
-                    Some(w)
-                } else {
-                    None
-                };
-
-                // DeepStack injection: add deepstack visual features into image_pad positions
-                // after layers 0, 1, 2 (one per `deepstack_visual_indexes` entry).
-                if layer_idx < self.cfg.vision_config.deepstack_visual_indexes.len()
+        let text = Qwen3Text {
+            exact_attention: style.needs_exact_attention(),
+            ..self.text()
+        };
+        let norm_buf = text.run(
+            ops,
+            linear,
+            stream,
+            &mut [TextSequence {
+                hidden: &mut hidden,
+                attended_tokens: seq_len,
+            }],
+            seq_len,
+            self.rope(&positions),
+            self.effective_layers,
+            text.slot_bytes(self.effective_layers),
+            |idx, sequences| {
+                let hidden = &mut *sequences[0].hidden;
+                if idx < self.cfg.vision_config.deepstack_visual_indexes.len()
                     && !image_positions.is_empty()
                 {
-                    self.add_deepstack_layer(
-                        stream,
-                        &mut hidden,
-                        &image_positions,
-                        &encoded_imgs,
-                        layer_idx,
-                    )?;
+                    self.add_deepstack_layer(stream, hidden, &image_positions, &encoded_imgs, idx)?;
                 }
+                Ok(())
+            },
+        )?;
 
-                if let Some(nl) = next_layer {
-                    cur_layer = nl;
-                }
-            }
-            staging.finish(stream)?;
-        }
-
-        // Apply the final RMSNorm when `model.norm.weight` is present, except for
-        // Qwen-Image-2.1, which specifically bypasses `text_model.norm` (diffusers hook).
         let final_norm_key = format!("{}norm.weight", self.text_prefix);
         if style.applies_final_norm() {
             if let Some(nw) = load_optional_bf16_vec(&self.weights, &final_norm_key, h_dim)? {
@@ -400,6 +378,91 @@ impl Qwen3VlEncoder {
         }
     }
 
+    pub fn encode_ideogram46_taps(
+        &self,
+        ops: &KernelOps,
+        linear: &MediaLinearRunner,
+        stream: &Stream,
+        prompt: &str,
+        add_generation_prompt: bool,
+        tap_layers: &[usize],
+    ) -> Result<Qwen3VlOutput> {
+        let token_ids = self
+            .tokenizer
+            .encode(&user_turn(prompt, add_generation_prompt));
+        let seq_len = token_ids.len();
+        if seq_len > 2048 {
+            return Err(EngineError::InvalidMediaRequest(format!(
+                "Ideogram-4.6 prompt has {seq_len} tokens, exceeds the 2048 token limit"
+            )));
+        }
+        let h_dim = self.cfg.text_config.hidden_size;
+        let max_tap = tap_layers.iter().copied().max().unwrap_or(0);
+        if max_tap >= self.effective_layers {
+            return Err(EngineError::InvalidWeight {
+                name: "text_encoder/config.json".into(),
+                detail: format!(
+                    "Qwen3-VL has {} layers, need at least {} for Ideogram-4.6 taps",
+                    self.effective_layers,
+                    max_tap + 1
+                ),
+            });
+        }
+
+        let mut hidden = self.text().embed(Some(ops), stream, &token_ids)?;
+        let positions: Vec<_> = (0..seq_len).map(|i| [i as i32; 3]).collect();
+        let layers = max_tap + 1;
+        let text = self.text();
+        let mut captured = std::collections::HashMap::with_capacity(tap_layers.len());
+        text.run(
+            ops,
+            linear,
+            stream,
+            &mut [TextSequence {
+                hidden: &mut hidden,
+                attended_tokens: seq_len,
+            }],
+            seq_len,
+            self.rope(&positions),
+            layers,
+            text.slot_bytes(layers),
+            |idx, sequences| {
+                let hidden = &mut *sequences[0].hidden;
+                if tap_layers.contains(&idx) {
+                    stream.synchronize()?;
+                    captured.insert(idx, hidden.read_to_vec(seq_len * h_dim * 2)?);
+                }
+                Ok(())
+            },
+        )?;
+
+        let num_taps = tap_layers.len();
+        let ordered_taps: Vec<&[u8]> = tap_layers
+            .iter()
+            .map(|idx| captured[idx].as_slice())
+            .collect();
+        let mut packed = Vec::with_capacity(seq_len * h_dim * num_taps * 2);
+        for tok in 0..seq_len {
+            let tok_base = tok * h_dim;
+            for h in 0..h_dim {
+                let byte_off = (tok_base + h) * 2;
+                for tap in &ordered_taps {
+                    packed.push(tap[byte_off]);
+                    packed.push(tap[byte_off + 1]);
+                }
+            }
+        }
+
+        Ok(Qwen3VlOutput {
+            hidden_bf16: packed,
+            seq_len,
+            hidden_size: h_dim * num_taps,
+            image_pad_mask: vec![false; seq_len],
+            token_ids,
+            image_grids: Vec::new(),
+        })
+    }
+
     fn build_token_sequence(
         &self,
         prompt: &str,
@@ -409,26 +472,35 @@ impl Qwen3VlEncoder {
         let safe_prompt = if prompt.is_empty() { " " } else { prompt };
         let sequence = match style {
             Qwen3VlPromptStyle::QwenImage21 => {
-                let sys = "<|im_start|>system\nComprehend and analyze the provided prompt.<|im_end|>\n";
+                let sys =
+                    "<|im_start|>system\nComprehend and analyze the provided prompt.<|im_end|>\n";
                 let sys_tokens = self.tokenizer.encode(sys);
                 let mut ids = sys_tokens.clone();
                 ids.extend(self.tokenizer.encode("<|im_start|>user\n"));
                 for (i, img) in imgs.iter().enumerate() {
                     ids.extend(self.tokenizer.encode(&format!("<image{}>", i + 1)));
                     ids.push(self.cfg.vision_start_token_id);
-                    ids.extend(std::iter::repeat_n(self.cfg.image_token_id, img.merged_tokens()));
+                    ids.extend(std::iter::repeat_n(
+                        self.cfg.image_token_id,
+                        img.merged_tokens(),
+                    ));
                     ids.push(self.cfg.vision_end_token_id);
                 }
                 ids.extend(self.tokenizer.encode(safe_prompt));
                 ids.extend(self.tokenizer.encode("<|im_end|>\n<|im_start|>assistant\n"));
                 (ids, sys_tokens.len())
             }
-            Qwen3VlPromptStyle::MiniMaxH3 => {
+            Qwen3VlPromptStyle::MiniMaxH3
+            | Qwen3VlPromptStyle::Ideogram46T2i
+            | Qwen3VlPromptStyle::Ideogram46I2i => {
                 let mut ids = Vec::new();
                 for (i, img) in imgs.iter().enumerate() {
                     ids.extend(self.tokenizer.encode(&format!("<Picture {}>", i + 1)));
                     ids.push(self.cfg.vision_start_token_id);
-                    ids.extend(std::iter::repeat_n(self.cfg.image_token_id, img.merged_tokens()));
+                    ids.extend(std::iter::repeat_n(
+                        self.cfg.image_token_id,
+                        img.merged_tokens(),
+                    ));
                     ids.push(self.cfg.vision_end_token_id);
                 }
                 let cleaned = safe_prompt.replace("\\(", "(").replace("\\)", ")");
@@ -472,142 +544,6 @@ impl Qwen3VlEncoder {
             ));
         }
         Ok(ids)
-    }
-
-    fn embed_tokens(&self, ops: &KernelOps, stream: &Stream, token_ids: &[u32]) -> Result<GpuBuffer> {
-        let key = format!("{}embed_tokens.weight", self.text_prefix);
-        let (info, bytes) = self
-            .weights
-            .tensor(&key)
-            .ok_or_else(|| EngineError::MissingWeight(key.clone()))?;
-        let seq = token_ids.len();
-        let h_dim = self.cfg.text_config.hidden_size;
-        if info.shape.len() != 2 || info.shape[1] as usize != h_dim || info.shape[0] == 0 {
-            return Err(EngineError::InvalidWeight {
-                name: key,
-                detail: format!(
-                    "expected 2D embed_tokens [vocab, {h_dim}], got shape {:?}",
-                    info.shape
-                ),
-            });
-        }
-        let vocab = info.shape[0] as usize;
-        for &tid in token_ids {
-            if (tid as usize) >= vocab {
-                return Err(EngineError::InvalidTokenId {
-                    token: tid,
-                    vocab_size: vocab as u32,
-                });
-            }
-        }
-        let ids_gpu = GpuBuffer::from_u32(token_ids)?;
-        let out = GpuBuffer::alloc(seq * h_dim * 2)?;
-
-        match info.dtype {
-            Dtype::I8 => {
-                let expected_table_bytes =
-                    vocab.checked_mul(h_dim).ok_or_else(|| EngineError::InvalidWeight {
-                        name: key.clone(),
-                        detail: "INT8 embed_tokens size overflow".into(),
-                    })?;
-                if bytes.len() != expected_table_bytes {
-                    return Err(EngineError::InvalidWeight {
-                        name: key,
-                        detail: format!(
-                            "INT8 embed_tokens {} bytes != expected {expected_table_bytes}",
-                            bytes.len()
-                        ),
-                    });
-                }
-                let sc_key = format!("{}embed_tokens.weight_scale", self.text_prefix);
-                let (sc_info, sc_bytes) = self
-                    .weights
-                    .tensor(&sc_key)
-                    .ok_or_else(|| EngineError::MissingWeight(sc_key.clone()))?;
-                let expected_sc_bytes =
-                    vocab.checked_mul(4).ok_or_else(|| EngineError::InvalidWeight {
-                        name: sc_key.clone(),
-                        detail: "embed_tokens weight_scale size overflow".into(),
-                    })?;
-                if sc_info.dtype != Dtype::F32 || sc_bytes.len() != expected_sc_bytes {
-                    return Err(EngineError::InvalidWeight {
-                        name: sc_key,
-                        detail: format!(
-                            "expected F32[{vocab}] weight_scale ({expected_sc_bytes} bytes), got {:?} ({} bytes)",
-                            sc_info.dtype,
-                            sc_bytes.len()
-                        ),
-                    });
-                }
-                let table_gpu = GpuBuffer::from_bytes(bytes)?;
-                let sc_gpu = GpuBuffer::from_bytes(sc_bytes)?;
-                let embed_prefix = format!("{}embed_tokens", self.text_prefix);
-                let needs_convrot = matches!(
-                    tensor_quant_scheme(&self.weights, &embed_prefix),
-                    QuantScheme::Int8Tensorwise {
-                        convrot_group_size: Some(256),
-                    }
-                );
-                if needs_convrot && h_dim % 256 != 0 {
-                    return Err(EngineError::InvalidWeight {
-                        name: embed_prefix,
-                        detail: format!("ConvRot-256 requires hidden_size % 256 == 0, got {h_dim}"),
-                    });
-                }
-                unsafe {
-                    ops.int8_embed_gather(
-                        stream,
-                        table_gpu.ptr(),
-                        sc_gpu.ptr(),
-                        ids_gpu.ptr(),
-                        out.ptr(),
-                        seq as u32,
-                        h_dim as u32,
-                    )?;
-                    if needs_convrot {
-                        ops.fwht_256_bf16(
-                            stream,
-                            out.ptr(),
-                            out.ptr(),
-                            seq as u32,
-                            h_dim as u32,
-                        )?;
-                    }
-                }
-                stream.synchronize()?;
-            }
-            Dtype::Bf16 => {
-                let row_bytes = h_dim * 2;
-                let expected_table_bytes =
-                    vocab.checked_mul(row_bytes).ok_or_else(|| EngineError::InvalidWeight {
-                        name: key.clone(),
-                        detail: "BF16 embed_tokens size overflow".into(),
-                    })?;
-                if bytes.len() != expected_table_bytes {
-                    return Err(EngineError::InvalidWeight {
-                        name: key,
-                        detail: format!(
-                            "BF16 embed_tokens {} bytes != expected {expected_table_bytes}",
-                            bytes.len()
-                        ),
-                    });
-                }
-                // Host-side gather for BF16 embeddings avoids staging a 1.2 GB table in VRAM.
-                let mut gathered = Vec::with_capacity(seq * row_bytes);
-                for &tid in token_ids {
-                    let start = (tid as usize) * row_bytes;
-                    gathered.extend_from_slice(&bytes[start..start + row_bytes]);
-                }
-                out.write_from_host_on_stream(stream, &gathered)?;
-            }
-            ref other => {
-                return Err(EngineError::InvalidWeight {
-                    name: key,
-                    detail: format!("unsupported embed_tokens dtype {other:?} (expected I8 or BF16)"),
-                });
-            }
-        }
-        Ok(out)
     }
 
     fn inject_visual_tokens(
@@ -676,231 +612,28 @@ impl Qwen3VlEncoder {
         Ok(())
     }
 
-    fn estimate_text_layer_bytes(&self, layer_idx: usize) -> usize {
-        let p = format!("{}layers.{layer_idx}", self.text_prefix);
-        let linears = vec![
-            format!("{p}.self_attn.q_proj"),
-            format!("{p}.self_attn.k_proj"),
-            format!("{p}.self_attn.v_proj"),
-            format!("{p}.self_attn.o_proj"),
-            format!("{p}.mlp.gate_proj"),
-            format!("{p}.mlp.up_proj"),
-            format!("{p}.mlp.down_proj"),
-        ];
-        let extras = vec![
-            format!("{p}.input_layernorm.weight"),
-            format!("{p}.self_attn.q_norm.weight"),
-            format!("{p}.self_attn.k_norm.weight"),
-            format!("{p}.post_attention_layernorm.weight"),
-        ];
-        estimate_staged_bytes(&self.weights, &linears, &extras)
-    }
-
-    fn stage_text_layer(&self, slot: &mut StagingSlot, layer_idx: usize) -> Result<StagedTextLayer> {
-        let tc = &self.cfg.text_config;
-        let p = format!("{}layers.{layer_idx}", self.text_prefix);
-        let q_dim = tc.num_attention_heads * tc.head_dim;
-        let kv_dim = tc.num_key_value_heads * tc.head_dim;
-
-        let in_norm = slot.stage_bf16_vec_checked(
-            &self.weights,
-            &format!("{p}.input_layernorm.weight"),
-            tc.hidden_size,
-        )?;
-        let q_proj = slot.stage_linear_checked(&self.weights, &format!("{p}.self_attn.q_proj"), q_dim, tc.hidden_size)?;
-        let k_proj = slot.stage_linear_checked(&self.weights, &format!("{p}.self_attn.k_proj"), kv_dim, tc.hidden_size)?;
-        let v_proj = slot.stage_linear_checked(&self.weights, &format!("{p}.self_attn.v_proj"), kv_dim, tc.hidden_size)?;
-        let o_proj = slot.stage_linear_checked(&self.weights, &format!("{p}.self_attn.o_proj"), tc.hidden_size, q_dim)?;
-        let q_norm = slot.stage_optional_bf16_vec(
-            &self.weights,
-            &format!("{p}.self_attn.q_norm.weight"),
-            tc.head_dim,
-        )?;
-        let k_norm = slot.stage_optional_bf16_vec(
-            &self.weights,
-            &format!("{p}.self_attn.k_norm.weight"),
-            tc.head_dim,
-        )?;
-        let post_norm = slot.stage_bf16_vec_checked(
-            &self.weights,
-            &format!("{p}.post_attention_layernorm.weight"),
-            tc.hidden_size,
-        )?;
-        let gate_proj = slot.stage_linear_checked(&self.weights, &format!("{p}.mlp.gate_proj"), tc.intermediate_size, tc.hidden_size)?;
-        let up_proj = slot.stage_linear_checked(&self.weights, &format!("{p}.mlp.up_proj"), tc.intermediate_size, tc.hidden_size)?;
-        let down_proj = slot.stage_linear_checked(&self.weights, &format!("{p}.mlp.down_proj"), tc.hidden_size, tc.intermediate_size)?;
-
-        Ok(StagedTextLayer {
-            in_norm,
-            q_proj,
-            k_proj,
-            v_proj,
-            o_proj,
-            q_norm,
-            k_norm,
-            post_norm,
-            gate_proj,
-            up_proj,
-            down_proj,
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn dispatch_text_layer(
-        &self,
-        ops: &KernelOps,
-        linear: &MediaLinearRunner,
-        stream: &Stream,
-        layer: &StagedTextLayer,
-        seq_len: usize,
-        hidden: &GpuBuffer,
-        norm_buf: &GpuBuffer,
-        q_buf: &GpuBuffer,
-        k_buf: &GpuBuffer,
-        v_buf: &GpuBuffer,
-        attn_buf: &GpuBuffer,
-        proj_buf: &GpuBuffer,
-        gate_buf: &GpuBuffer,
-        up_buf: &GpuBuffer,
-        cos_ptr: DevicePtr,
-        sin_ptr: DevicePtr,
-        exact_attention: bool,
-    ) -> Result<()> {
-        let tc = &self.cfg.text_config;
-        unsafe {
-            ops.rmsnorm(
-                stream,
-                RmsNormArgs {
-                    x: hidden.ptr(),
-                    weight: layer.in_norm,
-                    out: norm_buf.ptr(),
-                    rows: seq_len as u32,
-                    dim: tc.hidden_size as u32,
-                    eps: tc.rms_norm_eps,
-                },
-            )?;
-            linear.forward(ops, stream, &layer.q_proj, norm_buf.ptr(), q_buf.ptr(), seq_len, &[])?;
-            linear.forward(ops, stream, &layer.k_proj, norm_buf.ptr(), k_buf.ptr(), seq_len, &[])?;
-            linear.forward(ops, stream, &layer.v_proj, norm_buf.ptr(), v_buf.ptr(), seq_len, &[])?;
-
-            if let Some(qn) = layer.q_norm {
-                ops.head_rmsnorm_bf16(
-                    stream,
-                    q_buf.ptr(),
-                    Some(qn),
-                    seq_len as u32,
-                    tc.num_attention_heads as u32,
-                    tc.head_dim as u32,
-                    tc.rms_norm_eps,
-                )?;
-            }
-            if let Some(kn) = layer.k_norm {
-                ops.head_rmsnorm_bf16(
-                    stream,
-                    k_buf.ptr(),
-                    Some(kn),
-                    seq_len as u32,
-                    tc.num_key_value_heads as u32,
-                    tc.head_dim as u32,
-                    tc.rms_norm_eps,
-                )?;
-            }
-            ops.rope_table_bf16(
-                stream,
-                &RopeTableArgs {
-                    x: q_buf.ptr(),
-                    cos_table: cos_ptr,
-                    sin_table: sin_ptr,
-                    tokens: seq_len as u32,
-                    heads: tc.num_attention_heads as u32,
-                    head_dim: tc.head_dim as u32,
-                    rot_half: (tc.head_dim / 2) as u32,
-                    interleaved: false,
-                },
-            )?;
-            ops.rope_table_bf16(
-                stream,
-                &RopeTableArgs {
-                    x: k_buf.ptr(),
-                    cos_table: cos_ptr,
-                    sin_table: sin_ptr,
-                    tokens: seq_len as u32,
-                    heads: tc.num_key_value_heads as u32,
-                    head_dim: tc.head_dim as u32,
-                    rot_half: (tc.head_dim / 2) as u32,
-                    interleaved: false,
-                },
-            )?;
-            let attention = DenseSdpaArgs {
-                q: q_buf.ptr(),
-                k: k_buf.ptr(),
-                v: v_buf.ptr(),
-                out: attn_buf.ptr(),
-                q_len: seq_len as u32,
-                kv_len: seq_len as u32,
-                q_heads: tc.num_attention_heads as u32,
-                kv_heads: tc.num_key_value_heads as u32,
-                head_dim: tc.head_dim as u32,
-                scale: 1.0 / (tc.head_dim as f32).sqrt(),
-                mask: AttentionMaskMode::Causal { q_offset: 0 },
-            };
-            if exact_attention {
-                ops.dense_sdpa_full_precision_bf16(stream, &attention)?;
-            } else {
-                ops.dense_sdpa_bf16(stream, &attention)?;
-            }
-            linear.forward(ops, stream, &layer.o_proj, attn_buf.ptr(), proj_buf.ptr(), seq_len, &[])?;
-            ops.add_inplace(
-                stream,
-                hidden.ptr(),
-                proj_buf.ptr(),
-                (seq_len * tc.hidden_size) as u32,
-            )?;
-
-            ops.rmsnorm(
-                stream,
-                RmsNormArgs {
-                    x: hidden.ptr(),
-                    weight: layer.post_norm,
-                    out: norm_buf.ptr(),
-                    rows: seq_len as u32,
-                    dim: tc.hidden_size as u32,
-                    eps: tc.rms_norm_eps,
-                },
-            )?;
-            linear.forward(ops, stream, &layer.gate_proj, norm_buf.ptr(), gate_buf.ptr(), seq_len, &[])?;
-            linear.forward(ops, stream, &layer.up_proj, norm_buf.ptr(), up_buf.ptr(), seq_len, &[])?;
-            ops.swiglu_pair_bf16(
-                stream,
-                gate_buf.ptr(),
-                up_buf.ptr(),
-                gate_buf.ptr(),
-                (seq_len * tc.intermediate_size) as u64,
-            )?;
-            linear.forward(ops, stream, &layer.down_proj, gate_buf.ptr(), proj_buf.ptr(), seq_len, &[])?;
-            ops.add_inplace(
-                stream,
-                hidden.ptr(),
-                proj_buf.ptr(),
-                (seq_len * tc.hidden_size) as u32,
-            )?;
+    fn text(&self) -> Qwen3Text<'_> {
+        Qwen3Text {
+            cfg: &self.cfg.text_config,
+            weights: &self.weights,
+            prefix: self.text_prefix,
+            exact_attention: false,
         }
-        Ok(())
     }
-}
 
-struct StagedTextLayer {
-    in_norm: DevicePtr,
-    q_proj: MediaLinearWeight,
-    k_proj: MediaLinearWeight,
-    v_proj: MediaLinearWeight,
-    o_proj: MediaLinearWeight,
-    q_norm: Option<DevicePtr>,
-    k_norm: Option<DevicePtr>,
-    post_norm: DevicePtr,
-    gate_proj: MediaLinearWeight,
-    up_proj: MediaLinearWeight,
-    down_proj: MediaLinearWeight,
+    fn rope(&self, positions: &[[i32; 3]]) -> (Vec<f32>, Vec<f32>) {
+        let cfg = &self.cfg.text_config;
+        let (section, interleaved) = cfg.rope_scaling.as_ref().map_or(([24, 20, 20], true), |r| {
+            (r.mrope_section, r.mrope_interleaved)
+        });
+        build_mrope_tables(
+            positions,
+            cfg.head_dim,
+            cfg.rope_theta,
+            section,
+            interleaved,
+        )
+    }
 }
 
 fn load_optional_bf16_vec(
@@ -923,7 +656,9 @@ fn add_bf16_row_inplace(dst: &mut [u8], src: &[u8]) {
         let a = f32::from_bits((u16::from_le_bytes([d[0], d[1]]) as u32) << 16);
         let b = f32::from_bits((u16::from_le_bytes([s[0], s[1]]) as u32) << 16);
         let sum = a + b;
-        let bits = sum.to_bits().wrapping_add(0x7FFF + ((sum.to_bits() >> 16) & 1));
+        let bits = sum
+            .to_bits()
+            .wrapping_add(0x7FFF + ((sum.to_bits() >> 16) & 1));
         d.copy_from_slice(&((bits >> 16) as u16).to_le_bytes());
     }
 }

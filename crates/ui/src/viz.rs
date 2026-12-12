@@ -1,21 +1,12 @@
-//! Live engine visualization components for Ion Studio (pipeline stage track,
-//! live denoising preview canvas, and waveform display).
-
 use std::cmp::Ordering;
-use std::sync::Arc;
 
-use gpui::{
-    Div, ObjectFit, ParentElement, RenderImage, Styled, StyledImage, div, img, px,
-    relative,
-};
+use gpui::{Div, ParentElement, Styled, div, px, relative};
 use ion_model::ModelKind;
 
 use crate::client::JobProgressUpdate;
 use crate::theme;
 use crate::ui::{self, Tone};
 
-/// Maps a server progress stage string onto the ordered pipeline stages for the
-/// current model kind so the live stage strip shows done, active and pending clearly.
 fn pipeline_stages(
     kind: ModelKind,
     has_inputs: bool,
@@ -30,7 +21,8 @@ fn pipeline_stages(
             }
             s.push(("loading_transformer", "Load DiT"));
             s.push(("denoising", "Denoise"));
-            s.push(("loading_vae", "RGBA VAE"));
+            s.push(("loading_vae", "Image VAE"));
+            s.push(("saving", "Saving"));
             s
         }
         ModelKind::Video => {
@@ -44,6 +36,7 @@ fn pipeline_stages(
             if has_audio {
                 s.push(("decoding_audio", "Audio VAE"));
             }
+            s.push(("saving", "Saving"));
             s
         }
         ModelKind::Mesh => vec![
@@ -78,19 +71,22 @@ fn canonical_stage_key(stage: &str) -> &'static str {
         "building_mesh" => "building_mesh",
         "baking_texture" => "baking_texture",
         "generating" => "generating",
+        "saving" => "saving",
         _ => "encoding_prompt",
     }
 }
 
-/// Computes overall job completion fraction `[0.0, 1.0]` across all pipeline stages.
-pub fn overall_progress_fraction(
+fn overall_progress_fraction(
     kind: ModelKind,
     has_inputs: bool,
     has_audio: bool,
     progress: &JobProgressUpdate,
 ) -> f32 {
-    if progress.stage == "switching" || progress.stage == "generating" {
-        return 0.35;
+    match progress.stage.as_str() {
+        "saving" => return 0.99,
+        "switching" => return 0.0,
+        "generating" => return 0.35,
+        _ => {}
     }
     let stages = pipeline_stages(kind, has_inputs, has_audio);
     let key = canonical_stage_key(&progress.stage);
@@ -106,7 +102,6 @@ pub fn overall_progress_fraction(
     ((active_idx as f32 + sub) / n).clamp(0.04, 0.99)
 }
 
-/// Stages that count steps: their progress and readout follow `step` of `total_steps`.
 fn is_stepped(stage: &str) -> bool {
     matches!(
         stage,
@@ -119,7 +114,6 @@ fn is_stepped(stage: &str) -> bool {
     )
 }
 
-/// Renders the live pipeline stage strip, progress bar, and step and time readout.
 pub fn render_pipeline_strip(
     kind: ModelKind,
     has_inputs: bool,
@@ -191,90 +185,20 @@ fn stage_pills(kind: ModelKind, has_inputs: bool, has_audio: bool, stage: &str) 
 
 fn strip_readout(progress: &JobProgressUpdate, live_elapsed_secs: f64) -> String {
     let mut readout = if is_stepped(&progress.stage) && progress.total_steps > 0 {
-        format!("Step {}/{}", progress.step, progress.total_steps)
+        format!("{}/{} steps  ", progress.step, progress.total_steps)
     } else {
-        human_stage_title(&progress.stage).to_owned()
+        String::new()
     };
     if progress.message.contains("ms/step") {
         readout.push_str(&format!("  {}", progress.message));
     }
-    readout.push_str(&format!("  {live_elapsed_secs:.1}s"));
+    readout.push_str(&format!("{live_elapsed_secs:.1}s"));
     if progress.vram_mib > 0 {
         readout.push_str(&format!("  {:.2} GiB", progress.vram_mib as f64 / 1024.0));
     }
     readout
 }
 
-/// Renders the live denoising `x0_hat` preview stage while a media job is running.
-pub fn render_live_generation_stage(
-    kind: ModelKind,
-    progress: &JobProgressUpdate,
-    live_preview: Option<&Arc<RenderImage>>,
-    dims_label: &str,
-) -> Div {
-    let frame = ui::panel()
-        .flex_1()
-        .min_h_0()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .overflow_hidden()
-        .child(
-            div()
-                .h(px(40.0))
-                .flex_none()
-                .px_3()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .border_b_1()
-                .border_color(theme::hairline())
-                .child(ui::panel_title(live_title(kind, progress, live_preview.is_some())))
-                .child(ui::value_text(dims_label.to_owned()).flex_none()),
-        );
-    let body = div()
-        .flex_1()
-        .min_h_0()
-        .min_w_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .p_3()
-        .bg(theme::canvas())
-        .overflow_hidden();
-    let Some(preview) = live_preview else {
-        return frame.child(
-            body.text_size(px(13.0))
-                .text_color(theme::text_secondary())
-                .child(progress.message.clone()),
-        );
-    };
-    frame.child(
-        body.child(
-            img(Arc::clone(preview))
-                .size_full()
-                .object_fit(ObjectFit::Contain)
-                .rounded_sm(),
-        ),
-    )
-}
-
-fn live_title(kind: ModelKind, progress: &JobProgressUpdate, has_preview: bool) -> &'static str {
-    let decoding = matches!(
-        progress.stage.as_str(),
-        "loading_vae" | "decoding_video" | "decoding_audio"
-    );
-    match (has_preview, decoding, kind) {
-        (false, ..) => human_stage_title(&progress.stage),
-        (true, true, _) => "Decoding final output",
-        (true, false, ModelKind::Video) => "Live latent filmstrip",
-        (true, false, ModelKind::Mesh) => "Coarse shape",
-        (true, false, _) => "Live latent preview",
-    }
-}
-
-/// Renders the audio waveform strip. The bar under the playhead is the only brand-red one.
 pub fn render_waveform_bars(bars: &[f32], playhead_frac: f32) -> Div {
     let last = bars.len().saturating_sub(1);
     let playhead = ((playhead_frac.clamp(0.0, 1.0) * bars.len() as f32) as usize).min(last);
@@ -320,6 +244,7 @@ pub fn human_stage_title(stage: &str) -> &'static str {
         "baking_texture" => "Baking textures",
         "switching" => "Switching model",
         "generating" => "Generating",
+        "saving" => "Saving",
         _ => "Working",
     }
 }

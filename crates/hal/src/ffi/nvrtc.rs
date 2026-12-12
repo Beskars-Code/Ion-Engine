@@ -1,5 +1,3 @@
-//! Hand-written NVRTC FFI declarations (subset of `nvrtc.h`, CUDA 13.4).
-
 use std::ffi::{c_char, c_int, c_void};
 
 pub type nvrtcResult = c_int;

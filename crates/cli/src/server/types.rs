@@ -1,13 +1,20 @@
-//! OpenAI-compatible HTTP and SSE wire schemas.
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+
+use super::tool_calls::{ToolCall, ToolCallDelta, ToolChoice};
 
 #[derive(Deserialize)]
 pub struct ChatCompletionRequest {
     #[serde(default)]
     pub model: Option<String>,
     pub messages: Vec<ChatMessageInput>,
-    pub reasoning_effort: Option<super::ReasoningEffort>,
+    pub reasoning_effort: Option<String>,
+    pub reasoning_format: Option<super::ReasoningFormat>,
+    pub tools: Option<Vec<Box<RawValue>>>,
+    pub tool_choice: Option<ToolChoice>,
     #[serde(default)]
     pub max_tokens: Option<u32>,
     #[serde(default)]
@@ -20,13 +27,31 @@ pub struct ChatCompletionRequest {
     pub top_k: Option<u32>,
     #[serde(default)]
     pub stream: Option<bool>,
+    pub stream_options: Option<StreamOptions>,
     #[serde(default)]
     pub stop: Option<StopParam>,
     #[serde(default)]
     pub seed: Option<u64>,
+    #[serde(flatten)]
+    pub logit_options: LogitOptionsRequest,
 }
 
 #[derive(Deserialize)]
+pub struct LogitOptionsRequest {
+    pub min_p: Option<f32>,
+    pub logit_bias: Option<BTreeMap<String, f32>>,
+    pub repetition_penalty: Option<f32>,
+    pub presence_penalty: Option<f32>,
+    pub frequency_penalty: Option<f32>,
+}
+
+#[derive(Deserialize)]
+pub struct StreamOptions {
+    #[serde(default)]
+    pub include_usage: bool,
+}
+
+#[derive(Deserialize, PartialEq)]
 pub struct ChatMessageInput {
     pub role: String,
     #[serde(default)]
@@ -34,16 +59,18 @@ pub struct ChatMessageInput {
     #[serde(default, deserialize_with = "read_reasoning_content")]
     pub reasoning_content: Option<MessageContent>,
     pub reasoning: Option<MessageContent>,
+    #[serde(default)]
+    pub tool_calls: Option<Vec<ToolCall>>,
+    pub tool_call_id: Option<String>,
 }
 
-// The template gives an explicitly null reasoning_content precedence over reasoning.
 fn read_reasoning_content<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<Option<MessageContent>, D::Error> {
     MessageContent::deserialize(d).map(Some)
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, PartialEq)]
 #[serde(untagged)]
 pub enum MessageContent {
     #[default]
@@ -53,23 +80,24 @@ pub enum MessageContent {
 }
 
 impl MessageContent {
-    pub fn into_text(self) -> String {
+    pub fn text(&self) -> Cow<'_, str> {
         match self {
-            Self::Null => String::new(),
-            Self::Text(s) => s,
-            Self::Parts(parts) => parts
-                .into_iter()
-                .filter_map(|p| match p {
-                    ContentPart::String(s) => Some(s),
-                    ContentPart::Object { text } => text,
-                })
-                .collect::<Vec<_>>()
-                .join(""),
+            Self::Null => Cow::Borrowed(""),
+            Self::Text(s) => Cow::Borrowed(s),
+            Self::Parts(parts) => Cow::Owned(
+                parts
+                    .iter()
+                    .filter_map(|p| match p {
+                        ContentPart::String(s) => Some(s.as_str()),
+                        ContentPart::Object { text } => text.as_deref(),
+                    })
+                    .collect(),
+            ),
         }
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 #[serde(untagged)]
 pub enum ContentPart {
     String(String),
@@ -95,6 +123,8 @@ pub struct CompletionRequest {
     pub stop: Option<StopParam>,
     #[serde(default)]
     pub seed: Option<u64>,
+    #[serde(flatten)]
+    pub logit_options: LogitOptionsRequest,
 }
 
 #[derive(Deserialize)]
@@ -160,9 +190,21 @@ pub struct ModelObject {
     pub active: bool,
 }
 
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct TextRuntimeOverrides {
+    #[serde(default)]
+    pub context: Option<u64>,
+    #[serde(default)]
+    pub speculate: Option<bool>,
+    #[serde(default)]
+    pub preload_ple: Option<bool>,
+}
+
 #[derive(Deserialize)]
 pub struct SelectModelRequest {
     pub model: String,
+    #[serde(flatten)]
+    pub runtime: TextRuntimeOverrides,
 }
 
 #[derive(Deserialize)]
@@ -172,7 +214,6 @@ pub struct ImageGenerationApiRequest {
     pub negative_prompt: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
-    /// Optional base64-encoded PNG/JPEG/WebP input images for image editing.
     #[serde(default)]
     pub input_images: Vec<String>,
     #[serde(default)]
@@ -401,7 +442,11 @@ pub struct ChatChoice {
 #[derive(Serialize)]
 pub struct ChatMessageOutput {
     pub role: &'static str,
-    pub content: String,
+    pub content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCall>,
 }
 
 #[derive(Serialize)]
@@ -422,12 +467,16 @@ pub struct ChatChunkChoice {
     pub finish_reason: Option<&'static str>,
 }
 
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 pub struct ChatDelta {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCallDelta>,
 }
 
 #[derive(Serialize)]

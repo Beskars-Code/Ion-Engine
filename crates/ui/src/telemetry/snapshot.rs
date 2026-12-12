@@ -1,5 +1,3 @@
-//! The parts of `GET /v1/telemetry` this app reads. The server sends more; serde skips the rest.
-
 use ion_model::ModelKind;
 use serde::Deserialize;
 
@@ -36,7 +34,6 @@ pub struct ServerInfo {
     pub uptime_secs: u64,
 }
 
-/// Device-wide GPU readings. A sensor the driver does not expose is `None`.
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct GpuSample {
     pub name: String,
@@ -51,13 +48,11 @@ pub struct GpuSample {
 }
 
 impl GpuSample {
-    /// VRAM in use as a fraction of the card's capacity.
     pub fn vram_share(&self) -> f32 {
         share(self.vram_used_bytes, self.vram_total_bytes)
     }
 }
 
-/// CPU percentages are shares of the whole machine, 0 to 100.
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct HostSample {
     pub logical_cpus: u32,
@@ -74,13 +69,11 @@ impl HostSample {
             .saturating_sub(self.ram_available_bytes)
     }
 
-    /// Host memory in use as a fraction of what is installed.
     pub fn ram_share(&self) -> f32 {
         share(self.ram_used_bytes(), self.ram_total_bytes)
     }
 }
 
-/// Counters that only grow for the server's lifetime, so rates survive model switches.
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
 pub struct LiveCounters {
     pub decoded_tokens_total: u64,

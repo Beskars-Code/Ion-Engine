@@ -1,14 +1,13 @@
-//! Shared setup for commands that run a model: resolve and map the
-//! checkpoint, probe the GPU, and plan the model onto it.
-
 use anyhow::Context as _;
 use ion_engine::{
     AcceptancePolicy, DecodeStrategy, ExecutionPlan, HardwarePlanner, PlannerInput, Qwen4Runtime,
     RoutingPolicy, strategy_for, strategy_for_with_draft,
 };
 use ion_hal::{Context, DeviceProfile, Stream, host_memory_bytes};
-use ion_kernels::autotune::{AutotuneCache, AutotuneEntry, ProblemKey, tune_bf16_gemv};
-use ion_model::{FfnSpec, Model, ModelDir};
+use ion_kernels::autotune::{
+    AutotuneCache, AutotuneEntry, ProblemKey, tune_bf16_gemv, tune_w3_compact_down,
+};
+use ion_model::{FfnSpec, Model, ModelConfig, ModelDir};
 
 use crate::RuntimeArgs;
 
@@ -22,6 +21,7 @@ pub struct Session {
     draft: Option<DraftCheckpoint>,
     routing_policy: RoutingPolicy,
     acceptance_policy: AcceptancePolicy,
+    ple_preloaded: bool,
 }
 
 enum DraftCheckpoint {
@@ -56,7 +56,59 @@ impl DraftCheckpoint {
     }
 }
 
+fn discover_sibling_dflash(spec: &str, config: &ModelConfig) -> Option<String> {
+    if config.hidden_size != 2048
+        || config.vocab_size != 248320
+        || config.layers.len() != 40
+        || config.hyper_branches != 4
+    {
+        return None;
+    }
+    let dir = ModelDir::resolve(spec).ok()?;
+    let parent = dir.root().parent()?;
+    let mut candidates: Vec<(bool, String, std::path::PathBuf)> = Vec::new();
+    for entry in std::fs::read_dir(parent).ok()?.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if !lower.starts_with("draft-") || !lower.contains("dflash") {
+            continue;
+        }
+        let Ok(d_dir) = ModelDir::resolve(&path.to_string_lossy()) else {
+            continue;
+        };
+        let Ok(cfg) = d_dir.read_config() else {
+            continue;
+        };
+        let is_dflash = cfg["architectures"].as_array().is_some_and(|names| {
+            names
+                .iter()
+                .any(|n| n.as_str() == Some("DFlash2DraftModel"))
+        });
+        if is_dflash {
+            candidates.push((lower.contains("nvfp4"), lower, path));
+        }
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    candidates
+        .into_iter()
+        .next()
+        .map(|(_, _, p)| p.to_string_lossy().into_owned())
+}
+
 impl Session {
+    pub fn dflash_checkpoint(&self) -> Option<&std::path::Path> {
+        match &self.draft {
+            Some(DraftCheckpoint::DFlash2 { dir, .. }) => Some(dir.root()),
+            _ => None,
+        }
+    }
+
     pub fn open(spec: &str, ordinal: usize, runtime: &RuntimeArgs) -> anyhow::Result<Self> {
         Self::open_inner(spec, ordinal, runtime, false)
     }
@@ -69,8 +121,6 @@ impl Session {
         Self::open_inner(spec, ordinal, runtime, true)
     }
 
-    /// Opens an optional auxiliary smaller draft checkpoint on the active CUDA
-    /// context for speculative decoding (M5).
     fn open_draft(
         &self,
         spec: &str,
@@ -111,6 +161,7 @@ impl Session {
         runtime.configure_autotune(&self.device, autotune);
         runtime.set_routing_policy(self.routing_policy);
         runtime.set_acceptance_policy(self.acceptance_policy);
+        runtime.set_ple_preloaded(self.ple_preloaded);
         let strategy = if let Some(draft) = auxiliary {
             strategy_for_with_draft(&self.plan, runtime, Some(draft))
         } else {
@@ -126,8 +177,6 @@ impl Session {
         Ok((self.context, strategy))
     }
 
-    /// Loads or populates per-GPU NVRTC BF16 GEMV autotune winners for every key
-    /// decode shape in the model (shared by `ion bench` and `ion serve`).
     pub fn ensure_autotune(&self) -> (AutotuneCache, Vec<(&'static str, AutotuneEntry)>) {
         let mut cache = AutotuneCache::load_or_new(&self.device);
         let Ok(tune_stream) = Stream::new() else {
@@ -174,7 +223,15 @@ impl Session {
                 report.push((label, entry));
             }
         }
-        if cache.entries.len() != before {
+        let tune_w3 = self.plan.speculation_depth > 0
+            && cfg
+                .iq_experts
+                .iter()
+                .flatten()
+                .filter_map(|layer| layer.packed())
+                .any(|layer| layer.w3_residual_verify && layer.down.is_neuron_split_v3());
+        let w3_changed = tune_w3 && tune_w3_compact_down(&tune_stream, &mut cache).unwrap_or(false);
+        if cache.entries.len() != before || w3_changed {
             let _ = cache.save();
         }
         (cache, report)
@@ -193,8 +250,6 @@ impl Session {
             for (name, _) in model.weights.iter() {
                 if model.architecture.classify_tensor(name) == ion_model::WeightClass::Ple {
                     let (_, data) = model.weights.tensor(name).expect("indexed tensor");
-                    // PLE rows are selected by hash. Touching only the first byte of
-                    // each page keeps those random reads off the initial decode path.
                     for page in data.chunks(4096) {
                         std::hint::black_box(page[0]);
                     }
@@ -204,11 +259,13 @@ impl Session {
                     bytes += data.len() as u64;
                 }
             }
-            eprintln!(
-                "PLE preloaded      {:.2} GiB in {:.2} s",
-                bytes as f64 / 1073741824.0,
-                start.elapsed().as_secs_f64()
-            );
+            if bytes > 0 {
+                eprintln!(
+                    "PLE preloaded      {:.2} GiB in {:.2} s",
+                    bytes as f64 / 1073741824.0,
+                    start.elapsed().as_secs_f64()
+                );
+            }
         }
         let context = Context::new(ordinal)?;
         let device = if measure_bandwidth {
@@ -217,13 +274,25 @@ impl Session {
             DeviceProfile::probe(&context, ordinal)?
         };
         let inventory = model.inventory();
-        let draft = runtime
+        let explicit_draft = runtime
             .draft_model
             .as_deref()
-            .filter(|_| runtime.speculate != Some(0))
-            .map(|spec| DraftCheckpoint::resolve(spec, runtime.dflash_stochastic_proposals))
-            .transpose()
-            .context("resolving draft model")?;
+            .filter(|_| runtime.speculate != Some(0));
+        let auto_draft = if explicit_draft.is_none() && runtime.speculate != Some(0) {
+            discover_sibling_dflash(spec, model.architecture.config())
+        } else {
+            None
+        };
+        let effective_draft = explicit_draft.or(auto_draft.as_deref());
+        let draft = match explicit_draft {
+            Some(dspec) => Some(
+                DraftCheckpoint::resolve(dspec, runtime.dflash_stochastic_proposals)
+                    .context("resolving draft model")?,
+            ),
+            None => auto_draft.as_deref().and_then(|dspec| {
+                DraftCheckpoint::resolve(dspec, runtime.dflash_stochastic_proposals).ok()
+            }),
+        };
         let plan = HardwarePlanner::default().plan(&PlannerInput {
             device: &device,
             model: model.architecture.config(),
@@ -234,9 +303,7 @@ impl Session {
             vram_budget_bytes: runtime.vram_budget_mib.map(|m| m.saturating_mul(1 << 20)),
             max_resident_experts: runtime.max_vram_experts,
             speculation_depth: runtime.speculate,
-            dflash_checkpoint: runtime
-                .draft_model
-                .as_deref()
+            dflash_checkpoint: effective_draft
                 .filter(|_| matches!(draft, Some(DraftCheckpoint::DFlash2 { .. }))),
         })?;
         let routing_policy = if runtime.router_threshold > 0.0 {
@@ -270,6 +337,7 @@ impl Session {
             draft,
             routing_policy,
             acceptance_policy,
+            ple_preloaded: runtime.preload_ple,
         })
     }
 }

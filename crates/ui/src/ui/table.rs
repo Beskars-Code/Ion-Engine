@@ -1,5 +1,3 @@
-//! Fixed-column tables: a header and rows that share one column layout.
-
 use gpui::{
     AnyElement, Div, InteractiveElement, ParentElement, Stateful, StatefulInteractiveElement,
     Styled, div, px,
@@ -11,13 +9,11 @@ const ROW_HEIGHT: f32 = 36.0;
 const HEADER_HEIGHT: f32 = 30.0;
 const ROW_PADDING: f32 = 12.0;
 const COLUMN_GAP: f32 = 12.0;
-/// The leftover-width column never gets narrower than this: the table scrolls instead.
 const FILL_MIN_WIDTH: f32 = 172.0;
 
 #[derive(Clone, Copy)]
 pub struct Column {
     pub title: &'static str,
-    /// Fixed width in pixels, or `None` to share the leftover width.
     pub width: Option<f32>,
     pub numeric: bool,
 }
@@ -39,7 +35,6 @@ impl Column {
         }
     }
 
-    /// A right-aligned column of numbers.
     pub const fn number(title: &'static str, width: f32) -> Self {
         Self {
             title,
@@ -61,8 +56,6 @@ impl Column {
     }
 }
 
-/// A header and its rows. Once the columns no longer fit, they scroll sideways together
-/// (a sideways wheel, or Shift and the wheel) while the plain wheel keeps scrolling the page.
 pub fn table(
     id: &'static str,
     columns: &[Column],
@@ -109,7 +102,6 @@ fn table_header(columns: &[Column]) -> Div {
     header
 }
 
-/// One row. `cells` pair up with `columns` in order.
 fn table_row(columns: &[Column], cells: Vec<AnyElement>) -> Div {
     let mut row = row_frame(ROW_HEIGHT)
         .border_t_1()

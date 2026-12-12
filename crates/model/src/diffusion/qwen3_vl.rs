@@ -1,6 +1,3 @@
-//! Qwen3-VL multimodal encoder configuration shared by `Qwen-Image-2.1` (8B,
-//! 36 layers) and `MiniMax-H3` (32B, 50 truncated layers).
-
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -94,7 +91,6 @@ fn default_vision_end_id() -> u32 {
 }
 
 impl Qwen3VlTextConfig {
-    /// Parses a standalone flat `Qwen3ForCausalLM` `config.json` (used by FLUX.2-klein).
     pub fn from_json(value: &Value) -> Result<Self> {
         serde_json::from_value(value.clone())
             .map_err(|e| ModelError::InvalidConfig(format!("Qwen3VlTextConfig: {e}")))

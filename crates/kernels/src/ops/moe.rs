@@ -1,5 +1,3 @@
-//! MoE routing and weighted accumulation kernel launchers.
-
 use std::ffi::c_void;
 
 use ion_hal::{DevicePtr, LaunchConfig, Stream};
@@ -14,8 +12,6 @@ pub struct MoeRouteArgs {
     pub tokens: u32,
     pub num_experts: u32,
     pub topk: u32,
-    /// Relative top-1 probability threshold below which tail slots `>= min_experts` are dropped.
-    /// `0.0` runs exact stock top-k routing.
     pub threshold: f32,
     pub min_experts: u32,
 }
@@ -154,8 +150,6 @@ impl KernelOps {
         }
     }
 
-    /// # Safety
-    /// All device pointers in `args` must remain live and properly sized until `stream` finishes.
     pub unsafe fn moe_route_topk(&self, stream: &Stream, args: MoeRouteArgs) -> Result<()> {
         let warp_route = args.num_experts <= 256;
         let use_thresh = warp_route && args.threshold > 0.0;
@@ -208,8 +202,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// # Safety
-    /// `accum` and `expert_out` must remain live and sized for `hidden` elements until `stream` finishes.
     pub unsafe fn moe_accum_weighted(
         &self,
         stream: &Stream,
@@ -236,8 +228,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// # Safety
-    /// All device pointers in `args` must remain live and properly sized until `stream` finishes.
     pub unsafe fn moe_finish(&self, stream: &Stream, args: MoeFinishArgs) -> Result<()> {
         let func = self.moe.function(c"ion_moe_finish")?;
         let (mut accum_p, mut shared_p, mut gate_p, mut out_p) = (
@@ -266,11 +256,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Device-side fused MoE gate_up GEMV + SwiGLU (M2).
-    ///
-    /// # Safety
-    /// All device pointers (and every pointer in `expert_gate_up_ptrs`) must remain
-    /// live and properly sized until `stream` finishes.
     pub unsafe fn moe_grouped_gate_up_swiglu_bf16(
         &self,
         stream: &Stream,
@@ -304,11 +289,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Device-side fused MoE down GEMV + weighted sum + optional shared expert (M2).
-    ///
-    /// # Safety
-    /// All device pointers (and every pointer in `expert_down_ptrs`) must remain
-    /// live and properly sized until `stream` finishes.
     pub unsafe fn moe_grouped_down_accum_bf16(
         &self,
         stream: &Stream,
@@ -354,10 +334,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Quantized device-side MoE Stage 1 (M3): BF16/FP8/NVFP4/AWQ gate_up + SwiGLU.
-    ///
-    /// # Safety
-    /// All device pointers and pointer tables must remain live until `stream` finishes.
     pub unsafe fn moe_grouped_gate_up_swiglu_quant(
         &self,
         stream: &Stream,
@@ -423,10 +399,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Quantized device-side MoE Stage 2 (M3): BF16/FP8/NVFP4/AWQ down GEMV + weighted sum.
-    ///
-    /// # Safety
-    /// All device pointers and pointer tables must remain live until `stream` finishes.
     pub unsafe fn moe_grouped_down_accum_quant(
         &self,
         stream: &Stream,
@@ -516,16 +488,29 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Groups routed `(tok, k_slot)` items by expert ID into `<= 8`-token tiles on GPU.
-    ///
-    /// # Safety
-    /// All device buffers in `args` must remain live and sized for `total_items` / `max_tiles`.
     pub unsafe fn moe_build_expert_tiles(
         &self,
         stream: &Stream,
         args: MoeBuildTilesArgs,
     ) -> Result<()> {
-        let func = self.moe.function(c"ion_moe_build_expert_tiles")?;
+        unsafe { self.launch_build_expert_tiles(stream, c"ion_moe_build_expert_tiles", args) }
+    }
+
+    pub unsafe fn moe_build_expert_tiles_m16(
+        &self,
+        stream: &Stream,
+        args: MoeBuildTilesArgs,
+    ) -> Result<()> {
+        unsafe { self.launch_build_expert_tiles(stream, c"ion_moe_build_expert_tiles_m16", args) }
+    }
+
+    unsafe fn launch_build_expert_tiles(
+        &self,
+        stream: &Stream,
+        name: &std::ffi::CStr,
+        args: MoeBuildTilesArgs,
+    ) -> Result<()> {
+        let func = self.moe.function(name)?;
         let (mut ids, mut routes, mut exps, mut starts, mut lens, mut count, mut exp_counts) = (
             args.topk_ids.0,
             args.sorted_routes.0,
@@ -556,10 +541,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Grouped-token MoE Stage 1: gate_up + SwiGLU sharing each expert weight row across `<= 8` tokens.
-    ///
-    /// # Safety
-    /// All device pointers and pointer tables must remain live until `stream` finishes.
     pub unsafe fn moe_tiled_gate_up_swiglu_quant(
         &self,
         stream: &Stream,
@@ -628,10 +609,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Grouped-token MoE Stage 2: down GEMV + weighted atomicAdd into FP32 `accum`.
-    ///
-    /// # Safety
-    /// All device pointers and pointer tables must remain live until `stream` finishes.
     pub unsafe fn moe_tiled_down_accum_quant(
         &self,
         stream: &Stream,
@@ -701,12 +678,6 @@ impl KernelOps {
 }
 
 impl KernelOps {
-    /// Native NVFP4 gate/up for short Qwen4 verification blocks. Other shapes
-    /// use the ordinary grouped projection.
-    ///
-    /// # Safety
-    /// Same device-pointer contracts as `moe_grouped_gate_up_swiglu_quant`.
-    /// Each token's selected expert IDs must be distinct, as produced by the router.
     pub unsafe fn moe_verify_nvfp4_gate_up(
         &self,
         stream: &Stream,
@@ -738,13 +709,6 @@ impl KernelOps {
         }
     }
 
-    /// Native NVFP4 down projection with deterministic per-token weighted sum.
-    ///
-    /// # Safety
-    /// Same device-pointer contracts as `moe_grouped_down_accum_quant`.
-    /// Each token's selected expert IDs must be distinct, as produced by the router.
-    /// `down_rows` must cover an additional disjoint, writable
-    /// `[tokens,topk,hidden]` BF16 region until the stream completes.
     pub unsafe fn moe_verify_nvfp4_down(
         &self,
         stream: &Stream,
@@ -832,7 +796,6 @@ impl KernelOps {
             (&raw const route_count).cast_mut().cast(),
             (&raw const topk).cast_mut().cast(),
         ];
-        // Gate/up shares both projections and uses more registers per warp.
         let warps = if out_dim == 512 { 4 } else { 8 };
         let cfg = LaunchConfig {
             grid: [out_dim / warps, route_count, 1],
@@ -853,13 +816,6 @@ fn verify_nvfp4_shape(format: u32, tokens: u32, topk: u32, hidden: u32, inter: u
 }
 
 impl KernelOps {
-    /// Routes a short IQ gate/up block through either exact BF16 activation
-    /// arithmetic or symmetric per-32 Q8 activation quantization.
-    ///
-    /// # Safety
-    /// Same device-pointer contract as grouped gate/up. Each token's routes
-    /// must select distinct experts. For Q8, workspace holds 36 bytes per
-    /// 32 elements of the input, disjoint from all inputs and outputs.
     pub unsafe fn moe_iq_gate_up(
         &self,
         stream: &Stream,
@@ -912,12 +868,6 @@ impl KernelOps {
         }
     }
 
-    /// Native IQ down projection followed by rank-ordered accumulation.
-    ///
-    /// # Safety
-    /// Same device-pointer/route contracts as grouped down. Workspace must
-    /// contain a disjoint BF16 [tokens,topk,hidden] matrix, followed in Q8
-    /// mode by 36 bytes per 32 elements of [tokens,topk,inter].
     pub unsafe fn moe_iq_down(
         &self,
         stream: &Stream,
@@ -1027,7 +977,6 @@ impl KernelOps {
 }
 
 fn gate_up_format_tag(gate: u32, up: Option<u32>) -> u32 {
-    // Only split GGML pairs use the high byte. Existing projection tags stay intact.
     gate | (up.unwrap_or(0) << 8)
 }
 

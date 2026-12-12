@@ -1,13 +1,6 @@
-# /// script
-# requires-python = ">=3.11"
-# dependencies = ["numpy>=1.26"]
-# ///
-"""Build a separate Ion NVFP4 checkpoint with a weight-only FP4 vocabulary head.
-
-Usage: uv run scripts/quantize_lm_head.py SOURCE NEW_DIRECTORY
-"""
 
 import argparse
+import sys
 import json
 import os
 import shutil
@@ -17,29 +10,24 @@ from pathlib import Path
 
 import numpy as np
 
-
 FP4 = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 6], dtype=np.float32)
 FP4_MID = (FP4[1:] + FP4[:-1]) / 2
-# Positive E4M3FN bit patterns 0x00..0x7e, including subnormals.
 E4M3 = np.array([
     (i / 512 if i < 8 else (1 + (i % 8) / 8) * 2 ** ((i // 8) - 7))
     for i in range(127)
 ], dtype=np.float32)
 E4M3_MID = (E4M3[1:] + E4M3[:-1]) / 2
 
-
 def header(path):
     with path.open("rb") as src:
         length, = struct.unpack("<Q", src.read(8))
         return json.loads(src.read(length)), 8 + length
-
 
 def write_header(out, tensors):
     raw = json.dumps(tensors, separators=(",", ":")).encode()
     raw += b" " * (-len(raw) % 8)
     out.write(struct.pack("<Q", len(raw)))
     out.write(raw)
-
 
 def write_without_head(source, dest, name):
     tensors, data = header(source)
@@ -60,10 +48,8 @@ def write_without_head(source, dest, name):
         src.seek(data + end)
         shutil.copyfileobj(src, out, 8 << 20)
 
-
 def encode_nvfp4_blocks(blocks, global_scale, tensor_scale):
     mag = np.abs(blocks)
-    # Choose the representable scale of each block by weight reconstruction MSE.
     base = (mag.max(axis=1) / 6) * global_scale
     best_loss = np.full(len(base), np.inf, np.float32)
     best_scale = np.zeros(len(base), np.uint8)
@@ -81,7 +67,6 @@ def encode_nvfp4_blocks(blocks, global_scale, tensor_scale):
     best_code |= (blocks < 0).astype(np.uint8) << 3
     packed = best_code[:, ::2] | (best_code[:, 1::2] << 4)
     return packed, best_scale
-
 
 def quantize(source, name, output, prefix):
     tensors, data = header(source)
@@ -122,7 +107,6 @@ def quantize(source, name, output, prefix):
             out.seek(data + 4 + rows * (cols // 16) + i * (cols // 2))
             out.write(packed.tobytes())
     return [f"{prefix}.{suffix}" for suffix in arrays]
-
 
 def convert(source, destination):
     if destination.exists() or source in destination.parents:
@@ -165,7 +149,6 @@ def convert(source, destination):
         if head:
             del mapping[head]
         mapping.update(dict.fromkeys(new_names, packed_shard))
-        # Tied source checkpoints keep their original BF16 input embeddings.
         config["tie_word_embeddings"] = False
         if "text_config" in config:
             config["text_config"]["tie_word_embeddings"] = False
@@ -182,9 +165,14 @@ def convert(source, destination):
         stage.rename(destination)
     print(destination)
 
-
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=(
+            'Build a separate Ion NVFP4 checkpoint with a weight-only FP4 vocabulary head.\n'
+            '\n'
+            'Usage: uv run scripts/quantize_lm_head.py SOURCE NEW_DIRECTORY\n'
+        ) if sys.flags.optimize < 2 else None,
+    )
     parser.add_argument("source", type=Path)
     parser.add_argument("destination", type=Path)
     args = parser.parse_args()

@@ -1,8 +1,3 @@
-//! Speculative decoding behind [`DecodeStrategy`] (M5): drafts candidate tokens
-//! from [`DraftSource`] (native MTP head, prompt n-gram lookup, or a small draft
-//! model), verifies them in one batched target pass, and rolls back rejected
-//! Gated DeltaNet recurrent states on GPU via `ion_gdn_rollback`.
-
 mod sam;
 mod sources;
 mod tree;
@@ -18,7 +13,7 @@ pub use tree::{AcceptancePolicy, DraftTree};
 
 use std::collections::HashMap;
 
-use crate::cache::{KvBlockId, PrefixHit, StateSnapshotId};
+use crate::cache::{KvBlockId, PrefixHit, PrefixSnapshotStorage, StateSnapshotId};
 use crate::decode::{DecodeStrategy, StepOutput};
 use crate::error::{EngineError, Result};
 use crate::plan::ExecutionPlan;
@@ -27,7 +22,6 @@ use crate::runtime::{
 };
 use crate::scheduler::{GenerationRequest, SamplingParams, ScheduledBatch, SequenceId};
 
-/// Speculative decoding telemetry reported by `ion bench` and `DecodeStrategy`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SpeculativeStats {
     pub steps: u64,
@@ -36,15 +30,17 @@ pub struct SpeculativeStats {
     pub emitted_tokens: u64,
 }
 
-/// A draft source can return linear tokens, sparse conditional distributions, or a dynamic tree.
 pub enum DraftBlock {
     Tokens(Vec<DraftToken>),
     Sparse(Vec<SparseProposal>),
     Tree(DraftTree),
+    FusedDflashTree {
+        sam_tokens: Vec<u32>,
+        tree_temp: f32,
+    },
 }
 
 impl SpeculativeStats {
-    /// Mean accepted draft tokens per verification step (excluding the guaranteed bonus/correction token).
     pub fn mean_accepted_per_step(&self) -> f64 {
         if self.steps == 0 {
             0.0
@@ -53,7 +49,6 @@ impl SpeculativeStats {
         }
     }
 
-    /// Mean total tokens emitted per verification step (`1 + mean_accepted_per_step`).
     pub fn mean_tokens_per_step(&self) -> f64 {
         if self.steps == 0 {
             0.0
@@ -62,7 +57,6 @@ impl SpeculativeStats {
         }
     }
 
-    /// Fraction of drafted tokens accepted by target verification.
     pub fn acceptance_rate(&self) -> f64 {
         if self.drafted_tokens == 0 {
             0.0
@@ -82,8 +76,6 @@ struct ActiveSequence {
     draw_counter: u64,
 }
 
-/// Speculative decode strategy plugging cleanly into [`crate::decode::strategy_for`]
-/// whenever `plan.speculation_depth > 0`.
 pub struct SpeculativeMtpDecode {
     depth: usize,
     runtime: Qwen4Runtime,
@@ -163,6 +155,14 @@ impl DecodeStrategy for SpeculativeMtpDecode {
         self.runtime.save_prefix_snapshot(id, snapshot)
     }
 
+    fn prefix_snapshot_storage(&mut self) -> Option<&mut dyn PrefixSnapshotStorage> {
+        if self.runtime.has_dflash() {
+            self.runtime.prefix_snapshot_storage()
+        } else {
+            None
+        }
+    }
+
     fn set_sequence_kv_blocks(&mut self, id: SequenceId, blocks: &[KvBlockId]) -> Result<()> {
         self.runtime.set_sequence_kv_blocks(id, blocks)
     }
@@ -220,15 +220,16 @@ impl DecodeStrategy for SpeculativeMtpDecode {
                 let next = self
                     .runtime
                     .prefill_and_sample_seq(chunk.id, slice, &seq.sampling)?;
-                self.draft_source.on_prefill(chunk.id, slice)?;
                 seq.prefilled = end;
                 seq.last_token = Some(next);
                 seq.generated += 1;
                 tokens.push((chunk.id, vec![next]));
             } else {
-                self.runtime.forward_tokens_seq(chunk.id, slice)?;
-                self.draft_source.on_prefill(chunk.id, slice)?;
+                self.runtime.forward_prefill_state_seq(chunk.id, slice)?;
                 seq.prefilled = end;
+            }
+            if !seq.sampling.requires_native_decode() {
+                self.draft_source.on_prefill(chunk.id, slice)?;
             }
         }
 
@@ -236,7 +237,6 @@ impl DecodeStrategy for SpeculativeMtpDecode {
             return Ok(StepOutput { tokens });
         }
 
-        // Concurrent multi-sequence decode batches are already compute-rich; use batched decode.
         if batch.decode.len() > 1 {
             let mut decode_reqs = Vec::with_capacity(batch.decode.len());
             for &id in &batch.decode {
@@ -258,7 +258,6 @@ impl DecodeStrategy for SpeculativeMtpDecode {
             return Ok(StepOutput { tokens });
         }
 
-        // Single-sequence speculative decode step: draft -> batched verify -> exact accept/rollback.
         let id = batch.decode[0];
         let (last_token, sampling, draft_cap) = {
             let seq = self
@@ -270,10 +269,13 @@ impl DecodeStrategy for SpeculativeMtpDecode {
             let hist_len = self.runtime.token_history(id).map_or(0, <[u32]>::len);
             let max_ctx = self.runtime.max_context();
             let remaining_ctx = max_ctx.saturating_sub(hist_len + 1);
-            let cap = self
-                .depth
-                .min(remaining_gen.saturating_sub(1))
-                .min(remaining_ctx);
+            let cap = if seq.sampling.requires_native_decode() {
+                0
+            } else {
+                self.depth
+                    .min(remaining_gen.saturating_sub(1))
+                    .min(remaining_ctx)
+            };
             (prev, seq.sampling.clone(), cap)
         };
 
@@ -288,6 +290,28 @@ impl DecodeStrategy for SpeculativeMtpDecode {
         } else {
             DraftBlock::Tokens(Vec::new())
         };
+
+        if let DraftBlock::FusedDflashTree {
+            sam_tokens,
+            tree_temp,
+        } = drafts
+        {
+            let (max_depth, committed_tokens, emitted) = self
+                .runtime
+                .draft_and_verify_dflash_tree(id, last_token, &sam_tokens, tree_temp, &sampling)?;
+            let accepted = committed_tokens.len().saturating_sub(1);
+            self.draft_source.on_commit(id, &committed_tokens)?;
+            if let Some(seq) = self.sequences.get_mut(&id) {
+                seq.last_token = emitted.last().copied();
+                seq.generated += emitted.len() as u32;
+            }
+            self.stats.steps += 1;
+            self.stats.drafted_tokens += max_depth as u64;
+            self.stats.accepted_tokens += accepted as u64;
+            self.stats.emitted_tokens += emitted.len() as u64;
+            tokens.push((id, emitted));
+            return Ok(StepOutput { tokens });
+        }
 
         if let DraftBlock::Tree(tree) = drafts {
             let max_depth = tree.depths.iter().copied().max().unwrap_or(0) as usize;
@@ -310,11 +334,12 @@ impl DecodeStrategy for SpeculativeMtpDecode {
         match &drafts {
             DraftBlock::Tokens(rows) => verify_tokens.extend(rows.iter().map(|d| d.token)),
             DraftBlock::Sparse(rows) => verify_tokens.extend(rows.iter().map(|d| d.token)),
-            DraftBlock::Tree(_) => unreachable!("handled above"),
+            DraftBlock::Tree(_) | DraftBlock::FusedDflashTree { .. } => {
+                unreachable!("handled above")
+            }
         }
         let m = verify_tokens.len() - 1;
         if m == 0 {
-            // No drafts available or only 1 token left: run a single standard decode step.
             let res = self.runtime.decode_batch(&[(id, last_token, sampling)])?;
             if let Some(&(_, next)) = res.first() {
                 if let Some(seq) = self.sequences.get_mut(&id) {
@@ -330,7 +355,13 @@ impl DecodeStrategy for SpeculativeMtpDecode {
 
         let greedy = sampling.temperature <= 0.0 || sampling.top_k == 1;
         let (accepted, emitted) = match drafts {
-            DraftBlock::Tree(_) => unreachable!("handled above"),
+            DraftBlock::Tree(_) | DraftBlock::FusedDflashTree { .. } => {
+                unreachable!("handled above")
+            }
+            _ if sampling.has_logit_adjustments() => {
+                self.runtime
+                    .verify_point_proposals(id, &verify_tokens, &sampling)?
+            }
             DraftBlock::Sparse(rows) => self
                 .runtime
                 .verify_sparse_proposals(id, last_token, &rows, &sampling)?,
@@ -430,8 +461,6 @@ impl DecodeStrategy for SpeculativeMtpDecode {
     }
 }
 
-/// Lossless greedy speculative verification: 100% token-identical to standard
-/// greedy autoregressive decode.
 fn verify_greedy(drafts: &[DraftToken], target_argmax: &[u32]) -> (usize, Vec<u32>) {
     let m = drafts.len();
     let mut accepted = 0usize;
@@ -452,14 +481,8 @@ fn verify_greedy(drafts: &[DraftToken], target_argmax: &[u32]) -> (usize, Vec<u3
     (accepted, emitted)
 }
 
-/// Distinct RNG domain tag so verification draws never alias MTP draft draws (F6).
 const VERIFY_RNG_DOMAIN: u64 = 0xA076_1D64_78BD_642F;
 
-/// Exact lossless stochastic rejection sampling (Leviathan et al. / Chen et al.):
-/// accepts draft `d_i` with probability `min(1, p_target(d_i) / p_draft(d_i))`
-/// and draws from the normalized residual `max(0, p_target - p_draft)` on first rejection.
-/// When `draft.probs` is `None` (deterministic one-hot proposal `q(d_i) = 1`),
-/// rejection zeroes `residual[d_i]` so the emitted distribution equals `p_target` exactly.
 fn verify_stochastic(
     drafts: &[DraftToken],
     logits_f32: &[f32],
@@ -510,8 +533,6 @@ fn verify_stochastic(
                     }
                 }
                 None => {
-                    // Deterministic one-hot proposal `q(d_i) = 1`: `max(0, p_target - q)`
-                    // zeroes `d_i` and renormalizes the remaining mass (`1 - p_target(d_i)`).
                     let mut res = p_target.clone();
                     if tok_idx < res.len() {
                         res[tok_idx] = 0.0;

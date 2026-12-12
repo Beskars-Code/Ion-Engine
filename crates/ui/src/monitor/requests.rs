@@ -1,5 +1,3 @@
-//! The server's most recent requests, from every client, newest first.
-
 use gpui::{AnyElement, Div, IntoElement, ParentElement, Styled, div, px};
 
 use super::{ago, duration_label, reading};
@@ -63,12 +61,11 @@ fn row(request: &RequestRecord) -> Vec<AnyElement> {
     ]
 }
 
-/// The model, with the server's error under it when the request failed.
 fn model(request: &RequestRecord) -> AnyElement {
     let error = request.error.clone().map(|error| {
         ui::ellipsized(error)
             .text_size(px(11.0))
-            .text_color(theme::err_text())
+            .text_color(theme::text_secondary())
     });
     div()
         .w_full()
@@ -89,7 +86,6 @@ fn outcome_pill(outcome: RequestOutcome) -> Div {
     }
 }
 
-/// Prompt tokens for text, frame size for media.
 fn input(request: &RequestRecord) -> Option<String> {
     if let Some(tokens) = request.prompt_tokens {
         return Some(format!("{tokens} tok"));
@@ -98,7 +94,6 @@ fn input(request: &RequestRecord) -> Option<String> {
     Some(format!("{width}\u{d7}{height}"))
 }
 
-/// Generated tokens, mesh faces, video frames or image denoising steps.
 fn output(request: &RequestRecord) -> Option<String> {
     if let Some(tokens) = request.output_tokens {
         return Some(format!("{tokens} tok"));

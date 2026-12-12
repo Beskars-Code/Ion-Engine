@@ -1,6 +1,4 @@
-//! The inference engine: decides how a model runs on this machine
-//! ([`HardwarePlanner`]), how tokens are produced ([`DecodeStrategy`]), and
-//! how many requests share the GPU ([`Scheduler`], [`HybridCacheManager`]).
+#![allow(clippy::missing_safety_doc)]
 
 mod cache;
 mod decode;
@@ -13,7 +11,8 @@ mod scheduler;
 pub mod speculative;
 
 pub use cache::{
-    HybridCacheManager, KV_PAGE_TOKENS, KvBlockId, PagedHybridCache, PrefixHit, StateSnapshotId,
+    HybridCacheManager, KV_PAGE_TOKENS, KvBlockId, PagedHybridCache, PrefixHit,
+    PrefixSnapshotStorage, SnapshotKind, StateSnapshotId,
 };
 pub use decode::{
     DecodeStrategy, StandardGraphDecode, StepOutput, strategy_for, strategy_for_with_draft,
@@ -36,8 +35,8 @@ pub use runtime::{
     SpeculativeVerifyResult,
 };
 pub use scheduler::{
-    AdmittedSequence, ContinuousScheduler, GenerationRequest, PrefillChunk, SamplingParams,
-    ScheduledBatch, Scheduler, SequenceId,
+    AdmittedSequence, ContinuousScheduler, GenerationRequest, LogitOptions, PrefillChunk,
+    SamplingParams, ScheduledBatch, Scheduler, SequenceId,
 };
 pub use speculative::{
     AcceptancePolicy, DraftContext, DraftSource, DraftToken, HybridDraftSource, MtpDraftSource,

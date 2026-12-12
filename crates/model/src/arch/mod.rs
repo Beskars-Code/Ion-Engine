@@ -1,7 +1,3 @@
-//! The `Architecture` seam. The engine and server only see [`ModelConfig`] and
-//! [`WeightClass`]; supporting Qwen3, Qwen3.5, or Llama is one new module plus
-//! one [`REGISTRY`] line, with no caller edited.
-
 pub(crate) mod ggml_experts;
 mod qwen4_moe;
 pub use ggml_experts::{
@@ -17,10 +13,8 @@ use serde_json::Value;
 use crate::error::{ModelError, Result};
 use crate::state::{HybridLayerState, HybridStateLayout, PagedKvSpec, PleTable, RecurrentSpec};
 
-/// How a decoder layer mixes information across the sequence.
 #[derive(Clone, Debug, PartialEq)]
 pub enum MixerSpec {
-    /// Linear recurrence with a fixed-size state per head.
     GatedDeltaNet {
         qk_heads: u32,
         v_heads: u32,
@@ -28,7 +22,6 @@ pub enum MixerSpec {
         conv_kernel: u32,
         sigmoid_gate: bool,
     },
-    /// Attention over a learned subset of KV blocks chosen by a light indexer.
     SparseAttention {
         q_heads: u32,
         kv_heads: u32,
@@ -46,7 +39,6 @@ pub struct SparseIndexerSpec {
     pub max_blocks: u32,
 }
 
-/// The per-token feed-forward block.
 #[derive(Clone, Debug, PartialEq)]
 pub enum FfnSpec {
     Moe {
@@ -63,7 +55,6 @@ pub struct LayerSpec {
     pub ffn: FfnSpec,
 }
 
-/// Architecture-neutral description the planner and engine consume.
 #[derive(Clone, Debug)]
 pub struct ModelConfig {
     pub architecture: &'static str,
@@ -77,11 +68,9 @@ pub struct ModelConfig {
     pub eos_token_ids: Vec<u32>,
     pub layers: Vec<LayerSpec>,
     pub ple: Option<PleTable>,
-    /// Native multi-token-prediction draft depth; 0 when the model has none.
     pub mtp_depth: u32,
     pub checkpoint_format: WeightFormat,
     pub dense_fp4_residual_m8: bool,
-    /// Declared routed layout per target layer, when the checkpoint has a packing manifest.
     pub iq_experts: Option<Vec<RoutedLayerFormat>>,
 }
 
@@ -97,7 +86,6 @@ impl ModelConfig {
         Some(first.w3_residual_verify || w3.any(|format| format.w3_residual_verify))
     }
 
-    /// Per-layer cache shape, derived from the mixers.
     pub fn state_layout(&self) -> HybridStateLayout {
         let layers = self
             .layers
@@ -132,21 +120,14 @@ impl ModelConfig {
     }
 }
 
-/// Where a checkpoint tensor belongs for placement purposes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum WeightClass {
-    /// Token embedding table: one row read per token.
     Embedding,
-    /// Read every token: mixers, norms, routers, shared experts, residual gates.
     Dense,
-    /// Routed MoE experts: only the top-k per layer are read per token.
     RoutedExpert,
     LmHead,
-    /// Sparse per-layer embedding table: a few rows per token.
     Ple,
-    /// Multi-token-prediction head: read only when speculating.
     Mtp,
-    /// Present in the checkpoint but not used for text generation (vision tower).
     Unused,
 }
 
@@ -157,7 +138,6 @@ pub trait Architecture: Send + Sync {
 
 type Constructor = fn(&Value) -> Result<Box<dyn Architecture>>;
 
-/// `config.json` `architectures[0]` value to constructor.
 const REGISTRY: &[(&str, Constructor)] = &[
     ("Qwen4MoeForConditionalGeneration", Qwen4Moe::from_config),
     ("Qwen4ForConditionalGeneration", Qwen4Moe::from_config),
@@ -178,7 +158,6 @@ pub fn from_config(config: &Value) -> Result<Box<dyn Architecture>> {
     construct(config)
 }
 
-/// Weight format declared by `quantization_config`, or BF16 when absent.
 pub(crate) fn checkpoint_format(config: &Value) -> Result<WeightFormat> {
     let quant = config
         .get("quantization_config")
@@ -231,8 +210,6 @@ pub(crate) fn checkpoint_format(config: &Value) -> Result<WeightFormat> {
     }
 }
 
-/// Detects ModelOpt or compressed-tensors mixed-precision NVFP4 configs whose
-/// `config_groups` declare 4-bit float group-16 weights.
 fn has_nvfp4_config_group(quant: &Value) -> bool {
     let Some(groups) = quant.get("config_groups").and_then(Value::as_object) else {
         return false;

@@ -1,7 +1,8 @@
-//! Native HuggingFace `tokenizer.json` byte-level BPE encoder and decoder.
-
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::fs;
+use std::ops::Range;
 use std::path::Path;
 
 use fancy_regex::Regex;
@@ -73,14 +74,36 @@ enum PreTokenizerStep {
 }
 
 pub(crate) struct BpeModel {
-    vocab: HashMap<String, u32>,
     id_to_piece: Vec<Option<String>>,
-    merges: HashMap<(String, String), usize>,
-    special_tokens: Vec<(String, u32)>,
+    merges: HashMap<(usize, usize), Merge>,
+    special_tokens: [Vec<(String, u32)>; 256],
+    pub(super) max_special_token_bytes: usize,
     special_ids: Vec<bool>,
     pre_tokenizers: Vec<PreTokenizerStep>,
-    byte_to_char: [char; 256],
+    byte_symbols: [usize; 256],
+    symbol_tokens: Vec<Option<u32>>,
     char_to_byte: HashMap<char, u8>,
+}
+
+#[derive(Clone, Copy)]
+struct Merge {
+    rank: usize,
+    symbol: usize,
+}
+
+struct Symbol {
+    id: usize,
+    previous: usize,
+    next: usize,
+}
+
+const NO_SYMBOL: usize = usize::MAX;
+
+#[derive(Default)]
+struct BpeScratch {
+    symbols: Vec<Symbol>,
+    candidates: BinaryHeap<Reverse<(usize, usize, usize)>>,
+    changed: Vec<usize>,
 }
 
 impl BpeModel {
@@ -103,15 +126,22 @@ impl BpeModel {
 
         let pre_tokenizers = parse_pre_tokenizer(raw.pre_tokenizer.as_ref())?;
         let mut vocab = raw.model.vocab;
-        let mut special_tokens = Vec::new();
+        let mut special_tokens: [Vec<(String, u32)>; 256] = std::array::from_fn(|_| Vec::new());
         for added in raw.added_tokens {
             vocab.entry(added.content.clone()).or_insert(added.id);
             if added.special {
-                special_tokens.push((added.content, added.id));
+                let first = added.content.as_bytes().first().copied().unwrap_or(0);
+                special_tokens[first as usize].push((added.content, added.id));
             }
         }
-        // Longest special token first prevents prefix collisions when splitting.
-        special_tokens.sort_by_key(|entry| std::cmp::Reverse(entry.0.len()));
+        for bucket in &mut special_tokens {
+            bucket.sort_by_key(|entry| Reverse(entry.0.len()));
+        }
+        let max_special_token_bytes = special_tokens
+            .iter()
+            .filter_map(|bucket| bucket.first().map(|(text, _)| text.len()))
+            .max()
+            .unwrap_or(0);
 
         let max_id = vocab.values().copied().max().unwrap_or(0) as usize;
         let mut id_to_piece = vec![None; max_id + 1];
@@ -119,29 +149,37 @@ impl BpeModel {
             id_to_piece[id as usize] = Some(piece.clone());
         }
         let mut special_ids = vec![false; max_id + 1];
-        for (_, id) in &special_tokens {
+        for (_, id) in special_tokens.iter().flatten() {
             if let Some(slot) = special_ids.get_mut(*id as usize) {
                 *slot = true;
             }
         }
 
-        let merges = parse_merges(raw.model.merges)?;
         let (byte_to_char, char_to_byte) = build_byte_unicode_tables();
+        let mut symbols = HashMap::new();
+        let byte_symbols = byte_to_char.map(|ch| intern_symbol(&mut symbols, &ch.to_string()));
+        let merges = parse_merges(raw.model.merges, &mut symbols)?;
+        let mut symbol_tokens = vec![None; symbols.len()];
+        for (piece, symbol) in symbols {
+            symbol_tokens[symbol] = vocab.get(&piece).copied();
+        }
 
         Ok(Self {
-            vocab,
             id_to_piece,
             merges,
             special_tokens,
+            max_special_token_bytes,
             special_ids,
             pre_tokenizers,
-            byte_to_char,
+            byte_symbols,
+            symbol_tokens,
             char_to_byte,
         })
     }
 
     pub(crate) fn special_token_id(&self, token: &str) -> Option<u32> {
-        self.special_tokens
+        let first = token.as_bytes().first().copied().unwrap_or(0);
+        self.special_tokens[first as usize]
             .iter()
             .find(|(text, _)| text == token)
             .map(|(_, id)| *id)
@@ -149,19 +187,38 @@ impl BpeModel {
 
     pub(crate) fn encode(&self, text: &str) -> Vec<u32> {
         let mut ids = Vec::new();
-        let mut cursor = 0;
-        while cursor < text.len() {
-            if let Some((tok_len, tok_id)) = self.match_special(&text[cursor..]) {
-                ids.push(tok_id);
-                cursor += tok_len;
-                continue;
-            }
-            let next_special = self.find_next_special(&text[cursor..]);
-            let plain = &text[cursor..cursor + next_special];
-            self.encode_plain(plain, &mut ids);
-            cursor += next_special;
-        }
+        self.encode_from(text, 0, &[], &mut ids, |_, _| {});
         ids
+    }
+
+    pub(super) fn encode_from(
+        &self,
+        text: &str,
+        start: usize,
+        data: &[Range<usize>],
+        ids: &mut Vec<u32>,
+        mut boundary: impl FnMut(usize, usize),
+    ) {
+        let mut scratch = BpeScratch::default();
+        let mut scan = start;
+        let mut plain_start = start;
+        let end = text.len()..text.len();
+        let range_index = data.partition_point(|range| range.end <= start);
+        for range in data[range_index..].iter().chain(std::iter::once(&end)) {
+            let limit = range.start.max(scan);
+            while let Some((offset, len, id)) =
+                self.find_next_special(&text.as_bytes()[scan..limit])
+            {
+                let offset = scan + offset;
+                self.encode_plain(&text[plain_start..offset], &mut scratch, ids);
+                ids.push(id);
+                plain_start = offset + len;
+                scan = plain_start;
+                boundary(plain_start, ids.len());
+            }
+            scan = range.end;
+        }
+        self.encode_plain(&text[plain_start..], &mut scratch, ids);
     }
 
     pub(crate) fn decode(&self, tokens: &[u32], skip_special: bool) -> String {
@@ -205,93 +262,130 @@ impl BpeModel {
         }
     }
 
-    fn match_special(&self, slice: &str) -> Option<(usize, u32)> {
-        self.special_tokens
-            .iter()
-            .find(|(text, _)| slice.starts_with(text.as_str()))
-            .map(|(text, id)| (text.len(), *id))
+    fn find_next_special(&self, bytes: &[u8]) -> Option<(usize, usize, u32)> {
+        bytes.iter().enumerate().find_map(|(offset, &first)| {
+            self.special_tokens[first as usize]
+                .iter()
+                .find(|(text, _)| !text.is_empty() && bytes[offset..].starts_with(text.as_bytes()))
+                .map(|(text, id)| (offset, text.len(), *id))
+        })
     }
 
-    fn find_next_special(&self, slice: &str) -> usize {
-        self.special_tokens
-            .iter()
-            .filter_map(|(text, _)| slice.find(text.as_str()))
-            .min()
-            .unwrap_or(slice.len())
-    }
-
-    fn encode_plain(&self, plain: &str, ids: &mut Vec<u32>) {
+    fn encode_plain(&self, plain: &str, scratch: &mut BpeScratch, ids: &mut Vec<u32>) {
         if plain.is_empty() {
             return;
         }
-        let mut chunks: Vec<String> = vec![plain.to_owned()];
+        let mut chunks = vec![Cow::Borrowed(plain)];
         for step in &self.pre_tokenizers {
             chunks = apply_pretokenizer_step(chunks, step);
         }
         if chunks.len() < 64 {
             for chunk in &chunks {
-                self.encode_chunk(chunk, ids);
+                self.encode_chunk(chunk, scratch, ids);
             }
             return;
         }
 
-        // Borrow chunk text and reuse IDs already in the output. Keep the cache
-        // local to this span and bound both its entries and the keys we hash.
         const CACHE_ENTRIES: usize = 8_192;
         const CACHE_KEY_BYTES: usize = 64;
         let mut cached = HashMap::<&str, std::ops::Range<usize>>::new();
         for chunk in &chunks {
             if chunk.len() > CACHE_KEY_BYTES {
-                self.encode_chunk(chunk, ids);
+                self.encode_chunk(chunk, scratch, ids);
                 continue;
             }
-            if let Some(range) = cached.get(chunk.as_str()) {
+            if let Some(range) = cached.get(chunk.as_ref()) {
                 ids.extend_from_within(range.clone());
                 continue;
             }
             let start = ids.len();
-            self.encode_chunk(chunk, ids);
+            self.encode_chunk(chunk, scratch, ids);
             if cached.len() < CACHE_ENTRIES {
                 cached.insert(chunk, start..ids.len());
             }
         }
     }
 
-    fn encode_chunk(&self, chunk: &str, ids: &mut Vec<u32>) {
-        let mut symbols: Vec<String> = chunk
-            .as_bytes()
-            .iter()
-            .map(|&b| self.byte_to_char[b as usize].to_string())
-            .collect();
-        self.apply_bpe(&mut symbols);
-        for sym in symbols {
-            if let Some(&id) = self.vocab.get(&sym) {
-                ids.push(id);
+    fn encode_chunk(&self, chunk: &str, scratch: &mut BpeScratch, ids: &mut Vec<u32>) {
+        scratch.symbols.clear();
+        scratch
+            .symbols
+            .extend(chunk.bytes().enumerate().map(|(index, byte)| Symbol {
+                id: self.byte_symbols[byte as usize],
+                previous: index.checked_sub(1).unwrap_or(NO_SYMBOL),
+                next: index + 1,
+            }));
+        for left in 0..scratch.symbols.len().saturating_sub(1) {
+            scratch.queue_merge(&self.merges, left);
+        }
+        scratch.apply_merges(&self.merges);
+        let mut index = 0;
+        while let Some(symbol) = scratch.symbols.get(index) {
+            if let Some(id) = self.symbol_tokens[symbol.id] {
+                if self.special_ids[id as usize] {
+                    let end = symbol.next.min(chunk.len());
+                    ids.extend(chunk.as_bytes()[index..end].iter().filter_map(|&byte| {
+                        self.symbol_tokens[self.byte_symbols[byte as usize]]
+                            .filter(|&id| !self.special_ids[id as usize])
+                    }));
+                } else {
+                    ids.push(id);
+                }
+            }
+            index = symbol.next;
+        }
+    }
+}
+
+impl BpeScratch {
+    fn queue_merge(&mut self, merges: &HashMap<(usize, usize), Merge>, left: usize) {
+        if let Some(symbol) = self.symbols.get(left)
+            && let Some(right) = self.symbols.get(symbol.next)
+            && let Some(merge) = merges.get(&(symbol.id, right.id))
+        {
+            self.candidates
+                .push(Reverse((merge.rank, left, symbol.next)));
+        }
+    }
+
+    fn apply_merges(&mut self, merges: &HashMap<(usize, usize), Merge>) {
+        while let Some(&Reverse((rank, _, _))) = self.candidates.peek() {
+            while let Some(&Reverse((next_rank, left, right))) = self.candidates.peek() {
+                if next_rank != rank {
+                    break;
+                }
+                self.candidates.pop();
+                self.merge_candidate(merges, rank, left, right);
+            }
+            while let Some(left) = self.changed.pop() {
+                self.queue_merge(merges, left);
             }
         }
     }
 
-    fn apply_bpe(&self, symbols: &mut Vec<String>) {
-        while symbols.len() >= 2 {
-            let Some((left, right)) = self.best_merge_pair(symbols) else {
-                break;
-            };
-            merge_pair_in_place(symbols, &left, &right);
+    fn merge_candidate(
+        &mut self,
+        merges: &HashMap<(usize, usize), Merge>,
+        rank: usize,
+        left: usize,
+        right: usize,
+    ) {
+        if self.symbols[left].next != right {
+            return;
         }
-    }
-
-    fn best_merge_pair(&self, symbols: &[String]) -> Option<(String, String)> {
-        let mut best: Option<(usize, &str, &str)> = None;
-        for pair in symbols.windows(2) {
-            let key = (pair[0].clone(), pair[1].clone());
-            let Some(&rank) = self.merges.get(&key) else {
-                continue;
-            };
-            if best.is_none_or(|(best_rank, _, _)| rank < best_rank) {
-                best = Some((rank, &pair[0], &pair[1]));
-            }
+        let pair = (self.symbols[left].id, self.symbols[right].id);
+        let Some(merge) = merges.get(&pair).filter(|merge| merge.rank == rank) else {
+            return;
+        };
+        let previous = self.symbols[left].previous;
+        let next = self.symbols[right].next;
+        self.symbols[left].id = merge.symbol;
+        self.symbols[left].next = next;
+        self.symbols[right].next = NO_SYMBOL;
+        if let Some(symbol) = self.symbols.get_mut(next) {
+            symbol.previous = left;
         }
-        best.map(|(_, l, r)| (l.to_owned(), r.to_owned()))
+        self.changed.extend([previous, left]);
     }
 }
 
@@ -393,8 +487,12 @@ fn collect_pretokenizer_steps(val: &Value, out: &mut Vec<PreTokenizerStep>) -> R
     Ok(())
 }
 
-fn apply_pretokenizer_step(chunks: Vec<String>, step: &PreTokenizerStep) -> Vec<String> {
+fn apply_pretokenizer_step<'a>(
+    chunks: Vec<Cow<'a, str>>,
+    step: &PreTokenizerStep,
+) -> Vec<Cow<'a, str>> {
     let mut out = Vec::with_capacity(chunks.len());
+    let mut spans = Vec::new();
     match step {
         PreTokenizerStep::SplitRegex {
             regex,
@@ -402,13 +500,20 @@ fn apply_pretokenizer_step(chunks: Vec<String>, step: &PreTokenizerStep) -> Vec<
             invert,
         } => {
             for chunk in chunks {
-                let mut matches = Vec::new();
-                for m in regex.find_iter(&chunk).flatten() {
-                    if m.start() < m.end() {
-                        matches.push((m.start(), m.end()));
-                    }
-                }
-                emit_split_segments(&chunk, &matches, *behavior, *invert, &mut out);
+                let matches = regex
+                    .find_iter(&chunk)
+                    .flatten()
+                    .filter(|m| m.start() < m.end())
+                    .map(|m| (m.start(), m.end()));
+                emit_split_segments(
+                    chunk.len(),
+                    matches,
+                    *behavior,
+                    *invert,
+                    &mut spans,
+                    &mut out,
+                    |start, end| slice_chunk(&chunk, start, end),
+                );
             }
         }
         PreTokenizerStep::SplitLiteral {
@@ -420,11 +525,18 @@ fn apply_pretokenizer_step(chunks: Vec<String>, step: &PreTokenizerStep) -> Vec<
                 return chunks;
             }
             for chunk in chunks {
-                let matches: Vec<(usize, usize)> = chunk
+                let matches = chunk
                     .match_indices(literal.as_str())
-                    .map(|(s, m)| (s, s + m.len()))
-                    .collect();
-                emit_split_segments(&chunk, &matches, *behavior, *invert, &mut out);
+                    .map(|(s, m)| (s, s + m.len()));
+                emit_split_segments(
+                    chunk.len(),
+                    matches,
+                    *behavior,
+                    *invert,
+                    &mut spans,
+                    &mut out,
+                    |start, end| slice_chunk(&chunk, start, end),
+                );
             }
         }
         PreTokenizerStep::ByteLevel {
@@ -436,14 +548,14 @@ fn apply_pretokenizer_step(chunks: Vec<String>, step: &PreTokenizerStep) -> Vec<
                     continue;
                 }
                 let adjusted = if *add_prefix_space && !chunk.starts_with(' ') {
-                    format!(" {chunk}")
+                    Cow::Owned(format!(" {chunk}"))
                 } else {
                     chunk
                 };
                 if let Some(re) = regex {
                     for m in re.find_iter(&adjusted).flatten() {
                         if m.start() < m.end() {
-                            out.push(adjusted[m.start()..m.end()].to_owned());
+                            out.push(slice_chunk(&adjusted, m.start(), m.end()));
                         }
                     }
                 } else if !adjusted.is_empty() {
@@ -455,18 +567,25 @@ fn apply_pretokenizer_step(chunks: Vec<String>, step: &PreTokenizerStep) -> Vec<
     out
 }
 
-/// Applies HuggingFace `tokenizers::SplitDelimiterBehavior` over matched spans `(start, end)`.
-fn emit_split_segments(
-    text: &str,
-    matches: &[(usize, usize)],
+fn slice_chunk<'a>(text: &Cow<'a, str>, start: usize, end: usize) -> Cow<'a, str> {
+    match text {
+        Cow::Borrowed(text) => Cow::Borrowed(&text[start..end]),
+        Cow::Owned(text) => Cow::Owned(text[start..end].to_owned()),
+    }
+}
+
+fn emit_split_segments<'a>(
+    len: usize,
+    matches: impl Iterator<Item = (usize, usize)>,
     behavior: SplitBehavior,
     invert: bool,
-    out: &mut Vec<String>,
+    spans: &mut Vec<(usize, usize, bool)>,
+    out: &mut Vec<Cow<'a, str>>,
+    slice: impl Fn(usize, usize) -> Cow<'a, str>,
 ) {
-    // Build tagged spans: `(start, end, is_match)` covering `0..text.len()`.
-    let mut spans: Vec<(usize, usize, bool)> = Vec::with_capacity(matches.len() * 2 + 1);
+    spans.clear();
     let mut cursor = 0usize;
-    for &(s, e) in matches {
+    for (s, e) in matches {
         if s > cursor {
             spans.push((cursor, s, invert));
         }
@@ -475,124 +594,58 @@ fn emit_split_segments(
         }
         cursor = e;
     }
-    if cursor < text.len() {
-        spans.push((cursor, text.len(), invert));
+    if cursor < len {
+        spans.push((cursor, len, invert));
     }
 
-    match behavior {
-        SplitBehavior::Removed => {
-            for (s, e, is_delim) in spans {
-                if !is_delim && e > s {
-                    out.push(text[s..e].to_owned());
-                }
+    let mut spans = spans.iter().copied().peekable();
+    while let Some((start, mut end, delimiter)) = spans.next() {
+        if behavior == SplitBehavior::Removed && delimiter {
+            continue;
+        }
+        while let Some((_, next_end, _)) = spans.next_if(|&(_, _, next_delimiter)| match behavior {
+            SplitBehavior::MergedWithPrevious => !delimiter && next_delimiter,
+            SplitBehavior::MergedWithNext => delimiter && !next_delimiter,
+            SplitBehavior::Contiguous => delimiter == next_delimiter,
+            _ => false,
+        }) {
+            end = next_end;
+            if behavior != SplitBehavior::Contiguous {
+                break;
             }
         }
-        SplitBehavior::Isolated => {
-            for (s, e, _) in spans {
-                if e > s {
-                    out.push(text[s..e].to_owned());
-                }
-            }
-        }
-        SplitBehavior::MergedWithPrevious => {
-            // Match HF `SplitDelimiterBehavior::MergedWithPrevious` strictly within this chunk:
-            // attach a delimiter only to an immediately preceding non-delimiter in the same chunk,
-            // keeping consecutive delimiters as separate splits (F19).
-            let mut prev_can_merge = false;
-            for (s, e, is_delim) in spans {
-                if e == s {
-                    continue;
-                }
-                if is_delim && prev_can_merge {
-                    if let Some(prev) = out.last_mut() {
-                        prev.push_str(&text[s..e]);
-                    }
-                    prev_can_merge = false;
-                } else {
-                    out.push(text[s..e].to_owned());
-                    prev_can_merge = !is_delim;
-                }
-            }
-        }
-        SplitBehavior::MergedWithNext => {
-            // Match HF `SplitDelimiterBehavior::MergedWithNext`: attach a delimiter only to an
-            // immediately following non-delimiter, keeping consecutive delimiters separate (F19).
-            let mut i = 0usize;
-            while i < spans.len() {
-                let (s, e, is_delim) = spans[i];
-                if e == s {
-                    i += 1;
-                    continue;
-                }
-                if is_delim
-                    && i + 1 < spans.len()
-                    && !spans[i + 1].2
-                    && spans[i + 1].1 > spans[i + 1].0
-                {
-                    let (ns, ne, _) = spans[i + 1];
-                    let mut combined = String::with_capacity((e - s) + (ne - ns));
-                    combined.push_str(&text[s..e]);
-                    combined.push_str(&text[ns..ne]);
-                    out.push(combined);
-                    i += 2;
-                } else {
-                    out.push(text[s..e].to_owned());
-                    i += 1;
-                }
-            }
-        }
-        SplitBehavior::Contiguous => {
-            let mut prev_delim: Option<bool> = None;
-            for (s, e, is_delim) in spans {
-                if e == s {
-                    continue;
-                }
-                if prev_delim == Some(is_delim)
-                    && let Some(prev) = out.last_mut()
-                {
-                    prev.push_str(&text[s..e]);
-                } else {
-                    out.push(text[s..e].to_owned());
-                    prev_delim = Some(is_delim);
-                }
-            }
-        }
+        out.push(slice(start, end));
     }
 }
 
-fn merge_pair_in_place(symbols: &mut Vec<String>, left: &str, right: &str) {
-    let mut merged = Vec::with_capacity(symbols.len());
-    let mut i = 0;
-    while i < symbols.len() {
-        if i + 1 < symbols.len() && symbols[i] == left && symbols[i + 1] == right {
-            merged.push(format!("{left}{right}"));
-            i += 2;
-        } else {
-            merged.push(symbols[i].clone());
-            i += 1;
-        }
+fn intern_symbol(symbols: &mut HashMap<String, usize>, piece: &str) -> usize {
+    if let Some(&id) = symbols.get(piece) {
+        return id;
     }
-    *symbols = merged;
+    let id = symbols.len();
+    symbols.insert(piece.to_owned(), id);
+    id
 }
 
-fn parse_merges(raw: Vec<RawMerge>) -> Result<HashMap<(String, String), usize>> {
+fn parse_merges(
+    raw: Vec<RawMerge>,
+    symbols: &mut HashMap<String, usize>,
+) -> Result<HashMap<(usize, usize), Merge>> {
     let mut map = HashMap::with_capacity(raw.len());
     for (rank, entry) in raw.into_iter().enumerate() {
-        let pair = match entry {
-            RawMerge::Pair(a, b) => (a, b),
-            RawMerge::Joined(line) => {
-                let (a, b) = line.split_once(' ').ok_or_else(|| {
-                    ModelError::InvalidTokenizer(format!("malformed BPE merge `{line}`"))
-                })?;
-                (a.to_owned(), b.to_owned())
-            }
+        let (a, b) = match &entry {
+            RawMerge::Pair(a, b) => (a.as_str(), b.as_str()),
+            RawMerge::Joined(line) => line.split_once(' ').ok_or_else(|| {
+                ModelError::InvalidTokenizer(format!("malformed BPE merge `{line}`"))
+            })?,
         };
-        map.insert(pair, rank);
+        let pair = (intern_symbol(symbols, a), intern_symbol(symbols, b));
+        let symbol = intern_symbol(symbols, &[a, b].concat());
+        map.insert(pair, Merge { rank, symbol });
     }
     Ok(map)
 }
 
-/// GPT-2 / Qwen reversible byte-to-unicode table for ByteLevel BPE.
 fn build_byte_unicode_tables() -> ([char; 256], HashMap<char, u8>) {
     let mut byte_to_char = ['\0'; 256];
     let mut char_to_byte = HashMap::with_capacity(256);
@@ -614,8 +667,6 @@ fn build_byte_unicode_tables() -> ([char; 256], HashMap<char, u8>) {
     (byte_to_char, char_to_byte)
 }
 
-/// Drains the longest valid UTF-8 prefix from `buf`, leaving incomplete trailing
-/// multi-byte sequences buffered for the next streamed token.
 fn drain_valid_utf8_prefix(buf: &mut Vec<u8>) -> String {
     match std::str::from_utf8(buf) {
         Ok(valid) => {

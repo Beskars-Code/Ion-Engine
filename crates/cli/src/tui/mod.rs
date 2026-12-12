@@ -1,5 +1,3 @@
-//! Interactive terminal UI (`ion chat`) and one-shot `--prompt` client over `ion serve`.
-
 mod app;
 mod ui;
 
@@ -39,7 +37,7 @@ pub fn run_chat(args: ChatCliArgs) -> anyhow::Result<()> {
         if let Some(prompt) = args.prompt {
             return run_oneshot(
                 &client,
-                &initial_status.model_id,
+                IonClient::resident_chat_model(&initial_status),
                 &args.system,
                 prompt,
                 args.max_tokens,
@@ -95,6 +93,9 @@ async fn run_oneshot(
         top_k: if temperature <= 0.0 { 1 } else { 40 },
     };
 
+    if model.is_empty() {
+        eprintln!("Loading text model...");
+    }
     let mut stdout = io::stdout();
     let (_, stats) = client
         .stream_chat(&opts, |piece| {
@@ -148,8 +149,6 @@ async fn run_interactive(
     initial_status: crate::server::ServerStatusSnapshot,
     cfg: ChatConfig,
 ) -> anyhow::Result<()> {
-    // Install guard BEFORE enabling raw mode so an EnterAlternateScreen failure
-    // still restores raw mode cleanly on unwind/return (R6).
     let mut guard = TerminalGuard {
         raw_mode: false,
         alt_screen: false,
@@ -162,16 +161,15 @@ async fn run_interactive(
 
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
-    terminal.clear()?;
 
     let mut app = ChatApp::new(client.clone(), initial_status, cfg);
     let (bg_tx, mut bg_rx) = mpsc::unbounded_channel::<BackgroundEvent>();
 
-    // Poll `/v1/status` periodically so the live telemetry sidebar stays fresh.
     let poll_client = client;
     let poll_tx = bg_tx.clone();
     let poll_handle = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(500));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
             let res = poll_client
@@ -185,18 +183,27 @@ async fn run_interactive(
         }
     });
 
+    let mut redraw = true;
     while !app.should_quit {
         while let Ok(ev) = bg_rx.try_recv() {
             app.on_background_event(ev);
+            redraw = true;
         }
 
-        terminal.draw(|frame| ui::render(frame, &app))?;
+        if redraw {
+            terminal.draw(|frame| ui::render(frame, &mut app))?;
+            redraw = false;
+        }
 
-        if event::poll(Duration::from_millis(33))?
-            && let Event::Key(key) = event::read()?
-            && key.kind == KeyEventKind::Press
-        {
-            handle_key(&mut app, key.code, key.modifiers, &bg_tx);
+        if event::poll(Duration::from_millis(33))? {
+            match event::read()? {
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    handle_key(&mut app, key.code, key.modifiers, &bg_tx);
+                    redraw = true;
+                }
+                Event::Resize(..) => redraw = true,
+                _ => {}
+            }
         }
     }
 

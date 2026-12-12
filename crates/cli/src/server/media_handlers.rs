@@ -1,29 +1,27 @@
-//! HTTP/SSE handlers for multi-model selection, image generation/editing,
-//! video and mesh generation, job progress/cancellation, and generated media artifacts.
-
 use std::convert::Infallible;
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use axum::http::{HeaderValue, StatusCode, header};
-use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::sse::Event;
 use axum::response::{IntoResponse, Response};
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64;
-use ion_engine::media::codec::{decode_image_bytes, inspect_image_dimensions};
+use axum::{Extension, Json};
 use ion_engine::media::mesh::{DEFAULT_MESH_FACES, DEFAULT_MESH_TEXTURE_SIZE, MAX_MESH_VIEWS};
-use ion_engine::media::{
-    MAX_AGGREGATE_INPUT_PIXELS, MAX_IMAGE_INPUTS, MAX_INPUT_IMAGE_DIM, MAX_VIDEO_REFERENCES,
-};
-use ion_engine::{ImageBuffer, ImageRequest, MeshRequest, VideoRequest};
-use ion_model::{ModelKind, ModelManifest};
+use ion_engine::media::{MAX_IMAGE_INPUTS, MAX_VIDEO_REFERENCES};
+use ion_engine::{ImageRequest, MeshRequest, VideoRequest};
+use ion_model::ModelKind;
 use tokio::sync::{broadcast, mpsc};
-use tokio_stream::wrappers::ReceiverStream;
 
+use super::attachments::{
+    decode_attachments, decode_image_inputs, decode_mesh_inputs, decode_video_inputs,
+};
 use super::handlers;
 use super::hub::{HubError, ServerHub, is_terminal_status};
+use super::reasoning::ReasoningFormat;
+use super::sse::sse_response;
 use super::telemetry::TelemetrySnapshot;
 use super::types::{
     ChatCompletionRequest, CompletionRequest, ErrorDetail, ErrorEnvelope,
@@ -32,8 +30,12 @@ use super::types::{
 };
 use super::worker::ServerStatusSnapshot;
 
-/// Maximum encoded bytes accepted for a single base64 image attachment (24 MiB).
-const MAX_ENCODED_IMAGE_BYTES: usize = 24 * 1024 * 1024;
+static NEXT_MEDIA_SEED: LazyLock<AtomicU64> = LazyLock::new(|| {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos() as u64);
+    AtomicU64::new(timestamp ^ u64::from(std::process::id()))
+});
 
 pub async fn list_models(State(hub): State<ServerHub>) -> Json<ModelListResponse> {
     let created = unix_now();
@@ -75,7 +77,7 @@ pub async fn select_model(
         Ok(j) => j,
         Err(err) => return json_rejection_error(err),
     };
-    match hub.select_model(&req.model).await {
+    match hub.select_model(&req.model, &req.runtime).await {
         Ok(snapshot) => Json(snapshot).into_response(),
         Err(err) => hub_error_response(err),
     }
@@ -102,21 +104,30 @@ pub async fn metrics(State(hub): State<ServerHub>) -> Response {
 
 pub async fn chat_completions(
     State(hub): State<ServerHub>,
-    Json(mut req): Json<ChatCompletionRequest>,
+    Extension(default_format): Extension<ReasoningFormat>,
+    payload: Result<Json<ChatCompletionRequest>, JsonRejection>,
 ) -> Response {
+    let Json(mut req) = match payload {
+        Ok(j) => j,
+        Err(err) => return text_json_rejection_error(err),
+    };
     let (worker, model_id, residency_guard) =
         match hub.acquire_text_worker(req.model.as_deref()).await {
             Ok(triple) => triple,
             Err(err) => return hub_error_response(err),
         };
     req.model = Some(model_id);
-    handlers::chat_completions(worker, req, residency_guard).await
+    handlers::chat_completions(worker, req, residency_guard, default_format).await
 }
 
 pub async fn completions(
     State(hub): State<ServerHub>,
-    Json(mut req): Json<CompletionRequest>,
+    payload: Result<Json<CompletionRequest>, JsonRejection>,
 ) -> Response {
+    let Json(mut req) = match payload {
+        Ok(j) => j,
+        Err(err) => return text_json_rejection_error(err),
+    };
     let (worker, model_id, residency_guard) =
         match hub.acquire_text_worker(req.model.as_deref()).await {
             Ok(triple) => triple,
@@ -153,7 +164,7 @@ async fn handle_image_request(
     req: ImageGenerationApiRequest,
     require_input_image: bool,
 ) -> Response {
-    let manifest = match hub.resolve_model_id(req.model.as_deref()) {
+    let manifest = match hub.resolve_model_id(req.model.as_deref(), ModelKind::Image) {
         Ok(m) => m,
         Err(err) => return hub_error_response(err),
     };
@@ -161,7 +172,10 @@ async fn handle_image_request(
         return api_error(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
-            format!("model `{}` is {:?}, not an image model", manifest.id, manifest.kind),
+            format!(
+                "model `{}` is {:?}, not an image model",
+                manifest.id, manifest.kind
+            ),
         );
     }
     if require_input_image && req.input_images.is_empty() {
@@ -171,14 +185,15 @@ async fn handle_image_request(
             "/v1/images/edits requires at least one base64 entry in `input_images`",
         );
     }
-    if !req.input_images.is_empty() && !manifest.has_capability(ion_model::ModelCapability::ImageEdit) {
+    if !req.input_images.is_empty()
+        && !manifest.has_capability(ion_model::ModelCapability::ImageEdit)
+    {
         return api_error(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
             format!("model `{}` does not support image_edit", manifest.id),
         );
     }
-    // Validate cheap scalar bounds & attachment count before decoding any images.
     if req.input_images.len() > MAX_IMAGE_INPUTS {
         return api_error(
             StatusCode::BAD_REQUEST,
@@ -195,38 +210,33 @@ async fn handle_image_request(
         height: req.height.or(d.height).unwrap_or(1024),
         steps: req.steps.or(d.steps).unwrap_or(4),
         guidance_scale: req.guidance_scale.or(d.guidance_scale).unwrap_or(1.0),
-        seed: req.seed.unwrap_or_else(unix_now),
+        seed: req.seed.unwrap_or_else(next_media_seed),
         lora: req.lora.or_else(|| d.lora.clone()),
         lora_strength: req.lora_strength.unwrap_or(1.0),
     };
     if let Err(e) = image_req.validate(&manifest) {
-        return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", e.to_string());
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            e.to_string(),
+        );
     }
-    let mut running_pixels = 0u64;
-    let raw_payloads_and_dims =
-        match parse_b64_headers_checked(&req.input_images, &mut running_pixels) {
-            Ok(items) => items,
-            Err(msg) => return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg),
-        };
-    let dims: Vec<(u32, u32)> = raw_payloads_and_dims.iter().map(|(_, d)| *d).collect();
-    if let Err(e) = ion_engine::media::factory::validate_family_image_headers(
-        &manifest,
-        &dims,
-        image_req.guidance_scale,
-    ) {
-        return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", e.to_string());
-    }
-    let input_images: Vec<ImageBuffer> = match raw_payloads_and_dims
-        .iter()
-        .map(|(raw, _)| decode_image_bytes(raw).map_err(|e| e.to_string()))
-        .collect()
+    let attachment_manifest = manifest.clone();
+    let guidance_scale = image_req.guidance_scale;
+    image_req.input_images = match decode_attachments(move || {
+        decode_image_inputs(&attachment_manifest, guidance_scale, &req.input_images)
+    })
+    .await
     {
-        Ok(imgs) => imgs,
-        Err(msg) => return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg),
+        Ok(images) => images,
+        Err(err) => return hub_error_response(err),
     };
-    image_req.input_images = input_images;
     if let Err(e) = image_req.validate(&manifest) {
-        return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", e.to_string());
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            e.to_string(),
+        );
     }
 
     let (job_id, done_rx) = match hub.submit_image_job(manifest, image_req) {
@@ -239,7 +249,9 @@ async fn handle_image_request(
     }
 
     match done_rx.await {
-        Ok(Ok(resp)) => Json(resp).into_response(),
+        Ok(Ok(resp)) => tokio::task::spawn_blocking(move || Json(resp).into_response())
+            .await
+            .unwrap_or_else(|err| hub_error_response(HubError::Internal(err.to_string()))),
         Ok(Err(err)) => hub_error_response(err),
         Err(_) => api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -257,7 +269,7 @@ pub async fn video_generations(
         Ok(j) => j,
         Err(err) => return json_rejection_error(err),
     };
-    let manifest = match hub.resolve_model_id(req.model.as_deref()) {
+    let manifest = match hub.resolve_model_id(req.model.as_deref(), ModelKind::Video) {
         Ok(m) => m,
         Err(err) => return hub_error_response(err),
     };
@@ -265,7 +277,10 @@ pub async fn video_generations(
         return api_error(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
-            format!("model `{}` is {:?}, not a video model", manifest.id, manifest.kind),
+            format!(
+                "model `{}` is {:?}, not a video model",
+                manifest.id, manifest.kind
+            ),
         );
     }
     if req.reference_images_b64.len() > MAX_VIDEO_REFERENCES {
@@ -289,14 +304,17 @@ pub async fn video_generations(
         fps: req.fps.or(d.fps).unwrap_or(24),
         steps: req.steps.or(d.steps).unwrap_or(4),
         guidance_scale: req.guidance_scale.or(d.guidance_scale).unwrap_or(1.0),
-        seed: req.seed.unwrap_or_else(unix_now),
+        seed: req.seed.unwrap_or_else(next_media_seed),
         generate_audio: req.audio.or(d.audio).unwrap_or(true),
         lora: req.lora.or_else(|| d.lora.clone()),
         lora_strength: req.lora_strength.unwrap_or(1.0),
     };
-    // Validate cheap scalar bounds & LoRA allowlist before inspecting or decoding frames.
     if let Err(e) = video_req.validate(&manifest) {
-        return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", e.to_string());
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            e.to_string(),
+        );
     }
     let has_frame_cond = req.first_frame_b64.is_some()
         || req.last_frame_b64.is_some()
@@ -318,60 +336,26 @@ pub async fn video_generations(
         );
     }
 
-    // Inspect EVERY attachment header and enforce cumulative pixel limits BEFORE decoding RGBA.
-    let mut running_pixels = 0u64;
-    let first_raw = match req
-        .first_frame_b64
-        .as_deref()
-        .map(|s| decode_b64_and_check_header(s, &mut running_pixels))
-        .transpose()
+    let video_req = match decode_attachments(move || {
+        decode_video_inputs(
+            &mut video_req,
+            req.first_frame_b64.as_deref(),
+            req.last_frame_b64.as_deref(),
+            &req.reference_images_b64,
+        )?;
+        Ok::<_, String>(video_req)
+    })
+    .await
     {
-        Ok(v) => v,
-        Err(msg) => return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg),
+        Ok(request) => request,
+        Err(err) => return hub_error_response(err),
     };
-    let last_raw = match req
-        .last_frame_b64
-        .as_deref()
-        .map(|s| decode_b64_and_check_header(s, &mut running_pixels))
-        .transpose()
-    {
-        Ok(v) => v,
-        Err(msg) => return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg),
-    };
-    let ref_raws = match parse_b64_headers_checked(&req.reference_images_b64, &mut running_pixels) {
-        Ok(v) => v,
-        Err(msg) => return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg),
-    };
-
-    let first_frame = match first_raw
-        .as_ref()
-        .map(|(raw, _)| decode_image_bytes(raw).map_err(|e| e.to_string()))
-        .transpose()
-    {
-        Ok(v) => v,
-        Err(msg) => return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg),
-    };
-    let last_frame = match last_raw
-        .as_ref()
-        .map(|(raw, _)| decode_image_bytes(raw).map_err(|e| e.to_string()))
-        .transpose()
-    {
-        Ok(v) => v,
-        Err(msg) => return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg),
-    };
-    let reference_images: Vec<ImageBuffer> = match ref_raws
-        .iter()
-        .map(|(raw, _)| decode_image_bytes(raw).map_err(|e| e.to_string()))
-        .collect()
-    {
-        Ok(v) => v,
-        Err(msg) => return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg),
-    };
-    video_req.first_frame = first_frame;
-    video_req.last_frame = last_frame;
-    video_req.reference_images = reference_images;
     if let Err(e) = video_req.validate(&manifest) {
-        return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", e.to_string());
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            e.to_string(),
+        );
     }
 
     let (job_id, done_rx) = match hub.submit_video_job(manifest, video_req) {
@@ -401,15 +385,49 @@ pub async fn mesh_generations(
         Ok(j) => j,
         Err(err) => return json_rejection_error(err),
     };
-    let manifest = match hub.resolve_model_id(req.model.as_deref()) {
+    let manifest = match hub.resolve_model_id(req.model.as_deref(), ModelKind::Mesh) {
         Ok(m) => m,
         Err(err) => return hub_error_response(err),
     };
+    if manifest.kind != ModelKind::Mesh {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            format!(
+                "model `{}` is {:?}, not a mesh model",
+                manifest.id, manifest.kind
+            ),
+        );
+    }
+    if req.input_images.len() > MAX_MESH_VIEWS {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            format!("at most {MAX_MESH_VIEWS} input views are supported"),
+        );
+    }
     let wait = !req.async_job.unwrap_or(true);
-    let mesh_req = match mesh_request(&manifest, req) {
-        Ok(mesh_req) => mesh_req,
-        Err(msg) => return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg),
+    let input_images = req.input_images;
+    let input_images = match decode_attachments(move || decode_mesh_inputs(&input_images)).await
+    {
+        Ok(images) => images,
+        Err(err) => return hub_error_response(err),
     };
+    let mesh_req = MeshRequest {
+        prompt: req.prompt,
+        input_images,
+        seed: req.seed.unwrap_or_else(next_media_seed),
+        texture_size: req.texture_size.unwrap_or(DEFAULT_MESH_TEXTURE_SIZE),
+        target_faces: req.target_faces.unwrap_or(DEFAULT_MESH_FACES),
+        sampler: req.sampler,
+    };
+    if let Err(e) = mesh_req.validate(&manifest) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            e.to_string(),
+        );
+    }
     let (job_id, done_rx) = match hub.submit_mesh_job(manifest, mesh_req) {
         Ok(pair) => pair,
         Err(err) => return hub_error_response(err),
@@ -426,41 +444,6 @@ pub async fn mesh_generations(
             "mesh job task dropped",
         ),
     }
-}
-
-/// Builds the engine request. Image sizes are checked from the file headers before any
-/// image is decoded.
-fn mesh_request(
-    manifest: &ModelManifest,
-    req: MeshGenerationApiRequest,
-) -> Result<MeshRequest, String> {
-    if manifest.kind != ModelKind::Mesh {
-        return Err(format!(
-            "model `{}` is {:?}, not a mesh model",
-            manifest.id, manifest.kind
-        ));
-    }
-    if req.input_images.len() > MAX_MESH_VIEWS {
-        return Err(format!(
-            "at most {MAX_MESH_VIEWS} input views are supported"
-        ));
-    }
-    let mut running_pixels = 0u64;
-    let encoded = parse_b64_headers_checked(&req.input_images, &mut running_pixels)?;
-    let input_images = encoded
-        .iter()
-        .map(|(raw, _)| decode_image_bytes(raw).map_err(|e| e.to_string()))
-        .collect::<Result<_, _>>()?;
-    let mesh_req = MeshRequest {
-        prompt: req.prompt,
-        input_images,
-        seed: req.seed.unwrap_or_else(unix_now),
-        texture_size: req.texture_size.unwrap_or(DEFAULT_MESH_TEXTURE_SIZE),
-        target_faces: req.target_faces.unwrap_or(DEFAULT_MESH_FACES),
-        sampler: req.sampler,
-    };
-    mesh_req.validate(manifest).map_err(|e| e.to_string())?;
-    Ok(mesh_req)
 }
 
 fn job_accepted(job_id: String) -> Response {
@@ -528,9 +511,6 @@ pub async fn job_events(State(hub): State<ServerHub>, Path(job_id): Path<String>
                             }
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {
-                            // Slow subscriber lagged: emit authoritative latest snapshot
-                            // if still retained; if evicted from retention, keep draining
-                            // rx so any buffered terminal event still reaches the client.
                             if let Some(latest) = hub_bg.get_job(&jid) {
                                 let terminal = is_terminal_status(&latest.status);
                                 if let Ok(json) = serde_json::to_string(&latest)
@@ -556,9 +536,7 @@ pub async fn job_events(State(hub): State<ServerHub>, Path(job_id): Path<String>
             }
         }
     });
-    Sse::new(ReceiverStream::new(stream_rx))
-        .keep_alive(KeepAlive::default())
-        .into_response()
+    sse_response(stream_rx)
 }
 
 pub async fn get_artifact(
@@ -578,67 +556,24 @@ pub async fn get_artifact(
             header::CONTENT_TYPE,
             HeaderValue::from_static(art.content_type),
         )],
-        (*art.bytes).clone(),
+        art.bytes,
     )
         .into_response()
 }
 
-type EncodedImageHeader = (Vec<u8>, (u32, u32));
-
-/// Validates encoded size, image header dimensions, and cumulative pixel bounds
-/// BEFORE decoding any image into uncompressed RGBA pixels.
-fn parse_b64_headers_checked(
-    items: &[String],
-    running_pixels: &mut u64,
-) -> Result<Vec<EncodedImageHeader>, String> {
-    let mut out = Vec::with_capacity(items.len());
-    for s in items {
-        out.push(decode_b64_and_check_header(s, running_pixels)?);
-    }
-    Ok(out)
-}
-
-fn decode_b64_and_check_header(
-    s: &str,
-    running_pixels: &mut u64,
-) -> Result<(Vec<u8>, (u32, u32)), String> {
-    let payload = s.split_once(',').map_or(s, |(_, rhs)| rhs).trim();
-    if payload.len() > (MAX_ENCODED_IMAGE_BYTES * 4) / 3 + 4 {
-        return Err(format!(
-            "encoded image exceeds {} MiB limit",
-            MAX_ENCODED_IMAGE_BYTES / (1024 * 1024)
-        ));
-    }
-    let raw = BASE64
-        .decode(payload)
-        .map_err(|e| format!("invalid base64 image: {e}"))?;
-    if raw.len() > MAX_ENCODED_IMAGE_BYTES {
-        return Err(format!(
-            "decoded image file exceeds {} MiB limit",
-            MAX_ENCODED_IMAGE_BYTES / (1024 * 1024)
-        ));
-    }
-    let (w, h) = inspect_image_dimensions(&raw).map_err(|e| e.to_string())?;
-    if w == 0 || h == 0 || w > MAX_INPUT_IMAGE_DIM || h > MAX_INPUT_IMAGE_DIM {
-        return Err(format!(
-            "input image {w}x{h} exceeds maximum 1..={MAX_INPUT_IMAGE_DIM}"
-        ));
-    }
-    *running_pixels = running_pixels.saturating_add((w as u64).saturating_mul(h as u64));
-    if *running_pixels > MAX_AGGREGATE_INPUT_PIXELS {
-        return Err(format!(
-            "aggregate input image area exceeds {MAX_AGGREGATE_INPUT_PIXELS} pixels"
-        ));
-    }
-    Ok((raw, (w, h)))
-}
-
 fn json_rejection_error(err: JsonRejection) -> Response {
-    api_error(
-        StatusCode::BAD_REQUEST,
-        "invalid_request_error",
-        err.body_text(),
-    )
+    api_error(err.status(), "invalid_request_error", err.body_text())
+}
+
+fn text_json_rejection_error(err: JsonRejection) -> Response {
+    if matches!(err, JsonRejection::JsonDataError(_)) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            err.body_text(),
+        );
+    }
+    json_rejection_error(err)
 }
 
 fn hub_error_response(err: HubError) -> Response {
@@ -670,7 +605,9 @@ fn hub_error_response(err: HubError) -> Response {
             Some("request_cancelled"),
             msg,
         ),
-        HubError::Internal(msg) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", msg),
+        HubError::Internal(msg) => {
+            api_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", msg)
+        }
     }
 }
 
@@ -701,4 +638,11 @@ fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+fn next_media_seed() -> u64 {
+    let mut seed = NEXT_MEDIA_SEED.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
+    seed = (seed ^ (seed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    seed = (seed ^ (seed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    seed ^ (seed >> 31)
 }

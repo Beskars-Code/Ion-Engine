@@ -6,16 +6,12 @@ use crate::stream::{Event, Stream};
 const WARMUP_COPIES: u32 = 20;
 const TIMED_COPIES: u32 = 50;
 
-/// Device-to-device copy bandwidth in GB/s (1e9 bytes). Each copy reads and
-/// writes `bytes`, so traffic is counted twice, matching how `ncu` reports
-/// DRAM throughput.
 pub(super) fn measure_copy_gb_s(bytes: usize) -> Result<f64> {
     let mut arena = DiscreteVramArena::new(bytes * 2)?;
     let src = arena.reserve(bytes, 256)?.device_ptr().0;
     let dst = arena.reserve(bytes, 256)?.device_ptr().0;
     let stream = Stream::new()?;
     let copy = || {
-        // SAFETY: both regions are live and `bytes` long.
         check("cuMemcpyDtoDAsync", unsafe {
             driver::cuMemcpyDtoDAsync_v2(dst, src, bytes, stream.as_raw())
         })

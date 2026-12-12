@@ -1,12 +1,7 @@
-//! Continuous-batching scheduler (`Scheduler` + concrete `ContinuousScheduler`, M4).
-//!
-//! Each engine step the scheduler admits new requests, reuses cached hybrid
-//! prefixes through [`HybridCacheManager`], splits long prompts into chunked
-//! prefills bounded by `chunk_token_budget`, and keeps active decode sequences
-//! moving in the same [`ScheduledBatch`].
-
 use std::collections::{BTreeMap, VecDeque};
+use std::ops::Bound::{Excluded, Unbounded};
 use std::ops::Range;
+use std::sync::Arc;
 
 use crate::cache::{HybridCacheManager, KV_PAGE_TOKENS, PrefixHit};
 use crate::decode::StepOutput;
@@ -21,6 +16,24 @@ pub struct SamplingParams {
     pub top_p: f32,
     pub top_k: u32,
     pub seed: Option<u64>,
+    pub logit_options: Option<Arc<LogitOptions>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct LogitOptions {
+    pub logit_bias: BTreeMap<u32, f32>,
+    pub min_p: f32,
+    pub repetition_penalty: f32,
+    pub presence_penalty: f32,
+    pub frequency_penalty: f32,
+}
+
+impl LogitOptions {
+    pub fn has_history_penalties(&self) -> bool {
+        self.repetition_penalty != 1.0
+            || self.presence_penalty != 0.0
+            || self.frequency_penalty != 0.0
+    }
 }
 
 impl SamplingParams {
@@ -30,7 +43,20 @@ impl SamplingParams {
             top_p: 1.0,
             top_k: 1,
             seed: None,
+            logit_options: None,
         }
+    }
+
+    pub fn has_logit_adjustments(&self) -> bool {
+        self.logit_options
+            .as_ref()
+            .is_some_and(|options| !options.logit_bias.is_empty() || options.min_p > 0.0)
+    }
+
+    pub fn requires_native_decode(&self) -> bool {
+        self.logit_options
+            .as_ref()
+            .is_some_and(|options| options.has_history_penalties())
     }
 }
 
@@ -43,23 +69,18 @@ pub struct GenerationRequest {
     pub stop_tokens: Vec<u32>,
 }
 
-/// A slice of one prompt to prefill this step.
 #[derive(Clone, Debug)]
 pub struct PrefillChunk {
     pub id: SequenceId,
-    /// Prompt token range to process now.
     pub tokens: Range<usize>,
 }
 
-/// Work for one engine step: prefill chunks and decoding sequences together.
 #[derive(Clone, Debug, Default)]
 pub struct ScheduledBatch {
     pub prefill: Vec<PrefillChunk>,
     pub decode: Vec<SequenceId>,
 }
 
-/// Admitted request along with any matched hybrid prefix hit so the runtime can
-/// restore the snapshot before prefilling the remainder.
 #[derive(Clone, Debug)]
 pub struct AdmittedSequence {
     pub request: GenerationRequest,
@@ -68,10 +89,7 @@ pub struct AdmittedSequence {
 
 pub trait Scheduler {
     fn submit(&mut self, request: GenerationRequest) -> Result<()>;
-    /// The next step's batch, or `None` when idle. Reuses cached prefixes and
-    /// allocates cache space through `cache` before returning.
     fn next_batch(&mut self, cache: &mut dyn HybridCacheManager) -> Option<ScheduledBatch>;
-    /// Records accepted tokens; finished sequences release their cache.
     fn complete(&mut self, output: &StepOutput, cache: &mut dyn HybridCacheManager);
     fn cancel(&mut self, id: SequenceId, cache: &mut dyn HybridCacheManager);
 }
@@ -84,11 +102,33 @@ struct ActiveSequence {
     stop_tokens: Vec<u32>,
 }
 
-/// Continuous-batching scheduler mixing chunked prefill with active decode
-/// sequences under a per-step token budget.
+impl ActiveSequence {
+    fn take_prefill_chunk(&mut self, id: SequenceId, budget: usize) -> PrefillChunk {
+        let avail = budget.max(KV_PAGE_TOKENS);
+        let remaining = self.prompt_len - self.prefilled;
+        let last_page_boundary = ((self.prompt_len - 1) / KV_PAGE_TOKENS) * KV_PAGE_TOKENS;
+        let take = if self.prefilled < last_page_boundary {
+            let to_boundary = last_page_boundary - self.prefilled;
+            let snapped_avail = (avail / KV_PAGE_TOKENS) * KV_PAGE_TOKENS;
+            to_boundary.min(snapped_avail)
+        } else {
+            remaining
+        };
+        let start = self.prefilled;
+        self.prefilled += take;
+        PrefillChunk {
+            id,
+            tokens: start..self.prefilled,
+        }
+    }
+}
+
 pub struct ContinuousScheduler {
     max_batch: usize,
     chunk_token_budget: usize,
+    single_sequence_chunk_budget: usize,
+    interleave_steps: bool,
+    last_scheduled: Option<SequenceId>,
     waiting: VecDeque<GenerationRequest>,
     active: BTreeMap<SequenceId, ActiveSequence>,
     newly_admitted: Vec<AdmittedSequence>,
@@ -97,14 +137,28 @@ pub struct ContinuousScheduler {
 
 impl ContinuousScheduler {
     pub fn new(max_batch: u32, chunk_token_budget: usize) -> Self {
+        let chunk_token_budget = chunk_token_budget.max(KV_PAGE_TOKENS);
         Self {
             max_batch: max_batch.max(1) as usize,
-            chunk_token_budget: chunk_token_budget.max(KV_PAGE_TOKENS),
+            chunk_token_budget,
+            single_sequence_chunk_budget: chunk_token_budget,
+            interleave_steps: false,
+            last_scheduled: None,
             waiting: VecDeque::new(),
             active: BTreeMap::new(),
             newly_admitted: Vec::new(),
             recently_finished: Vec::new(),
         }
+    }
+
+    pub fn with_single_sequence_chunk_budget(mut self, budget: usize) -> Self {
+        self.single_sequence_chunk_budget = budget.max(KV_PAGE_TOKENS);
+        self
+    }
+
+    pub fn with_interleaved_steps(mut self, enabled: bool) -> Self {
+        self.interleave_steps = enabled;
+        self
     }
 
     pub fn active_count(&self) -> usize {
@@ -119,25 +173,24 @@ impl ContinuousScheduler {
         self.active.is_empty() && self.waiting.is_empty()
     }
 
-    /// Drains sequences admitted during the last `next_batch` call so the runtime
-    /// can register them and restore any matched prefix snapshot.
     pub fn take_admitted(&mut self) -> Vec<AdmittedSequence> {
         std::mem::take(&mut self.newly_admitted)
     }
 
-    /// Drains sequences finished during the last `complete` call.
     pub fn take_finished(&mut self) -> Vec<SequenceId> {
         std::mem::take(&mut self.recently_finished)
     }
 
-    /// Admits waiting requests up to `max_batch` while KV blocks allow,
-    /// returning newly admitted sequences BEFORE any prefill cursor advances (F10).
     pub fn admit_waiting(&mut self, cache: &mut dyn HybridCacheManager) -> Vec<AdmittedSequence> {
         while self.active.len() < self.max_batch {
             let Some(front) = self.waiting.front() else {
                 break;
             };
-            let prefix_hit = cache.lookup_prefix(&front.prompt);
+            let prefix_hit = if front.sampling.requires_native_decode() {
+                None
+            } else {
+                cache.lookup_prefix(&front.prompt)
+            };
             let total_needed = front.prompt.len() + front.max_new_tokens as usize;
             if cache
                 .reserve(front.id, total_needed, prefix_hit.as_ref())
@@ -165,16 +218,35 @@ impl ContinuousScheduler {
         std::mem::take(&mut self.newly_admitted)
     }
 
-    /// Builds the next step's batch from already-admitted active sequences.
     pub fn schedule_active(&mut self) -> Option<ScheduledBatch> {
         if self.active.is_empty() {
             return None;
         }
+        if self.interleave_steps && self.active.len() > 1 {
+            let after_last = self
+                .last_scheduled
+                .and_then(|last| self.active.range((Excluded(last), Unbounded)).next());
+            let (&id, _) = after_last.or_else(|| self.active.first_key_value())?;
+            let seq = self.active.get_mut(&id).expect("active sequence selected");
+            self.last_scheduled = Some(id);
+            let mut batch = ScheduledBatch::default();
+            if seq.prefilled >= seq.prompt_len {
+                batch.decode.push(id);
+            } else {
+                batch
+                    .prefill
+                    .push(seq.take_prefill_chunk(id, self.chunk_token_budget));
+            }
+            return Some(batch);
+        }
 
         let mut batch = ScheduledBatch::default();
-        let mut budget = self.chunk_token_budget;
+        let mut budget = if self.active.len() == 1 {
+            self.single_sequence_chunk_budget
+        } else {
+            self.chunk_token_budget
+        };
 
-        // Prioritize all active decoding sequences so chunked prefill never stalls decode.
         for (&id, seq) in &self.active {
             if seq.prefilled >= seq.prompt_len {
                 batch.decode.push(id);
@@ -182,7 +254,6 @@ impl ContinuousScheduler {
             }
         }
 
-        // Fill remaining token budget with chunked prefill slices aligned to KV page boundaries.
         for (&id, seq) in &mut self.active {
             if seq.prefilled >= seq.prompt_len {
                 continue;
@@ -190,27 +261,9 @@ impl ContinuousScheduler {
             if budget == 0 && !batch.decode.is_empty() {
                 break;
             }
-            let avail = budget.max(KV_PAGE_TOKENS);
-            let rem = seq.prompt_len - seq.prefilled;
-            let last_page_boundary = ((seq.prompt_len - 1) / KV_PAGE_TOKENS) * KV_PAGE_TOKENS;
-            let take = if seq.prefilled < last_page_boundary {
-                let to_boundary = last_page_boundary - seq.prefilled;
-                let snapped_avail = ((avail / KV_PAGE_TOKENS) * KV_PAGE_TOKENS).max(KV_PAGE_TOKENS);
-                to_boundary.min(snapped_avail)
-            } else if rem <= avail {
-                rem
-            } else {
-                let snapped = (avail / KV_PAGE_TOKENS) * KV_PAGE_TOKENS;
-                snapped.max(1).min(rem)
-            };
-            let start = seq.prefilled;
-            let end = start + take;
-            seq.prefilled = end;
-            batch.prefill.push(PrefillChunk {
-                id,
-                tokens: start..end,
-            });
-            budget = budget.saturating_sub(take);
+            let chunk = seq.take_prefill_chunk(id, budget);
+            budget = budget.saturating_sub(chunk.tokens.len());
+            batch.prefill.push(chunk);
             if budget == 0 {
                 break;
             }

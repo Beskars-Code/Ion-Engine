@@ -1,8 +1,3 @@
-//! Interleaved 3D MRoPE table builder for `Qwen3-VL` text layers and 2D RoPE
-//! table builder for the `Qwen3-VL` vision tower.
-
-/// Builds `[seq_len, head_dim/2]` `(cos, sin)` tables for Qwen3-VL text layers
-/// using `positions[t] = [pos_t, pos_h, pos_w]` and `mrope_section = [24, 20, 20]`.
 pub fn build_mrope_tables(
     positions: &[[i32; 3]],
     head_dim: usize,
@@ -44,8 +39,6 @@ fn build_axis_map(half: usize, section: [usize; 3], interleaved: bool) -> Vec<us
         }
         return map;
     }
-    // Interleaved layout (`mrope_interleaved: true`): T, H, W, T, H, W, ...
-    // until H (axis 1) and W (axis 2) exhaust their counts, remaining dims are T (0).
     let mut h_left = section[1];
     let mut w_left = section[2];
     for (d, slot) in map.iter_mut().enumerate() {
@@ -62,8 +55,6 @@ fn build_axis_map(half: usize, section: [usize; 3], interleaved: bool) -> Vec<us
     map
 }
 
-/// Builds 3D `(t, h, w)` token positions for a sequence containing text tokens
-/// interleaved with `<|image_pad|>` blocks matching `grids` (`(t, merged_h, merged_w)`).
 pub fn build_qwen3vl_positions(
     token_ids: &[u32],
     image_token_id: u32,
@@ -102,8 +93,6 @@ pub fn build_qwen3vl_positions(
     positions
 }
 
-/// Builds 2D rotary `(cos, sin)` tables `[num_patches, head_dim/2]` for the
-/// Qwen3-VL ViT encoder (spatial merge order: 2x2 patch blocks grouped contiguously).
 pub fn build_vision_2d_rope(
     grid_h: usize,
     grid_w: usize,

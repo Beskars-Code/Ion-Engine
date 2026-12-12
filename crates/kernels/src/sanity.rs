@@ -8,8 +8,6 @@ use crate::images;
 const ELEMENTS: u32 = 4096;
 const BASE: u32 = 7;
 
-/// Loads the embedded `sanity` fatbin, launches `ion_sanity_iota`, and checks
-/// the result on the host. Requires a current [`ion_hal::Context`].
 pub fn run_sanity_kernel() -> Result<()> {
     let module = images::load_embedded("sanity")?;
     let function = module.function(c"ion_sanity_iota")?;
@@ -29,8 +27,6 @@ pub fn run_sanity_kernel() -> Result<()> {
         block: [256, 1, 1],
         shared_mem_bytes: 0,
     };
-    // SAFETY: params match `(unsigned int*, unsigned int, unsigned int)` and
-    // the output region outlives the synchronized launch.
     unsafe { function.launch(&stream, config, &mut params)? };
     stream.synchronize()?;
 

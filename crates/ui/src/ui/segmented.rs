@@ -1,12 +1,9 @@
-//! A row of mutually exclusive choices: page tabs, mode tabs, chart ranges.
-
 use gpui::{
     Div, ElementId, InteractiveElement, ParentElement, SharedString, Stateful, Styled, div, px,
 };
 
 use crate::theme;
 
-/// The well the segments sit in.
 pub fn segmented() -> Div {
     div()
         .h(px(30.0))
@@ -21,7 +18,6 @@ pub fn segmented() -> Div {
         .border_color(theme::border())
 }
 
-/// One choice. The selected one is raised; the rest stay quiet until hovered.
 pub fn segment(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,

@@ -1,5 +1,3 @@
-//! The composer's model chip and the menu it opens: every model by kind, with load and unload.
-
 use gpui::{
     Context, Div, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, deferred, div, px, relative,
@@ -15,11 +13,9 @@ use crate::ui::{self, ButtonKind, Tone};
 const CHIP_MAX_WIDTH: f32 = 300.0;
 const MENU_WIDTH: f32 = 420.0;
 const MENU_MAX_HEIGHT: f32 = 460.0;
-/// Window height the menu leaves free: the composer footer under it and a gap above it.
 const MENU_CLEARANCE: f32 = 96.0;
 
 impl IonStudioApp {
-    /// Picks the model for the next run. Picking never loads it.
     pub(super) fn render_model_picker(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let chosen = !self.selected_model_id.is_empty();
         let loaded = chosen && self.resident_model_id(cx) == self.selected_model_id;
@@ -55,7 +51,6 @@ impl IonStudioApp {
             .children(menu)
     }
 
-    /// Opens upward from the chip, which sits at the bottom of the window.
     fn model_menu(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let mut list = div()
             .id("model-menu-list")
@@ -141,7 +136,6 @@ impl IonStudioApp {
         option
     }
 
-    /// Loading and unloading by hand. Absent when neither applies.
     fn model_menu_actions(&self, cx: &mut Context<Self>) -> Option<Div> {
         let resident = self.resident_model_id(cx);
         let can_load = !self.selected_model_id.is_empty() && resident != self.selected_model_id;

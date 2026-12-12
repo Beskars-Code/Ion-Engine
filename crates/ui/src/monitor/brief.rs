@@ -1,5 +1,3 @@
-//! Hardware in brief, for screens that are about something else.
-
 use gpui::{Div, ParentElement, Styled, div, px};
 
 use super::limits;
@@ -9,7 +7,6 @@ use crate::ui::{self, Severity};
 
 const PERCENT: f32 = 100.0;
 
-/// The GPU's name without its vendor prefix.
 pub fn gpu_name(store: &TelemetryStore) -> Option<String> {
     let name = &store.snapshot()?.gpu.as_ref()?.name;
     let short = name
@@ -19,7 +16,6 @@ pub fn gpu_name(store: &TelemetryStore) -> Option<String> {
     Some(short.to_owned())
 }
 
-/// Stacked gauges for a narrow column.
 pub fn gauges(store: &TelemetryStore) -> Div {
     let column = div().flex().flex_col().gap_3();
     let Some(snapshot) = store.snapshot() else {

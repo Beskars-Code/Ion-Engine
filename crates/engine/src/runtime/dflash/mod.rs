@@ -1,17 +1,16 @@
-//! DFlash2 uses the target's embeddings and LM head. Only accepted target
-//! hidden states enter its per-sequence attention window.
-
 mod graphs;
 mod weights;
 
 use std::mem::offset_of;
 
-use ion_hal::{DevicePtr, DiscreteVramArena, MemoryBackend, Region, Stream};
+use ion_hal::{
+    DevicePtr, DiscreteVramArena, Event, MemoryBackend, Region, Stream, TieredHostOffload,
+};
 use ion_kernels::KernelOps;
 use ion_kernels::linear::{
     Bf16CublasLt, LinearBackend, LinearWeights, Nvfp4Gemv, WeightFormat, backend_for,
 };
-use ion_kernels::ops::{DflashScalar, RmsNormArgs, SparseProposal};
+use ion_kernels::ops::{DflashScalar, DflashTreeParams, RmsNormArgs, SparseProposal};
 use ion_model::ModelError;
 
 use crate::error::{EngineError, Result};
@@ -26,16 +25,15 @@ const DRAFT: usize = BLOCK - 1;
 const LAYERS: usize = 5;
 const RANK: usize = 256;
 const VOCAB: usize = 248320;
-const WINDOW: usize = 2048;
+pub(super) const WINDOW: usize = 2048;
 const MAX_POSITION: usize = 1 << 20;
 const COMMIT_ROWS: usize = 128;
 const KV_PLANE: usize = WINDOW * KV * size_of::<u16>();
 const SLOT_BYTES: usize = LAYERS * 2 * KV_PLANE;
-// Bf16CublasLt's shared per-handle cuBLASLt workspace in ion-hal.
+pub(super) const CONTEXT_SLOT_BYTES: usize = SLOT_BYTES;
 const CUBLAS_BYTES: usize = 4 << 20;
 const TOP16_PARTIAL: usize = DRAFT * VOCAB.div_ceil(1024) * 16;
 
-// This type describes device memory only. It is never instantiated on the host.
 #[repr(C, align(256))]
 struct Buffers {
     commit_taps: [u16; BLOCK * TAPS.len() * HIDDEN],
@@ -60,6 +58,7 @@ struct Buffers {
     tree_ids: [u32; 16],
     tree_parents: [i32; 16],
     graph_params: [u64; 4],
+    tree_params: DflashTreeParams,
 }
 
 #[derive(Default)]
@@ -101,9 +100,6 @@ fn resident_bytes(weights: &Layout<'_>, workspace: usize) -> Result<(u64, u64)> 
     Ok((total, weights.pinned_bytes() as u64))
 }
 
-/// Device and mapped pinned-host bytes required by the selected drafter. Includes
-/// scratch, target-head logits, and all KV cache slots (including snapshots).
-/// Target hidden-state tap capture is reserved by the caller.
 pub fn dflash_memory(
     checkpoint_spec: &str,
     max_context: usize,
@@ -120,6 +116,9 @@ pub(super) struct Dflash {
     weights: Resident,
     buffers: Region,
     cache: Region,
+    _tree_host_arena: TieredHostOffload,
+    tree_host_pinned: Region,
+    tree_ready: Event,
     ops: KernelOps,
     bf16: Bf16CublasLt,
     nvfp4: Nvfp4Gemv,
@@ -131,6 +130,14 @@ pub(super) struct Dflash {
 }
 
 impl Dflash {
+    pub(super) fn prefill_skip(rows: usize, discarded: usize) -> usize {
+        if discarded >= rows {
+            return rows;
+        }
+        let first = rows.saturating_sub(WINDOW);
+        first + discarded.saturating_sub(first) / COMMIT_ROWS * COMMIT_ROWS
+    }
+
     pub fn load(spec: &str, max_context: usize, slots: usize) -> Result<Self> {
         let workspace = workspace_bytes(max_context, slots)?;
         let (index, format) = checkpoint(spec)?;
@@ -140,6 +147,9 @@ impl Dflash {
         let mut arena = DiscreteVramArena::new(workspace)?;
         let buffers = arena.reserve(size_of::<Buffers>(), 256)?;
         let cache = arena.reserve(slots * SLOT_BYTES, 256)?;
+        let mut tree_host_arena = TieredHostOffload::new(512)?;
+        let tree_host_pinned = tree_host_arena.reserve(128, 256)?;
+        let tree_ready = Event::new_sync_only()?;
         let bf16 = Bf16CublasLt::new();
         bf16.warmup()?;
         Ok(Self {
@@ -147,6 +157,9 @@ impl Dflash {
             weights,
             buffers,
             cache,
+            _tree_host_arena: tree_host_arena,
+            tree_host_pinned,
+            tree_ready,
             bf16,
             nvfp4: Nvfp4Gemv::without_dequant_workspace(),
             ops: KernelOps::load()?,
@@ -176,13 +189,25 @@ impl Dflash {
         Ok(self.cache.device_ptr().offset(slot * SLOT_BYTES))
     }
 
-    pub fn copy_context(&self, src_slot: usize, dst_slot: usize, stream: &Stream) -> Result<()> {
-        let src = self.slot(src_slot)?;
-        let dst = self.slot(dst_slot)?;
-        if src_slot != dst_slot {
-            // SAFETY: both full slots belong to this cache and are disjoint.
-            unsafe { dst.copy_from_device_async(src, SLOT_BYTES, stream)? };
-        }
+    pub fn save_context(&self, slot: usize, dst: &Region, stream: &Stream) -> Result<()> {
+        self.slot(slot)?;
+        unsafe {
+            dst.copy_range_from_region_async(0, &self.cache, slot * SLOT_BYTES, SLOT_BYTES, stream)?
+        };
+        Ok(())
+    }
+
+    pub fn restore_context(&self, slot: usize, src: &Region, stream: &Stream) -> Result<()> {
+        self.slot(slot)?;
+        unsafe {
+            self.cache.copy_range_from_region_async(
+                slot * SLOT_BYTES,
+                src,
+                0,
+                SLOT_BYTES,
+                stream,
+            )?
+        };
         Ok(())
     }
 
@@ -240,11 +265,6 @@ impl Dflash {
         Ok(())
     }
 
-    /// Project accepted target rows into all five layer-specific draft KV windows.
-    ///
-    /// # Safety
-    /// `taps` must contain `rows` contiguous rows of five BF16 target hidden
-    /// states, live until the stream completes. Drive a drafter on one ordered stream.
     pub unsafe fn commit(
         &mut self,
         slot: usize,
@@ -259,8 +279,6 @@ impl Dflash {
         if slot == 0 && (1..=BLOCK).contains(&rows) {
             let params = buf!(self, graph_params);
             let staged = buf!(self, commit_taps);
-            // Only the fixed device address enters the graph. Taps can come
-            // from any offset of the verifier/prefill feature buffer.
             unsafe {
                 staged.copy_from_device_async(taps, rows * tap_width * 2, stream)?;
                 self.ops
@@ -274,7 +292,6 @@ impl Dflash {
             }
             return Ok(());
         }
-        // Rows older than the last complete window have no visible cache entries.
         let first = rows.saturating_sub(WINDOW);
         for start in (first..rows).step_by(COMMIT_ROWS) {
             let count = (rows - start).min(COMMIT_ROWS);
@@ -292,10 +309,6 @@ impl Dflash {
         Ok(())
     }
 
-    /// Commits a non-contiguous accepted root-to-leaf tree path from `taps` into DFlash2 KV.
-    ///
-    /// # Safety
-    /// `taps` holds `[<= 16, 5 * 2048]` BF16 target hidden states live on `stream`.
     pub unsafe fn commit_tree(
         &mut self,
         slot: usize,
@@ -336,11 +349,6 @@ impl Dflash {
         Ok(())
     }
 
-    /// Proposes a dynamic 16-node speculative tree (`[u32; 16]` tokens, `[i32; 16]` parents)
-    /// using the already-computed DFlash2 top-16 unary + bigram selector in one captured graph.
-    ///
-    /// # Safety
-    /// Same device-pointer contracts as `draft`.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn draft_tree(
         &mut self,
@@ -380,6 +388,199 @@ impl Dflash {
         Ok((ids, parents))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn propose_tree_verify_async(
+        &mut self,
+        slot: usize,
+        params: DflashTreeParams,
+        target_embedding: DevicePtr,
+        target_lm_head: &LinearWeights,
+        target_token_ids: DevicePtr,
+        target_decode_pos: DevicePtr,
+        target_tree_meta: DevicePtr,
+        target_sample_seed: DevicePtr,
+        stream: &Stream,
+    ) -> Result<()> {
+        let cache = self.slot(slot)?;
+        self.check_context((params.pos as usize).saturating_add(1))?;
+        if params.anchor as usize >= VOCAB {
+            return Err(EngineError::InvalidTokenId {
+                token: params.anchor,
+                vocab_size: VOCAB as u32,
+            });
+        }
+        if (target_lm_head.in_features, target_lm_head.out_features) != (HIDDEN, VOCAB) {
+            return Err(EngineError::InvalidWeight {
+                name: "target lm_head".into(),
+                detail: format!("DFlash2 requires [{VOCAB}, {HIDDEN}]"),
+            });
+        }
+        self.graphs.bind_target(target_embedding, target_lm_head);
+        self.graphs.bind_fused_tree(
+            target_token_ids,
+            target_decode_pos,
+            target_tree_meta,
+            target_sample_seed,
+        );
+        if target_lm_head.format != WeightFormat::Bf16
+            && self
+                .quant_head
+                .as_ref()
+                .is_none_or(|b| b.format() != target_lm_head.format)
+        {
+            self.quant_head = Some(backend_for(target_lm_head.format));
+        }
+        let tparams = buf!(self, tree_params);
+        unsafe {
+            self.ops.dflash_set_tree_params(stream, tparams, params)?;
+        }
+        if slot == 0 {
+            let next = self.graphs.proposal[3].execute(stream, || unsafe {
+                self.record_draft_tree_verify(
+                    stream,
+                    cache,
+                    tparams,
+                    target_embedding,
+                    target_lm_head,
+                    target_token_ids,
+                    target_decode_pos,
+                    target_tree_meta,
+                    target_sample_seed,
+                )
+            })?;
+            if let Some(state) = next {
+                self.graphs.proposal[3] = state;
+            }
+        } else {
+            unsafe {
+                self.record_draft_tree_verify(
+                    stream,
+                    cache,
+                    tparams,
+                    target_embedding,
+                    target_lm_head,
+                    target_token_ids,
+                    target_decode_pos,
+                    target_tree_meta,
+                    target_sample_seed,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn enqueue_tree_verify_readback(&self, stream: &Stream, early: bool) -> Result<()> {
+        const IDS_BYTES: usize = size_of::<[u32; 16]>();
+        const { assert!(offset_of!(Buffers, tree_parents) == offset_of!(Buffers, tree_ids) + IDS_BYTES) };
+        let src_tree = self.buffers.subregion(
+            offset_of!(Buffers, tree_ids),
+            IDS_BYTES + size_of::<[i32; 16]>(),
+        )?;
+        unsafe {
+            self.tree_host_pinned
+                .copy_from_region_async(&src_tree, src_tree.bytes(), stream)?;
+        }
+        if early {
+            self.tree_ready.record(stream)?;
+        }
+        Ok(())
+    }
+
+    pub fn wait_tree_verify_nodes(&self) -> Result<([u32; 16], [i32; 16])> {
+        self.tree_ready.synchronize()?;
+        unsafe { self.read_tree_verify_nodes() }
+    }
+
+    pub(super) unsafe fn read_tree_verify_nodes(&self) -> Result<([u32; 16], [i32; 16])> {
+        const IDS_BYTES: usize = size_of::<[u32; 16]>();
+        let mut raw_tree = [0u8; IDS_BYTES + size_of::<[i32; 16]>()];
+        unsafe {
+            self.tree_host_pinned.read_host_mapped(&mut raw_tree)?;
+        }
+        let (raw_ids, raw_parents) = raw_tree.split_at(IDS_BYTES);
+        let mut ids = [0u32; 16];
+        let mut parents = [0i32; 16];
+        for i in 0..16 {
+            ids[i] = u32::from_le_bytes(raw_ids[i * 4..(i + 1) * 4].try_into().unwrap());
+            parents[i] = i32::from_le_bytes(raw_parents[i * 4..(i + 1) * 4].try_into().unwrap());
+        }
+        Ok((ids, parents))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn record_draft_tree_verify(
+        &self,
+        stream: &Stream,
+        cache: DevicePtr,
+        tparams: DevicePtr,
+        target_embedding: DevicePtr,
+        target_lm_head: &LinearWeights,
+        target_token_ids: DevicePtr,
+        target_decode_pos: DevicePtr,
+        target_tree_meta: DevicePtr,
+        target_sample_seed: DevicePtr,
+    ) -> Result<()> {
+        let position: DflashScalar = tparams.into();
+        let anchor: DflashScalar = tparams.offset(4).into();
+        let x = buf!(self, residual);
+        let n = buf!(self, normed);
+        let w = &self.weights.layout;
+        unsafe {
+            self.ops.dflash_embed(stream, anchor, target_embedding, x)?;
+            for (index, layer) in w.layers.iter().enumerate() {
+                self.norm(stream, layer.input_norm, x, n, BLOCK)?;
+                let keys = cache.offset(index * 2 * KV_PLANE);
+                self.attention(stream, layer, keys, position)?;
+                self.norm(stream, layer.post_norm, x, n, BLOCK)?;
+                self.mlp(stream, layer)?;
+            }
+            self.norm(stream, w.norm, x, n, BLOCK)?;
+            let masked = n.offset(HIDDEN * 2);
+            self.project(
+                stream,
+                w.selector,
+                HIDDEN,
+                RANK,
+                masked,
+                buf!(self, selector),
+                DRAFT,
+            )?;
+            let backend: &dyn LinearBackend = if target_lm_head.format == WeightFormat::Bf16 {
+                &self.bf16
+            } else {
+                self.quant_head
+                    .as_deref()
+                    .expect("initialized target head backend")
+            };
+            backend.forward(stream, target_lm_head, masked, buf!(self, logits), DRAFT)?;
+            self.ops.dflash_top16(
+                stream,
+                buf!(self, logits),
+                buf!(self, top_ids),
+                buf!(self, top_values),
+                VOCAB as u32,
+                buf!(self, tile_ids),
+                buf!(self, tile_values),
+            )?;
+            self.ops.dflash_select_tree_verify(
+                stream,
+                tparams,
+                buf!(self, top_ids),
+                buf!(self, top_values),
+                buf!(self, selector),
+                self.weights.predecessor(),
+                self.weights.successor(),
+                buf!(self, tree_ids),
+                buf!(self, tree_parents),
+                target_token_ids,
+                target_decode_pos,
+                target_tree_meta,
+                target_sample_seed,
+            )?;
+        }
+        Ok(())
+    }
+
     unsafe fn commit_chunk(
         &self,
         stream: &Stream,
@@ -411,13 +612,6 @@ impl Dflash {
         Ok(())
     }
 
-    /// Propose seven successors to the anchor at `base_pos`. Positions strictly
-    /// before the anchor must already be committed to this slot.
-    ///
-    /// # Safety
-    /// The target embedding must be a BF16 [vocab, hidden] table. The LM head
-    /// must own valid device-resident weights for its declared format. Both
-    /// must remain live for the call. Use the same ordered stream as context commit.
     pub unsafe fn draft(
         &mut self,
         slot: usize,
@@ -449,8 +643,6 @@ impl Dflash {
             .collect())
     }
 
-    /// Reads only the realized conditional distribution at each visited selector node.
-    /// Uses the same device-pointer contracts and ordered stream as `draft`.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn draft_sparse(
         &mut self,
@@ -489,10 +681,8 @@ impl Dflash {
             };
             DRAFT
         ];
-        // SAFETY: repr(C) of u32 and f32 fields with no padding. Every bit pattern is valid.
         let bytes =
             unsafe { std::slice::from_raw_parts_mut(rows.as_mut_ptr().cast::<u8>(), BYTES) };
-        // The selector reuses the tile ID scratch after top-16 merge has finished.
         self.buffers
             .subregion(offset_of!(Buffers, tile_ids), BYTES)?
             .read_to_host_on_stream(bytes, stream)?;
@@ -561,7 +751,8 @@ impl Dflash {
         }
         let params = buf!(self, graph_params);
         let sampled = tree_temp.is_none() && sampling.temperature > 0.0;
-        let graph_idx = if tree_temp.is_some() {
+        let graph_idx = if let Some(temperature) = tree_temp {
+            self.graphs.bind_tree_temperature(temperature);
             2usize
         } else {
             usize::from(sampled)
@@ -659,28 +850,13 @@ impl Dflash {
                     .as_deref()
                     .expect("initialized target head backend")
             };
-            // Draft-only vocabulary shortlist: BPE merges are ordered by frequency, so the
-            // first 98,304 rows cover 99.7% of all draft proposals while cutting draft
-            // `lm_head` + `top16` bandwidth 2.53x. Target verification stays full-vocab lossless.
-            const DRAFT_VOCAB_SHORTLIST: usize = 98_304;
-            let draft_vocab = if target_lm_head.out_features > 131_072
-                && target_lm_head.tensor_scale == target_lm_head.tensor_scale_hi
-            {
-                DRAFT_VOCAB_SHORTLIST
-            } else {
-                target_lm_head.out_features
-            };
-            let draft_head = LinearWeights {
-                out_features: draft_vocab,
-                ..*target_lm_head
-            };
-            backend.forward(stream, &draft_head, masked, buf!(self, logits), DRAFT)?;
+            backend.forward(stream, target_lm_head, masked, buf!(self, logits), DRAFT)?;
             self.ops.dflash_top16(
                 stream,
                 buf!(self, logits),
                 buf!(self, top_ids),
                 buf!(self, top_values),
-                draft_vocab as u32,
+                VOCAB as u32,
                 buf!(self, tile_ids),
                 buf!(self, tile_values),
             )?;
@@ -745,6 +921,7 @@ impl Dflash {
                 qkv,
                 keys,
                 keys.offset(KV_PLANE),
+                buf!(self, logits),
                 buf!(self, attn),
                 pos,
             )?;
@@ -818,19 +995,12 @@ impl Dflash {
 
     unsafe fn conv_residual(&self, stream: &Stream, conv: &weights::Conv) -> Result<()> {
         unsafe {
-            self.ops.dflash_conv(
+            self.ops.dflash_conv_add(
                 stream,
                 buf!(self, projected),
                 buf!(self, coeffs),
                 self.weights.at(conv.base),
-                buf!(self, conv),
-                1,
-            )?;
-            self.ops.add_inplace(
-                stream,
                 buf!(self, residual),
-                buf!(self, conv),
-                (BLOCK * HIDDEN) as u32,
             )?;
         }
         Ok(())

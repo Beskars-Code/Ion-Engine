@@ -1,43 +1,26 @@
-//! Time-stamped sample rings behind every chart, sparkline and stat tile.
-
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-/// How long samples are kept. The longest chart range reads the whole ring.
 pub const RETENTION: Duration = Duration::from_secs(15 * 60);
 
-/// One charted quantity, stored in the unit it is displayed in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Metric {
-    /// Percent.
     GpuUtilization,
-    /// Percent of time the memory controller was busy.
     GpuMemoryActivity,
-    /// GiB in use on the device, all processes.
     VramUsed,
-    /// GiB held by the resident model.
     VramModel,
-    /// Degrees Celsius.
     Temperature,
-    /// Watts.
     Power,
-    /// Percent of the whole machine.
     Cpu,
-    /// Percent of the whole machine used by `ion serve`.
     ProcessCpu,
-    /// GiB in use on the host.
     RamUsed,
-    /// GiB resident in `ion serve`.
     ProcessRam,
-    /// Tokens per second being decoded.
     DecodeRate,
-    /// Denoising steps per second.
     StepRate,
 }
 
 const METRIC_COUNT: usize = Metric::StepRate as usize + 1;
 
-/// A sample positioned by how long ago it was taken.
 #[derive(Clone, Copy, Debug)]
 pub struct Point {
     pub age_secs: f32,
@@ -50,7 +33,6 @@ pub struct History {
 }
 
 impl History {
-    /// Appends a reading. A sensor that reported nothing leaves a gap.
     pub fn record(&mut self, metric: Metric, at: Instant, value: Option<f32>) {
         let Some(value) = value else {
             return;
@@ -69,7 +51,6 @@ impl History {
         self.rings[metric as usize].back().map(|(_, value)| *value)
     }
 
-    /// Samples taken within `span` of `now`, oldest first.
     pub fn window(&self, metric: Metric, now: Instant, span: Duration) -> Vec<Point> {
         self.rings[metric as usize]
             .iter()

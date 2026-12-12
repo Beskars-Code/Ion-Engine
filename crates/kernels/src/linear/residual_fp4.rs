@@ -1,15 +1,13 @@
-//! Small-batch (`M <= 16`) Blackwell FP4xFP4 projections with a second FP4 pass for the activation residual.
 use std::ffi::c_void;
 
 use ion_hal::{DevicePtr, DiscreteVramArena, LaunchConfig, MemoryBackend, Module, Region, Stream};
 
-use super::LinearWeights;
+use super::nvfp4::Nvfp4Projection;
+use super::{LinearLayout, LinearWeights};
 use crate::{Result, images};
 
 pub(super) const MAX_ROWS: usize = 16;
 pub(super) const MAX_WIDTH: usize = 2048;
-// Two passes of half-byte values (total 1 byte/element) and two one-byte scales per group of 16
-// (total 1/8 byte/element), plus one FP32 scale per row.
 const MAX_CODE_BYTES: usize = MAX_ROWS * MAX_WIDTH;
 const MAX_SCALE_BYTES: usize = MAX_CODE_BYTES / 8;
 pub const DENSE_RESIDUAL_WORKSPACE_BYTES: usize =
@@ -29,13 +27,14 @@ impl ResidualFp4 {
     }
 
     pub fn supports(weights: &LinearWeights, tokens: usize) -> bool {
-        weights.layout == super::LinearLayout::RowMajor
-            && (5..=MAX_ROWS).contains(&tokens)
+        matches!(
+            weights.layout,
+            LinearLayout::RowMajor | LinearLayout::Nvfp4TilePlanes
+        ) && (5..=MAX_ROWS).contains(&tokens)
             && weights.in_features == 2048
             && matches!(weights.out_features, 4096 | 8192)
     }
 
-    /// Both kernels enqueue on the target runtime's stream and reuse the same scratch region.
     pub unsafe fn forward(
         &self,
         stream: &Stream,
@@ -50,7 +49,6 @@ impl ResidualFp4 {
         }
     }
 
-    /// Packs `x` once into `self.scratch` and projects two weight matrices sharing `x`.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn forward_pair(
         &self,
@@ -65,12 +63,51 @@ impl ResidualFp4 {
         let rows = tokens as u32;
         unsafe {
             self.pack_x(stream, x, rows, w1.in_features as u32)?;
+            if rows > 8 {
+                return self.project_packed_pair(stream, (w1, y1), (w2, y2), rows);
+            }
             self.project_packed(stream, w1, y1, rows)?;
             self.project_packed(stream, w2, y2, rows)
         }
     }
 
-    /// Packs `x` once into `self.scratch` and projects three weight matrices sharing `x`.
+    unsafe fn project_packed_pair(
+        &self,
+        stream: &Stream,
+        first: (&LinearWeights, DevicePtr),
+        second: (&LinearWeights, DevicePtr),
+        rows: u32,
+    ) -> Result<()> {
+        let codes = self.scratch.device_ptr();
+        let scales = codes.offset(MAX_CODE_BYTES);
+        let row_scales = scales.offset(MAX_SCALE_BYTES);
+        let width = first.0.in_features as u32;
+        let tiles = (first.0.out_features / 16 + second.0.out_features / 16) as u32;
+        let first = Nvfp4Projection::new(first.0, first.1);
+        let second = Nvfp4Projection::new(second.0, second.1);
+        let mut params = [
+            (&raw const first).cast_mut().cast::<c_void>(),
+            (&raw const second).cast_mut().cast(),
+            (&raw const codes.0).cast_mut().cast(),
+            (&raw const scales.0).cast_mut().cast(),
+            (&raw const row_scales.0).cast_mut().cast(),
+            (&raw const rows).cast_mut().cast(),
+            (&raw const width).cast_mut().cast(),
+        ];
+        unsafe {
+            self.module.function(c"ion_dense_a4r_m16_pair")?.launch(
+                stream,
+                LaunchConfig {
+                    grid: [tiles, 1, 1],
+                    block: [128, 1, 1],
+                    shared_mem_bytes: 128 * 32,
+                },
+                &mut params,
+            )?;
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn forward_triple(
         &self,
@@ -132,13 +169,7 @@ impl ResidualFp4 {
         let width = weights.in_features as u32;
         let outputs = weights.out_features as u32;
         let weight_scales = weights.scales.expect("NVFP4 linear requires block scales");
-        let block_threads: u32 = if width <= 512 {
-            64
-        } else if outputs <= 1024 {
-            256
-        } else {
-            128
-        };
+        let block_threads = 128;
         let mut project = [
             (&raw const weights.data.0).cast_mut().cast::<c_void>(),
             (&raw const weight_scales.0).cast_mut().cast(),
@@ -153,10 +184,11 @@ impl ResidualFp4 {
             (&raw const width).cast_mut().cast(),
         ];
         let use_m16 = rows > 8;
-        let fn_name = if use_m16 {
-            c"ion_dense_a4r_m16"
-        } else {
-            c"ion_dense_a4r"
+        let fn_name = match (use_m16, weights.layout == LinearLayout::Nvfp4TilePlanes) {
+            (true, true) => c"ion_dense_a4r_m16_planes",
+            (true, false) => c"ion_dense_a4r_m16",
+            (false, true) => c"ion_dense_a4r_planes",
+            (false, false) => c"ion_dense_a4r",
         };
         unsafe {
             self.module.function(fn_name)?.launch(

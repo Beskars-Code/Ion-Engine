@@ -13,8 +13,6 @@ pub(super) enum GraphState {
 }
 
 impl GraphState {
-    /// Warm the exact library shape on its first real input. Capture on the next
-    /// call and replay immediately, so every input executes exactly once.
     pub fn execute(
         &self,
         stream: &Stream,
@@ -26,7 +24,6 @@ impl GraphState {
                 Ok(Some(Self::Warm))
             }
             Self::Warm => {
-                stream.synchronize()?;
                 let capture = GraphCapture::begin(stream)?;
                 record()?;
                 let graph = capture.finish()?;
@@ -41,8 +38,6 @@ impl GraphState {
     }
 }
 
-/// The target tables are supplied by the caller. All other graph addresses
-/// belong to this drafter and are stable until it drops.
 #[derive(PartialEq, Eq)]
 struct TargetBinding {
     embedding: DevicePtr,
@@ -53,10 +48,20 @@ struct TargetBinding {
     scale_bits: [u32; 2],
 }
 
+#[derive(PartialEq, Eq)]
+struct FusedTreeBinding {
+    token_ids: DevicePtr,
+    decode_pos: DevicePtr,
+    tree_meta: DevicePtr,
+    sample_seed: DevicePtr,
+}
+
 #[derive(Default)]
 pub(super) struct Graphs {
     target: Option<TargetBinding>,
-    pub proposal: [GraphState; 3],
+    fused_tree: Option<FusedTreeBinding>,
+    tree_temp_bits: u32,
+    pub proposal: [GraphState; 4],
     pub commit: [GraphState; BLOCK],
 }
 
@@ -73,6 +78,33 @@ impl Graphs {
         if self.target.as_ref() != Some(&binding) {
             self.proposal = Default::default();
             self.target = Some(binding);
+        }
+    }
+
+    pub fn bind_tree_temperature(&mut self, temperature: f32) {
+        let bits = temperature.to_bits();
+        if self.tree_temp_bits != bits {
+            self.proposal[2] = GraphState::Cold;
+            self.tree_temp_bits = bits;
+        }
+    }
+
+    pub fn bind_fused_tree(
+        &mut self,
+        token_ids: DevicePtr,
+        decode_pos: DevicePtr,
+        tree_meta: DevicePtr,
+        sample_seed: DevicePtr,
+    ) {
+        let binding = FusedTreeBinding {
+            token_ids,
+            decode_pos,
+            tree_meta,
+            sample_seed,
+        };
+        if self.fused_tree.as_ref() != Some(&binding) {
+            self.proposal[3] = GraphState::Cold;
+            self.fused_tree = Some(binding);
         }
     }
 }

@@ -1,10 +1,7 @@
-//! `ion`: probe the GPU, plan a model onto it, and (as milestones land) serve,
-//! benchmark, and verify it.
-
 mod client;
 mod commands;
 mod report;
-use server::ReasoningEffort;
+use server::{ReasoningEffort, ReasoningFormat};
 mod server;
 mod session;
 mod tui;
@@ -13,8 +10,8 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
-use ion_engine::MeshSampling;
 use ion_engine::media::StageSampling;
+use ion_engine::{MeshSampling, SamplingParams};
 
 #[derive(Parser)]
 #[command(
@@ -23,8 +20,7 @@ use ion_engine::media::StageSampling;
     about = "Rust + CUDA inference engine for text, images, video and 3D meshes"
 )]
 struct Cli {
-    /// CUDA device ordinal.
-    #[arg(long, global = true, default_value_t = 0)]
+    #[arg(long, global = true, default_value_t = 0, help = "CUDA device ordinal")]
     device: usize,
     #[command(subcommand)]
     command: Command,
@@ -32,46 +28,74 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Probe the GPU and print its capabilities and roofline ceiling.
+    #[command(about = "Probe the GPU and print its capabilities and roofline ceiling")]
     Info,
-    /// Serve text, image, video and 3D models over HTTP/SSE.
+    #[command(about = "Serve one or more text, image, video, and 3D models over HTTP/SSE")]
     Serve {
-        /// Checkpoint directory, models root (for example `Z:/models`), or HuggingFace id.
-        #[arg(required_unless_present_any = ["models_dir", "extra_models"])]
+        #[arg(required_unless_present_any = ["models_dir", "extra_models"], help = "Checkpoint directory, models root (for example `Z:/models`), or HuggingFace id")]
         model: Option<String>,
-        /// Directory scanned for text, image, video and 3D checkpoints.
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Optional models root directory scanned for text, image, video, and 3D checkpoints"
+        )]
         models_dir: Option<String>,
-        /// Additional checkpoint paths to register alongside `<model>` or `--models-dir`.
-        #[arg(long = "model")]
+        #[arg(
+            long = "model",
+            help = "Additional checkpoint paths to register alongside `<model>` or `--models-dir`"
+        )]
         extra_models: Vec<String>,
-        /// Optional initial active model id when serving multiple models.
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Optional initial active model id when serving multiple models"
+        )]
         active: Option<String>,
-        /// Defer loading any model into VRAM until the first request arrives.
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Defer loading any model into VRAM until the first request arrives"
+        )]
         lazy: bool,
         #[arg(long, default_value = "127.0.0.1:8080")]
         listen: SocketAddr,
+        #[arg(long, value_enum, default_value = "inline")]
+        reasoning_format: ReasoningFormat,
+        #[arg(
+            long,
+            help = "Directory for persisted prompt state (default: the platform cache directory under ion/prefix)"
+        )]
+        prefix_cache_dir: Option<PathBuf>,
+        #[arg(
+            long,
+            conflicts_with = "prefix_cache_dir",
+            help = "Keep prompt state in memory only"
+        )]
+        no_prefix_cache: bool,
         #[command(flatten)]
         runtime: RuntimeArgs,
     },
-    /// Generate or edit an image against `ion serve`.
+    #[command(about = "Generate or edit an image against `ion serve`")]
     Image {
-        /// Base URL of the running `ion serve` instance.
-        #[arg(long, default_value = "http://127.0.0.1:8080")]
+        #[arg(
+            long,
+            default_value = "http://127.0.0.1:8080",
+            help = "Base URL of the running `ion serve` instance"
+        )]
         url: String,
-        /// Optional target image model id (defaults to active model on server).
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Optional target image model id (defaults to active model on server)"
+        )]
         model: Option<String>,
-        /// Text prompt describing the image or edit.
-        #[arg(long)]
+        #[arg(long, help = "Text prompt describing the image or edit")]
         prompt: String,
-        /// Optional negative prompt (used when `--guidance-scale > 1.0`).
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Optional negative prompt (used when `--guidance-scale > 1.0`)"
+        )]
         negative_prompt: Option<String>,
-        /// Optional input image file(s) for editing (repeatable).
-        #[arg(long = "input-image")]
+        #[arg(
+            long = "input-image",
+            help = "Optional input image file(s) for editing (repeatable)"
+        )]
         input_images: Vec<PathBuf>,
         #[arg(long)]
         width: Option<u32>,
@@ -83,33 +107,44 @@ enum Command {
         guidance_scale: Option<f32>,
         #[arg(long)]
         seed: Option<u64>,
-        /// Named LoRA (for example `turbo-4step`, `none`) or safetensors path.
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Named LoRA (for example `turbo-4step`, `none`) or safetensors path"
+        )]
         lora: Option<String>,
         #[arg(long, default_value_t = 1.0)]
         lora_strength: f32,
-        /// Output PNG path.
-        #[arg(long, short = 'o', default_value = "ion-image.png")]
+        #[arg(
+            long,
+            short = 'o',
+            default_value = "ion-image.png",
+            help = "Output PNG path"
+        )]
         out: PathBuf,
     },
-    /// Generate a video (+ optional stereo audio) against `ion serve`.
+    #[command(about = "Generate a video (+ optional stereo audio) against `ion serve`")]
     Video {
-        /// Base URL of the running `ion serve` instance.
-        #[arg(long, default_value = "http://127.0.0.1:8080")]
+        #[arg(
+            long,
+            default_value = "http://127.0.0.1:8080",
+            help = "Base URL of the running `ion serve` instance"
+        )]
         url: String,
-        /// Optional target video model id (defaults to active model on server).
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Optional target video model id (defaults to active model on server)"
+        )]
         model: Option<String>,
-        /// Text prompt describing the scene, motion, and sound.
-        #[arg(long)]
+        #[arg(long, help = "Text prompt describing the scene, motion, and sound")]
         prompt: String,
         #[arg(long)]
         negative_prompt: Option<String>,
-        /// Optional first-frame image for image-to-video (FL2VA).
-        #[arg(long)]
+        #[arg(long, help = "Optional first-frame image for image-to-video (FL2VA)")]
         first_frame: Option<PathBuf>,
-        /// Optional last-frame image for first+last-frame video (FL2VA).
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Optional last-frame image for first+last-frame video (FL2VA)"
+        )]
         last_frame: Option<PathBuf>,
         #[arg(long)]
         width: Option<u32>,
@@ -125,38 +160,45 @@ enum Command {
         guidance_scale: Option<f32>,
         #[arg(long)]
         seed: Option<u64>,
-        /// Disable stereo audio generation.
-        #[arg(long)]
+        #[arg(long, help = "Disable stereo audio generation")]
         no_audio: bool,
         #[arg(long)]
         lora: Option<String>,
         #[arg(long, default_value_t = 1.0)]
         lora_strength: f32,
-        /// Output video path (`.avi` or `.mp4` when `ffmpeg` is installed).
-        #[arg(long, short = 'o', default_value = "ion-video.avi")]
+        #[arg(
+            long,
+            short = 'o',
+            default_value = "ion-video.avi",
+            help = "Output video path (`.avi` or `.mp4` when `ffmpeg` is installed)"
+        )]
         out: PathBuf,
     },
-    /// Generate a 3D mesh (GLB) from a prompt or images against `ion serve`.
+    #[command(about = "Generate a 3D mesh (GLB) from a prompt or images against `ion serve`")]
     Mesh {
-        /// Base URL of the running `ion serve` instance.
-        #[arg(long, default_value = "http://127.0.0.1:8080")]
+        #[arg(
+            long,
+            default_value = "http://127.0.0.1:8080",
+            help = "Base URL of the running `ion serve` instance"
+        )]
         url: String,
-        /// Optional target mesh model id (defaults to active model on server).
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Optional target mesh model id (defaults to the active mesh model on the server)"
+        )]
         model: Option<String>,
-        /// Text prompt describing the object.
-        #[arg(long, default_value = "")]
+        #[arg(long, default_value = "", help = "Text prompt describing the object")]
         prompt: String,
-        /// Use a photo or cut-out of the object instead of the prompt. Repeat for up to four views.
-        #[arg(long = "image")]
+        #[arg(
+            long = "image",
+            help = "Use a photo or cut-out of the object instead of the prompt. Repeat for up to four views"
+        )]
         images: Vec<PathBuf>,
         #[arg(long)]
         seed: Option<u64>,
-        /// Edge length of the baked textures: 1024, 2048 or 4096.
-        #[arg(long)]
+        #[arg(long, help = "Edge length of the baked textures: 1024, 2048 or 4096")]
         texture_size: Option<u32>,
-        /// Triangle budget of the mesh.
-        #[arg(long)]
+        #[arg(long, help = "Triangle budget of the mesh")]
         faces: Option<u32>,
         #[arg(long)]
         structure_steps: Option<u32>,
@@ -170,133 +212,219 @@ enum Command {
         shape_guidance: Option<f64>,
         #[arg(long)]
         texture_guidance: Option<f64>,
-        /// Output GLB path.
-        #[arg(long, short = 'o', default_value = "ion-mesh.glb")]
+        #[arg(long, short = 'o', default_value = "ion-mesh.glb", help = "Output GLB path")]
         out: PathBuf,
     },
-    /// Launch the Zed GPUI desktop studio (auto-starts a local lazy `ion serve` if needed).
+    #[command(
+        about = "Launch the Zed GPUI desktop studio (auto-starts a local lazy `ion serve` if needed)"
+    )]
     Ui {
-        /// Base URL of a running or auto-started `ion serve` instance.
-        #[arg(long, default_value = "http://127.0.0.1:8080")]
+        #[arg(
+            long,
+            default_value = "http://127.0.0.1:8080",
+            help = "Base URL of a running or auto-started `ion serve` instance"
+        )]
         url: String,
-        /// Optional models root directory for auto-starting a local lazy server.
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Optional models root directory for auto-starting a local lazy server"
+        )]
         models_dir: Option<String>,
-        /// Optional initial model id to preload on auto-start (omitted = lazy 0-VRAM start).
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Optional initial model id to preload on auto-start (omitted = lazy 0-VRAM start)"
+        )]
         active: Option<String>,
-        /// Connect only to an existing server at `--url`; never spawn a local server.
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Connect only to an existing server at `--url`; never spawn a local server"
+        )]
         no_autostart: bool,
     },
-    /// Start an interactive terminal chat UI (with live telemetry) connected to `ion serve`.
+    #[command(
+        about = "Start an interactive terminal chat UI (with live telemetry) connected to `ion serve`"
+    )]
     Chat {
-        /// Base URL of the running `ion serve` instance.
-        #[arg(long, default_value = "http://127.0.0.1:8080")]
+        #[arg(
+            long,
+            default_value = "http://127.0.0.1:8080",
+            help = "Base URL of the running `ion serve` instance"
+        )]
         url: String,
-        /// Optional one-shot prompt (streams reply to stdout and prints telemetry to stderr).
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Optional one-shot prompt (streams reply to stdout and prints telemetry to stderr)"
+        )]
         prompt: Option<String>,
-        /// Optional system prompt prepended to the conversation.
-        #[arg(long)]
+        #[arg(long, help = "Optional system prompt prepended to the conversation")]
         system: Option<String>,
-        /// Maximum generated tokens per reply.
-        #[arg(long, default_value_t = 512)]
+        #[arg(
+            long,
+            default_value_t = 512,
+            help = "Maximum generated tokens per reply"
+        )]
         max_tokens: u32,
-        /// Sampling temperature (`0.0` for greedy decoding).
-        #[arg(long, default_value_t = 0.7)]
+        #[arg(
+            long,
+            default_value_t = 0.7,
+            help = "Sampling temperature (`0.0` for greedy decoding)"
+        )]
         temperature: f32,
-        /// Select the Qwen4 reasoning prompt for this conversation.
-        #[arg(long, value_enum)]
+        #[arg(
+            long,
+            value_enum,
+            help = "Select the Qwen4 reasoning prompt for this conversation"
+        )]
         reasoning_effort: Option<ReasoningEffort>,
     },
-    /// Run autonomous chat benchmarks against `ion serve`, or offline roofline benchmarks on `<model>`.
+    #[command(
+        about = "Run autonomous chat benchmarks against `ion serve`, or offline roofline benchmarks on `<model>`"
+    )]
     Bench {
-        /// Optional checkpoint for offline GPU roofline benchmarking; omit to benchmark a running `ion serve`.
+        #[arg(
+            help = "Optional checkpoint for offline GPU roofline benchmarking; omit to benchmark a running `ion serve`"
+        )]
         model: Option<String>,
-        /// Base URL of the running `ion serve` instance (used when `<model>` is omitted).
-        #[arg(long, default_value = "http://127.0.0.1:8080")]
+        #[arg(
+            long,
+            default_value = "http://127.0.0.1:8080",
+            help = "Base URL of the running `ion serve` instance (used when `<model>` is omitted)"
+        )]
         url: String,
-        /// Max concurrent chat requests in the server burst benchmark.
-        #[arg(long, default_value_t = 4)]
+        #[arg(
+            long,
+            default_value_t = 4,
+            help = "Max concurrent chat requests in the server burst benchmark"
+        )]
         concurrency: u32,
-        /// Benchmark five independent single-stream prompts using chat sampling.
-        #[arg(long, conflicts_with_all = ["model", "concurrency"])]
+        #[arg(long, conflicts_with_all = ["model", "concurrency"], help = "Benchmark five independent single-stream prompts using chat sampling")]
         representative: bool,
-        /// Measure single-stream decode throughput on all 164 HumanEval prompts, greedy with reasoning off.
-        #[arg(long, conflicts_with_all = ["model", "representative", "concurrency", "reasoning_effort", "prompt_tokens", "RuntimeArgs", "device"])]
+        #[arg(long, conflicts_with_all = ["model", "representative", "concurrency", "reasoning_effort", "prompt_tokens", "RuntimeArgs", "device"], help = "Measure single-stream decode throughput on all 164 HumanEval prompts, greedy with reasoning off")]
         human_eval: bool,
-        /// Ask for only the implementation statements inside each HumanEval function.
-        #[arg(long, requires = "human_eval")]
+        #[arg(
+            long,
+            requires = "human_eval",
+            help = "Ask for only the implementation statements inside each HumanEval function"
+        )]
         body_only: bool,
-        /// Qwen4 reasoning effort for the representative chat prompts.
-        #[arg(long, value_enum, requires = "representative")]
+        #[arg(
+            long,
+            value_enum,
+            requires = "representative",
+            help = "Qwen4 reasoning effort for the representative chat prompts"
+        )]
         reasoning_effort: Option<ReasoningEffort>,
         #[arg(long, default_value_t = 512)]
         prompt_tokens: u32,
-        /// Output token cap per request (512 for HumanEval).
         #[arg(
+            help = "Output token cap per request (512 for HumanEval)",
             long,
             default_value_t = 128,
             default_value_if("human_eval", "true", "512")
         )]
         gen_tokens: u32,
+        #[arg(
+            long,
+            requires = "model",
+            help = "Offline sampling temperature (0 = greedy)"
+        )]
+        temperature: Option<f32>,
+        #[arg(
+            long,
+            requires = "model",
+            help = "Offline nucleus sampling cutoff (default 1)"
+        )]
+        top_p: Option<f32>,
+        #[arg(
+            long,
+            requires = "model",
+            help = "Offline top-k sampling cutoff (0 = uncapped)"
+        )]
+        top_k: Option<u32>,
+        #[arg(long, requires = "model", help = "Offline sampling seed")]
+        seed: Option<u64>,
         #[command(flatten)]
         runtime: RuntimeArgs,
     },
-    /// Compare layer activations and logits with a PyTorch reference dump.
+    #[command(about = "Compare layer activations and logits with a PyTorch reference dump")]
     Verify {
         model: String,
-        /// Directory of tensors dumped from the PyTorch reference (see docs/architecture.md).
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Directory of tensors dumped from the PyTorch reference (see docs/architecture.md)"
+        )]
         reference: PathBuf,
-        /// Max allowed absolute error per tensor (BF16 default 5e-2, ~3 ULPs at |x|=2).
-        #[arg(long, default_value_t = 5e-2)]
+        #[arg(
+            long,
+            default_value_t = 5e-2,
+            help = "Max allowed absolute error per tensor (BF16 default 5e-2, ~3 ULPs at |x|=2)"
+        )]
         tolerance: f32,
-        /// Optional cap on routed experts kept in VRAM (the rest offload to pinned host RAM).
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Optional cap on routed experts kept in VRAM (the rest offload to pinned host RAM)"
+        )]
         max_vram_experts: Option<u64>,
-        /// Optional speculative draft depth to verify token-identical greedy output (M5).
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Optional speculative draft depth to verify token-identical greedy output (M5)"
+        )]
         speculate: Option<u32>,
     },
 }
 
-/// Sizing the planner reserves caches for.
 #[derive(Args, Clone)]
+#[command(about = "Sizing the planner reserves caches for")]
 struct RuntimeArgs {
-    /// Most sequences decoding at once.
-    #[arg(long, default_value_t = 1)]
+    #[arg(skip)]
+    prefix_cache_dir: Option<PathBuf>,
+    #[arg(long, default_value_t = 1, help = "Most sequences decoding at once")]
     max_batch: u32,
-    /// Context tokens reserved per sequence.
-    #[arg(long, default_value_t = 32_768)]
+    #[arg(
+        long,
+        default_value_t = 32_768,
+        help = "Context tokens reserved per sequence"
+    )]
     context: u64,
-    /// Optional cap on VRAM used by the planner, in MiB.
-    #[arg(long)]
+    #[arg(long, help = "Optional cap on VRAM used by the planner, in MiB")]
     vram_budget_mib: Option<u64>,
-    /// Optional cap on routed experts kept in VRAM (the rest offload to pinned host RAM).
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "Optional cap on routed experts kept in VRAM (the rest offload to pinned host RAM)"
+    )]
     max_vram_experts: Option<u64>,
-    /// Read the model's PLE tables into the OS page cache at startup.
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "Read the model's PLE tables into the OS page cache at startup"
+    )]
     preload_ple: bool,
-    /// Draft tokens per step. DFlash2 defaults to seven (its maximum). Zero disables speculation.
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "Draft tokens per step. DFlash2 defaults to seven (its maximum). Zero disables speculation"
+    )]
     speculate: Option<u32>,
-    /// DFlash2 or auxiliary language model checkpoint for speculative decoding.
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "DFlash2 or auxiliary language model checkpoint for speculative decoding"
+    )]
     draft_model: Option<String>,
-    /// Sample DFlash2 proposals from its 16-candidate selector at request temperature.
-    /// The default uses point proposals. Greedy requests always use point proposals.
-    #[arg(long, requires = "draft_model")]
+    #[arg(
+        long,
+        requires = "draft_model",
+        help = "Sample DFlash2 proposals from its 16-candidate selector at request temperature. The default uses point proposals. Greedy requests always use point proposals"
+    )]
     dflash_stochastic_proposals: bool,
-    /// Opt-in adaptive MoE router threshold (`0.0` = exact stock top-8; e.g. `0.08` drops tail
-    /// experts below `0.08 * top1_prob` beyond top-4 to reduce expert weight bandwidth).
-    #[arg(long, default_value_t = 0.0)]
+    #[arg(
+        long,
+        default_value_t = 0.0,
+        help = "Opt-in adaptive MoE router threshold (`0.0` = exact stock top-8; e.g. `0.08` drops tail experts below `0.08 * top1_prob` beyond top-4 to reduce expert weight bandwidth)"
+    )]
     router_threshold: f32,
-    /// Opt-in speculative ratio-to-mode acceptance threshold (`0.0` = 100% lossless exact;
-    /// e.g. `0.25` accepts tree draft children with `p_target(draft) >= 0.25 * p_target(target)`).
-    #[arg(long, default_value_t = 0.0)]
+    #[arg(
+        long,
+        default_value_t = 0.0,
+        help = "Opt-in speculative ratio-to-mode acceptance threshold (`0.0` = 100% lossless exact; e.g. `0.25` accepts tree draft children with `p_target(draft) >= 0.25 * p_target(target)`)"
+    )]
     spec_accept_threshold: f32,
 }
 
@@ -311,7 +439,10 @@ fn main() -> anyhow::Result<()> {
             active,
             lazy,
             listen,
-            runtime,
+            reasoning_format,
+            prefix_cache_dir,
+            no_prefix_cache,
+            mut runtime,
         } => {
             let mut specs = Vec::new();
             if let Some(m) = model {
@@ -321,7 +452,20 @@ fn main() -> anyhow::Result<()> {
                 specs.push(d);
             }
             specs.extend(extra_models);
-            commands::serve(&specs, active.as_deref(), cli.device, runtime, listen, lazy)
+            if !no_prefix_cache {
+                runtime.prefix_cache_dir = Some(prefix_cache_dir.unwrap_or_else(|| {
+                    ion_kernels::autotune::AutotuneCache::cache_dir().with_file_name("prefix")
+                }));
+            }
+            commands::serve(
+                &specs,
+                active.as_deref(),
+                cli.device,
+                runtime,
+                listen,
+                lazy,
+                reasoning_format,
+            )
         }
         Command::Image {
             url,
@@ -433,12 +577,7 @@ fn main() -> anyhow::Result<()> {
             models_dir,
             active,
             no_autostart,
-        } => commands::run_ui(
-            &url,
-            models_dir.as_deref(),
-            active.as_deref(),
-            no_autostart,
-        ),
+        } => commands::run_ui(&url, models_dir.as_deref(), active.as_deref(), no_autostart),
         Command::Chat {
             url,
             prompt,
@@ -464,9 +603,37 @@ fn main() -> anyhow::Result<()> {
             reasoning_effort,
             prompt_tokens,
             gen_tokens,
+            temperature,
+            top_p,
+            top_k,
+            seed,
             runtime,
         } => match model {
-            Some(spec) => commands::bench(&spec, cli.device, runtime, prompt_tokens, gen_tokens),
+            Some(spec) => {
+                let sampling = if temperature.is_none()
+                    && top_p.is_none()
+                    && top_k.is_none()
+                    && seed.is_none()
+                {
+                    SamplingParams::greedy()
+                } else {
+                    SamplingParams {
+                        temperature: temperature.unwrap_or(0.0),
+                        top_p: top_p.unwrap_or(1.0),
+                        top_k: top_k.unwrap_or(0),
+                        seed,
+                        logit_options: None,
+                    }
+                };
+                commands::bench(
+                    &spec,
+                    cli.device,
+                    runtime,
+                    prompt_tokens,
+                    gen_tokens,
+                    sampling,
+                )
+            }
             None => {
                 use client::bench_suite::PromptSuite;
                 let suite = if human_eval {

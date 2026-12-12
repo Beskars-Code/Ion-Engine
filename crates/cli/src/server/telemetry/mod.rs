@@ -1,15 +1,10 @@
-//! Live telemetry for `GET /v1/telemetry`: hardware readings, engine status,
-//! per-model stats, and the recent-requests log.
-//!
-//! Telemetry never fails a request: an unavailable sensor serializes as `null`.
-
 mod recorder;
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use ion_engine::ModelRegistry;
-use ion_hal::{GpuSample, HardwareMonitor, HostSample};
+use ion_engine::{ModelRegistry, ProgressStage};
+use ion_hal::{GpuSample, HardwareMonitor, HardwareSample, HostSample};
 use ion_model::{ModelKind, ModelManifest};
 use serde::Serialize;
 
@@ -17,7 +12,8 @@ use super::worker::ServerStatusSnapshot;
 use recorder::{LiveCounters, ModelStats, RequestEntry};
 pub use recorder::{Outcome, Recorder, RequestRecord};
 
-/// Response body of `GET /v1/telemetry`.
+const HARDWARE_SAMPLE_TTL: Duration = Duration::from_secs(1);
+
 #[derive(Serialize)]
 pub struct TelemetrySnapshot {
     server: ServerInfo,
@@ -87,36 +83,52 @@ struct ModelTelemetry {
     last_steps_per_s: Option<f64>,
 }
 
-/// Owns the hardware sampler and the recorder behind `GET /v1/telemetry`.
 pub struct Telemetry {
     started: Instant,
-    hardware: Mutex<HardwareMonitor>,
+    hardware: Mutex<HardwareSampler>,
     recorder: Recorder,
 }
 
+struct HardwareSampler {
+    monitor: HardwareMonitor,
+    last_sample: Option<(Instant, HardwareSample)>,
+}
+
+impl HardwareSampler {
+    fn sample(&mut self) -> HardwareSample {
+        if let Some((sampled_at, sample)) = &self.last_sample
+            && sampled_at.elapsed() < HARDWARE_SAMPLE_TTL
+        {
+            return sample.clone();
+        }
+        let sample = self.monitor.sample();
+        self.last_sample = Some((Instant::now(), sample.clone()));
+        sample
+    }
+}
+
 impl Telemetry {
-    /// Starts sampling the GPU behind CUDA device `ordinal`.
     pub fn new(ordinal: usize) -> Self {
         Self {
             started: Instant::now(),
-            hardware: Mutex::new(HardwareMonitor::new(ordinal)),
+            hardware: Mutex::new(HardwareSampler {
+                monitor: HardwareMonitor::new(ordinal),
+                last_sample: None,
+            }),
             recorder: Recorder::default(),
         }
     }
 
-    /// The handle workers and the hub record loads and requests through.
     pub fn recorder(&self) -> &Recorder {
         &self.recorder
     }
 
-    /// Marks `model_id` as loading and returns when the load began.
     pub fn load_started(&self, model_id: &str) -> Instant {
-        let vram_before_load_bytes = self.hardware().vram_used_bytes();
+        let vram_before_load_bytes = self.hardware().monitor.vram_used_bytes();
         self.recorder.load_started(model_id, vram_before_load_bytes);
         Instant::now()
     }
 
-    /// Assembles the snapshot around the engine status the hub just read.
     pub fn snapshot(
         &self,
         registry: &ModelRegistry,
@@ -153,7 +165,7 @@ impl Telemetry {
         }
     }
 
-    fn hardware(&self) -> MutexGuard<'_, HardwareMonitor> {
+    fn hardware(&self) -> MutexGuard<'_, HardwareSampler> {
         self.hardware.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -162,14 +174,17 @@ fn model_state(model_id: &str, engine: &ServerStatusSnapshot, loading: Option<&s
     if engine.model_id == model_id {
         return ModelState::Resident;
     }
-    if loading == Some(model_id) {
+    if loading == Some(model_id)
+        || engine
+            .active_job
+            .as_ref()
+            .is_some_and(|job| job.stage == ProgressStage::Switching && job.model_id == model_id)
+    {
         return ModelState::Loading;
     }
     ModelState::Idle
 }
 
-/// A text engine reports its own VRAM; a media model is measured as the device
-/// VRAM it added since just before its load.
 fn resident_vram_bytes(
     kind: ModelKind,
     stats: &ModelStats,

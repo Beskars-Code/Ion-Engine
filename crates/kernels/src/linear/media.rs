@@ -1,14 +1,9 @@
-//! Row-chunked Tensor-Core linear executor for diffusion, vision, and VLM layers.
-//!
-//! Handles BF16, FP16, F32, per-tensor FP8 (`qwen-image-2.1`), per-channel INT8
-//! plus optional Regular-Hadamard `convrot` (`qwen3vl-8b`), ComfyUI NVFP4-AWQ
-//! (`qwen3vl-32b`), Sfumato NVFP4 plus SmoothQuant and Rank-32 BF16 SVDQuant
-//! (`minimax-h3`), and runtime LoRA deltas in bounded disjoint scratch arenas.
-
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
-use ion_hal::{CublasLt, DevicePtr, DiscreteVramArena, LaunchConfig, MemoryBackend, Module, Region, Stream};
+use ion_hal::{
+    CublasLt, DevicePtr, DiscreteVramArena, LaunchConfig, MemoryBackend, Module, Region, Stream,
+};
 
 use crate::error::{KernelError, Result};
 use crate::images;
@@ -37,7 +32,6 @@ fn force_nvfp4_dequant() -> bool {
     })
 }
 
-/// Quantized or dense weight descriptor for one media projection.
 #[derive(Clone, Copy, Debug)]
 pub enum MediaWeightEncoding {
     Bf16,
@@ -53,16 +47,12 @@ pub enum MediaWeightEncoding {
     Nvfp4 {
         scales: DevicePtr,
         tensor_scale: f32,
-        /// Swap high/low 4-bit nibbles on GPU (true for ComfyUI NVFP4-AWQ, false for Sfumato).
         nibble_swap: bool,
-        /// Optional SmoothQuant (`smooth_scale`, divide) or AWQ (`pre_quant_scale`, multiply).
         input_scale: Option<(DevicePtr, bool)>,
-        /// Optional Rank-R BF16 SVDQuant residual branch (`lora_down [r, in]`, `lora_up [out, r]`).
         svd_branch: Option<LoraBranch>,
     },
 }
 
-/// Optional BF16 low-rank branch `y[:, col_offset..col_offset+out] += scale * (x @ a^T) @ b^T`.
 #[derive(Clone, Copy, Debug)]
 pub struct LoraBranch {
     pub a: DevicePtr,
@@ -84,7 +74,42 @@ pub struct MediaLinearWeight {
     pub encoding: MediaWeightEncoding,
 }
 
-/// Reusable scratch + `cuBLASLt` runner for media/VLM linear projections.
+#[derive(Clone, Copy)]
+pub struct ScaledMediaWeight {
+    pub weight: MediaLinearWeight,
+    pub output_scales: Option<DevicePtr>,
+}
+
+impl From<&MediaLinearWeight> for ScaledMediaWeight {
+    fn from(weight: &MediaLinearWeight) -> Self {
+        Self {
+            weight: *weight,
+            output_scales: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputTransform {
+    None,
+    ConvRot,
+    ChannelScale(DevicePtr, bool),
+    Fp8,
+    Nvfp4 {
+        scale: Option<(DevicePtr, bool)>,
+        residual: bool,
+    },
+}
+
+struct PackedNvfp4 {
+    codes: DevicePtr,
+    scales: DevicePtr,
+    row_scales: DevicePtr,
+    residual: bool,
+}
+
+type Projection<'a> = (ScaledMediaWeight, DevicePtr, &'a [LoraBranch]);
+
 pub struct MediaLinearRunner {
     cublas: CublasLt,
     dense_a4: Option<Module>,
@@ -92,7 +117,6 @@ pub struct MediaLinearRunner {
     dequant_buf: Region,
     act_buf: Region,
     lora_mid_buf: Region,
-    /// 256-byte scratch holding `[amax_f32 @ 0, act_scale_f32 @ 64, one_f32 @ 128]`.
     fp8_scalars: Region,
 }
 
@@ -128,162 +152,20 @@ impl MediaLinearRunner {
         &self.cublas
     }
 
-    /// Computes `y[tokens, out] = x[tokens, in] @ W^T + bias + sum(loras)` in BF16.
-    ///
-    /// Automatically chunks along the token dimension so transformed activations
-    /// and low-rank intermediates always stay inside their disjoint 32 MiB scratch
-    /// arenas regardless of sequence length.
-    ///
-    /// # Safety
-    /// All device pointers in `w`, `loras`, `x`, and `y` must be valid until `stream` finishes.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn forward(
         &self,
         ops: &KernelOps,
         stream: &Stream,
-        w: &MediaLinearWeight,
+        w: impl Into<ScaledMediaWeight>,
         x: DevicePtr,
         y: DevicePtr,
         tokens: usize,
         loras: &[LoraBranch],
     ) -> Result<()> {
-        if tokens == 0 {
-            return Ok(());
-        }
-        if w.in_features == 0 || w.out_features == 0 {
-            return Err(KernelError::InvalidArgs(format!(
-                "zero linear dimension ({}x{})",
-                w.out_features, w.in_features
-            )));
-        }
-        let in_row_bytes = w
-            .in_features
-            .checked_mul(2)
-            .ok_or_else(|| KernelError::InvalidArgs("in_features byte overflow".into()))?;
-        let out_row_bytes = w
-            .out_features
-            .checked_mul(2)
-            .ok_or_else(|| KernelError::InvalidArgs("out_features byte overflow".into()))?;
-
-        let svd_branch = match w.encoding {
-            MediaWeightEncoding::Nvfp4 { svd_branch, .. } => svd_branch,
-            _ => None,
-        };
-        let mut max_rank = 0usize;
-        for b in svd_branch.iter().chain(loras.iter()) {
-            validate_lora_branch(b, w)?;
-            max_rank = max_rank.max(b.rank);
-        }
-
-        let use_native_nvfp4 = self.can_use_native_nvfp4(w);
-        let use_native_fp8 = matches!(w.encoding, MediaWeightEncoding::Fp8Tensorwise { .. })
-            && !force_fp8_dequant()
-            && tokens >= 16
-            && tokens % 16 == 0
-            && w.in_features % 16 == 0
-            && w.out_features % 16 == 0;
-        let needs_act_scratch = matches!(
-            w.encoding,
-            MediaWeightEncoding::Int8Channelwise {
-                convrot_256: true,
-                ..
-            } | MediaWeightEncoding::Nvfp4 {
-                input_scale: Some(_),
-                ..
-            }
-        );
-        let mut chunk_tokens = tokens;
-        if needs_act_scratch {
-            let max_by_act = SCRATCH_ACT_BYTES / in_row_bytes;
-            if max_by_act == 0 {
-                return Err(KernelError::InvalidArgs(format!(
-                    "single input row ({in_row_bytes} bytes) exceeds {} byte activation scratch",
-                    SCRATCH_ACT_BYTES
-                )));
-            }
-            chunk_tokens = chunk_tokens.min(max_by_act);
-        } else if use_native_fp8 {
-            // Native FP8 activation scratch stores 1 byte per element; keep chunks 16-aligned.
-            let max_by_fp8 = (SCRATCH_ACT_BYTES / w.in_features) & !15;
-            if max_by_fp8 >= 16 {
-                chunk_tokens = chunk_tokens.min(max_by_fp8);
-            }
-        }
-        if use_native_nvfp4 {
-            // 2-pass residual FP4 packed activations: `k` bytes values + `k/8` bytes scales + 4 bytes row_scale.
-            let packed_per_tok = w.in_features + w.in_features / 8 + 4;
-            let max_by_fp4 = SCRATCH_DEQUANT_BYTES.saturating_sub(1024) / packed_per_tok.max(1);
-            if max_by_fp4 > 0 {
-                chunk_tokens = chunk_tokens.min(max_by_fp4);
-            }
-        }
-        if max_rank > 0 {
-            let rank_row_bytes = max_rank
-                .checked_mul(2)
-                .ok_or_else(|| KernelError::InvalidArgs("LoRA rank byte overflow".into()))?;
-            let max_by_lora = SCRATCH_LORA_MID_BYTES / rank_row_bytes;
-            if max_by_lora == 0 {
-                return Err(KernelError::InvalidArgs(format!(
-                    "single LoRA rank row ({rank_row_bytes} bytes) exceeds {} byte LoRA scratch",
-                    SCRATCH_LORA_MID_BYTES
-                )));
-            }
-            chunk_tokens = chunk_tokens.min(max_by_lora);
-            if use_native_fp8 && chunk_tokens >= 16 {
-                chunk_tokens &= !15;
-            }
-        }
-
-        let mut t0 = 0usize;
-        while t0 < tokens {
-            let n = (tokens - t0).min(chunk_tokens);
-            let x_off = t0
-                .checked_mul(in_row_bytes)
-                .ok_or_else(|| KernelError::InvalidArgs("x offset overflow".into()))?;
-            let y_off = t0
-                .checked_mul(out_row_bytes)
-                .ok_or_else(|| KernelError::InvalidArgs("y offset overflow".into()))?;
-            let x_slice = x.offset(x_off);
-            let y_slice = y.offset(y_off);
-
-            let x_eff = unsafe { self.prepare_input(ops, stream, w, x_slice, n)? };
-            unsafe { self.matmul_base(ops, stream, w, x_eff, y_slice, n)? };
-
-            if let Some(branch) = &svd_branch {
-                // Sfumato SVDQuant branch consumes the SmoothQuant-scaled input `x_eff`.
-                unsafe {
-                    self.apply_lora(stream, branch, x_eff, y_slice, n, w.in_features, w.out_features)?;
-                }
-            }
-            for lora in loras {
-                unsafe {
-                    self.apply_lora(stream, lora, x_slice, y_slice, n, w.in_features, w.out_features)?;
-                }
-            }
-            if w.bias_bf16.is_some() || w.bias_f32.is_some() {
-                unsafe {
-                    ops.bias_add_bf16(
-                        stream,
-                        y_slice,
-                        w.bias_bf16,
-                        w.bias_f32,
-                        n as u32,
-                        w.out_features as u32,
-                    )?;
-                }
-            }
-            t0 += n;
-        }
-        Ok(())
+        unsafe { self.forward_shared(ops, stream, x, tokens, &[(w.into(), y, loras)]) }
     }
 
-    /// Projects three weight matrices sharing the same input activation `x` (`to_q`, `to_k`, `to_v`).
-    ///
-    /// When all three are native FP8-eligible and share `in_features`, quantizes `x` into FP8 once
-    /// per chunk and reuses the quantized activation across all three `cuBLASLt` FP8 GEMMs.
-    ///
-    /// # Safety
-    /// All pointers must remain valid until `stream` completes.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn forward_triple_shared_x(
         &self,
@@ -291,118 +173,200 @@ impl MediaLinearRunner {
         stream: &Stream,
         x: DevicePtr,
         tokens: usize,
-        w0: &MediaLinearWeight,
+        w0: impl Into<ScaledMediaWeight>,
         y0: DevicePtr,
         l0: &[LoraBranch],
-        w1: &MediaLinearWeight,
+        w1: impl Into<ScaledMediaWeight>,
         y1: DevicePtr,
         l1: &[LoraBranch],
-        w2: &MediaLinearWeight,
+        w2: impl Into<ScaledMediaWeight>,
         y2: DevicePtr,
         l2: &[LoraBranch],
+    ) -> Result<()> {
+        unsafe {
+            self.forward_shared(
+                ops,
+                stream,
+                x,
+                tokens,
+                &[
+                    (w0.into(), y0, l0),
+                    (w1.into(), y1, l1),
+                    (w2.into(), y2, l2),
+                ],
+            )
+        }
+    }
+
+    pub unsafe fn forward_pair_shared_x(
+        &self,
+        ops: &KernelOps,
+        stream: &Stream,
+        x: DevicePtr,
+        tokens: usize,
+        first: (impl Into<ScaledMediaWeight>, DevicePtr, &[LoraBranch]),
+        second: (impl Into<ScaledMediaWeight>, DevicePtr, &[LoraBranch]),
+    ) -> Result<()> {
+        let (w0, y0, l0) = first;
+        let (w1, y1, l1) = second;
+        unsafe {
+            self.forward_shared(
+                ops,
+                stream,
+                x,
+                tokens,
+                &[(w0.into(), y0, l0), (w1.into(), y1, l1)],
+            )
+        }
+    }
+
+    unsafe fn forward_shared(
+        &self,
+        ops: &KernelOps,
+        stream: &Stream,
+        x: DevicePtr,
+        tokens: usize,
+        projections: &[Projection<'_>],
     ) -> Result<()> {
         if tokens == 0 {
             return Ok(());
         }
-        let weights = [w0, w1, w2];
-        let ys = [y0, y1, y2];
-        let loras = [l0, l1, l2];
-
-        let in_f = w0.in_features;
-        let all_fp8 = !force_fp8_dequant()
-            && tokens >= 16
-            && tokens % 16 == 0
-            && in_f > 0
-            && in_f % 16 == 0
-            && weights.iter().all(|w| {
-                matches!(w.encoding, MediaWeightEncoding::Fp8Tensorwise { .. })
-                    && w.in_features == in_f
-                    && w.out_features > 0
-                    && w.out_features % 16 == 0
-            });
-        if !all_fp8 {
-            for i in 0..3 {
-                unsafe { self.forward(ops, stream, weights[i], x, ys[i], tokens, loras[i])? };
+        let first = &projections[0].0.weight;
+        let in_features = first.in_features;
+        let transform = self.input_transform(first);
+        if projections[1..].iter().any(|(w, _, _)| {
+            w.weight.in_features != in_features || self.input_transform(&w.weight) != transform
+        }) {
+            for &(weight, out, loras) in projections {
+                unsafe { self.forward(ops, stream, weight, x, out, tokens, loras)? };
             }
             return Ok(());
         }
 
         let mut max_rank = 0usize;
-        for i in 0..3 {
-            for b in loras[i] {
-                validate_lora_branch(b, weights[i])?;
-                max_rank = max_rank.max(b.rank);
+        for &(scaled, _, loras) in projections {
+            let w = &scaled.weight;
+            if w.in_features == 0 || w.out_features == 0 {
+                return Err(KernelError::InvalidArgs(format!(
+                    "zero linear dimension ({}x{})",
+                    w.out_features, w.in_features
+                )));
+            }
+            for branch in svd_branch(w).iter().chain(loras) {
+                validate_lora_branch(branch, w)?;
+                max_rank = max_rank.max(branch.rank);
+            }
+            if tokens
+                .checked_mul(w.out_features)
+                .and_then(|n| n.checked_mul(2))
+                .is_none()
+            {
+                return Err(KernelError::InvalidArgs(
+                    "linear output size overflow".into(),
+                ));
             }
         }
-        let max_by_fp8 = (SCRATCH_ACT_BYTES / in_f) & !15;
-        if max_by_fp8 < 16 {
-            for i in 0..3 {
-                unsafe { self.forward(ops, stream, weights[i], x, ys[i], tokens, loras[i])? };
-            }
-            return Ok(());
+        let in_row_bytes = in_features
+            .checked_mul(2)
+            .ok_or_else(|| KernelError::InvalidArgs("linear input row size overflow".into()))?;
+        let mut chunk_tokens = tokens;
+        if matches!(
+            transform,
+            InputTransform::ConvRot
+                | InputTransform::ChannelScale(..)
+                | InputTransform::Nvfp4 { scale: Some(_), .. }
+        ) {
+            chunk_tokens = chunk_tokens.min(SCRATCH_ACT_BYTES / in_row_bytes);
         }
-        let mut chunk_tokens = tokens.min(max_by_fp8);
-        if max_rank > 0 {
-            let max_by_lora = SCRATCH_LORA_MID_BYTES / (max_rank * 2);
-            if max_by_lora < 16 {
-                for i in 0..3 {
-                    unsafe { self.forward(ops, stream, weights[i], x, ys[i], tokens, loras[i])? };
+        match transform {
+            InputTransform::Fp8 => {
+                chunk_tokens = chunk_tokens.min((SCRATCH_ACT_BYTES / in_features) & !15);
+            }
+            InputTransform::Nvfp4 { .. } => {
+                let packed_bytes_per_row = in_features + in_features / 8 + 4;
+                chunk_tokens =
+                    chunk_tokens.min((SCRATCH_DEQUANT_BYTES - 1024) / packed_bytes_per_row);
+            }
+            _ => {}
+        }
+        if max_rank != 0 {
+            let rank_row_bytes = max_rank
+                .checked_mul(2)
+                .ok_or_else(|| KernelError::InvalidArgs("LoRA rank byte overflow".into()))?;
+            chunk_tokens = chunk_tokens.min(SCRATCH_LORA_MID_BYTES / rank_row_bytes);
+        }
+        if chunk_tokens == 0 {
+            return Err(KernelError::InvalidArgs(
+                "one media projection row exceeds scratch capacity".into(),
+            ));
+        }
+
+        for start in (0..tokens).step_by(chunk_tokens) {
+            let n = (tokens - start).min(chunk_tokens);
+            let x_off = start
+                .checked_mul(in_row_bytes)
+                .ok_or_else(|| KernelError::InvalidArgs("linear input offset overflow".into()))?;
+            let x = x.offset(x_off);
+            let x_eff = unsafe { self.prepare_input(ops, stream, first, x, n)? };
+            let nvfp4 = match transform {
+                InputTransform::Nvfp4 { residual, .. } => {
+                    Some(unsafe { self.pack_nvfp4(stream, x_eff, n, in_features, residual)? })
                 }
-                return Ok(());
-            }
-            chunk_tokens = chunk_tokens.min(max_by_lora) & !15;
-        }
-
-        let x_fp8 = self.act_buf.device_ptr();
-        let amax_dev = self.fp8_scalars.device_ptr();
-        let b_scale_dev = amax_dev.offset(64);
-        let one_dev = amax_dev.offset(128);
-        let in_row_bytes = in_f * 2;
-
-        let mut t0 = 0usize;
-        while t0 < tokens {
-            let n = (tokens - t0).min(chunk_tokens);
-            let x_slice = x.offset(t0 * in_row_bytes);
-            let n_elems = (n as u64) * (in_f as u64);
-            unsafe {
-                ops.quantize_bf16_to_fp8_e4m3(stream, x_slice, x_fp8, amax_dev, b_scale_dev, n_elems)?;
-            }
-            for i in 0..3 {
-                let w = weights[i];
-                let scale = match w.encoding {
-                    MediaWeightEncoding::Fp8Tensorwise { scale } => scale,
-                    _ => unreachable!(),
-                };
-                let y_slice = ys[i].offset(t0 * w.out_features * 2);
-                let ok = unsafe {
-                    self.cublas.try_gemm_fp8_e4m3_tn_ex(
+                _ => None,
+            };
+            if transform == InputTransform::Fp8 {
+                let x_fp8 = self.act_buf.device_ptr();
+                let amax = self.fp8_scalars.device_ptr();
+                let elements = n * in_features;
+                let pad = (n.next_multiple_of(16) - n) * in_features;
+                unsafe {
+                    ops.quantize_bf16_to_fp8_e4m3(
                         stream,
-                        w.out_features,
-                        n,
-                        in_f,
-                        w.data,
+                        x,
                         x_fp8,
-                        y_slice,
-                        w.out_features,
-                        one_dev,
-                        b_scale_dev,
-                        scale,
-                        0.0,
-                    )?
-                };
-                if !ok {
-                    unsafe { self.matmul_base(ops, stream, w, x_slice, y_slice, n)? };
+                        amax,
+                        amax.offset(64),
+                        elements as u64,
+                    )?;
+                    x_fp8.offset(elements).zero_async(pad, stream)?;
                 }
-                for lora in loras[i] {
-                    unsafe {
-                        self.apply_lora(stream, lora, x_slice, y_slice, n, in_f, w.out_features)?;
+            }
+            for &(scaled, y, loras) in projections {
+                let w = &scaled.weight;
+                let y = y.offset(start * w.out_features * 2);
+                unsafe {
+                    let used_native = match (&nvfp4, transform) {
+                        (Some(packed), _) => {
+                            self.matmul_nvfp4(ops, stream, w, packed, y, n)?;
+                            true
+                        }
+                        (_, InputTransform::Fp8) => self.matmul_fp8(stream, w, y, n)?,
+                        _ => false,
+                    };
+                    if !used_native {
+                        self.matmul_base(ops, stream, w, x_eff, y, n)?;
                     }
-                }
-                if w.bias_bf16.is_some() || w.bias_f32.is_some() {
-                    unsafe {
+                    if let Some(scales) = scaled.output_scales {
+                        ops.channel_scale_bf16(
+                            stream,
+                            y,
+                            scales,
+                            y,
+                            n as u32,
+                            w.out_features as u32,
+                            false,
+                        )?;
+                    }
+                    if let Some(branch) = svd_branch(w) {
+                        self.apply_lora(stream, &branch, x_eff, y, n, in_features, w.out_features)?;
+                    }
+                    for branch in loras {
+                        self.apply_lora(stream, branch, x, y, n, in_features, w.out_features)?;
+                    }
+                    if w.bias_bf16.is_some() || w.bias_f32.is_some() {
                         ops.bias_add_bf16(
                             stream,
-                            y_slice,
+                            y,
                             w.bias_bf16,
                             w.bias_f32,
                             n as u32,
@@ -411,9 +375,92 @@ impl MediaLinearRunner {
                     }
                 }
             }
-            t0 += n;
         }
         Ok(())
+    }
+
+    fn input_transform(&self, w: &MediaLinearWeight) -> InputTransform {
+        match w.encoding {
+            MediaWeightEncoding::Fp8Tensorwise { .. }
+                if !force_fp8_dequant()
+                    && w.in_features > 0
+                    && w.in_features % 16 == 0
+                    && w.in_features <= SCRATCH_ACT_BYTES / 16
+                    && w.out_features > 0
+                    && w.out_features % 16 == 0
+                    && w.out_features <= SCRATCH_DEQUANT_BYTES / 32
+                    && w.data.0 % 16 == 0 =>
+            {
+                InputTransform::Fp8
+            }
+            MediaWeightEncoding::Int8Channelwise {
+                convrot_256: true, ..
+            } => InputTransform::ConvRot,
+            MediaWeightEncoding::Nvfp4 {
+                input_scale,
+                svd_branch,
+                nibble_swap,
+                ..
+            } if self.can_use_native_nvfp4(w)
+                && w.in_features < (SCRATCH_DEQUANT_BYTES - 1024) / 2 =>
+            {
+                InputTransform::Nvfp4 {
+                    scale: input_scale,
+                    residual: svd_branch.is_none() || nibble_swap,
+                }
+            }
+            MediaWeightEncoding::Nvfp4 {
+                input_scale: Some((scale, invert)),
+                ..
+            } => InputTransform::ChannelScale(scale, invert),
+            _ => InputTransform::None,
+        }
+    }
+
+    unsafe fn matmul_fp8(
+        &self,
+        stream: &Stream,
+        w: &MediaLinearWeight,
+        y: DevicePtr,
+        tokens: usize,
+    ) -> Result<bool> {
+        let MediaWeightEncoding::Fp8Tensorwise { scale } = w.encoding else {
+            unreachable!()
+        };
+        let x = self.act_buf.device_ptr();
+        let amax = self.fp8_scalars.device_ptr();
+        let whole = tokens & !15;
+        let tail = tokens - whole;
+        let gemm = |n, x, out| unsafe {
+            self.cublas.try_gemm_fp8_e4m3_tn_ex(
+                stream,
+                w.out_features,
+                n,
+                w.in_features,
+                w.data,
+                x,
+                out,
+                w.out_features,
+                amax.offset(128),
+                amax.offset(64),
+                scale,
+                0.0,
+            )
+        };
+        if whole != 0 && !gemm(whole, x, y)? {
+            return Ok(false);
+        }
+        if tail != 0 {
+            let scratch = self.dequant_buf.device_ptr();
+            if !gemm(16, x.offset(whole * w.in_features), scratch)? {
+                return Ok(false);
+            }
+            unsafe {
+                y.offset(whole * w.out_features * 2)
+                    .copy_from_device_async(scratch, tail * w.out_features * 2, stream)?;
+            }
+        }
+        Ok(true)
     }
 
     fn can_use_native_nvfp4(&self, w: &MediaLinearWeight) -> bool {
@@ -430,59 +477,31 @@ impl MediaLinearRunner {
             && scales.0 % 4 == 0
     }
 
-    unsafe fn try_matmul_nvfp4_native(
+    unsafe fn pack_nvfp4(
         &self,
         stream: &Stream,
-        w: &MediaLinearWeight,
         x: DevicePtr,
-        y: DevicePtr,
         tokens: usize,
-    ) -> Result<bool> {
-        let Some(module) = &self.dense_a4 else {
-            return Ok(false);
-        };
-        let MediaWeightEncoding::Nvfp4 {
-            scales,
-            tensor_scale,
-            nibble_swap,
-            svd_branch,
-            ..
-        } = w.encoding
-        else {
-            return Ok(false);
-        };
-        if !self.can_use_native_nvfp4(w) {
-            return Ok(false);
-        }
-        // Sfumato SVDQuant + SmoothQuant layers (`svd_branch.is_some()` & `!nibble_swap`, MiniMax-H3)
-        // are calibrated for 1-pass W4A4 -> dispatch 2-stage cp.async 128x64x128 Blackwell FP4 GEMM.
-        let use_1pass = svd_branch.is_some() && !nibble_swap;
-        let pass_mul = if use_1pass { 1usize } else { 2usize };
-        let code_bytes = tokens
-            .saturating_mul(w.in_features / 2)
-            .saturating_mul(pass_mul)
-            .next_multiple_of(256);
-        let scale_bytes = tokens
-            .saturating_mul(w.in_features / 16)
-            .saturating_mul(pass_mul)
-            .next_multiple_of(256);
-        let row_scale_bytes = tokens.saturating_mul(4).next_multiple_of(256);
-        if code_bytes
-            .saturating_add(scale_bytes)
-            .saturating_add(row_scale_bytes)
-            > SCRATCH_DEQUANT_BYTES
-        {
-            return Ok(false);
-        }
+        in_features: usize,
+        residual: bool,
+    ) -> Result<PackedNvfp4> {
+        let module = self.dense_a4.as_ref().expect("native NVFP4 module loaded");
+        let passes = if residual { 2 } else { 1 };
+        let code_bytes = (tokens * (in_features / 2) * passes).next_multiple_of(256);
+        let scale_bytes = (tokens * (in_features / 16) * passes).next_multiple_of(256);
 
         let base = self.dequant_buf.device_ptr();
         let x_codes = base;
         let x_scales = base.offset(code_bytes);
         let x_row_scales = base.offset(code_bytes + scale_bytes);
 
-        let pack_fn = module.function(if use_1pass { c"ion_pack_a4" } else { c"ion_pack_a4r" })?;
+        let pack_fn = module.function(if residual {
+            c"ion_pack_a4r"
+        } else {
+            c"ion_pack_a4"
+        })?;
         let (mut x_p, mut xc_p, mut xs_p, mut xt_p) = (x.0, x_codes.0, x_scales.0, x_row_scales.0);
-        let (mut m_u32, mut k_u32) = (tokens as u32, w.in_features as u32);
+        let (mut m_u32, mut k_u32) = (tokens as u32, in_features as u32);
         let mut pack_params = [
             (&raw mut x_p).cast::<c_void>(),
             (&raw mut xc_p).cast::<c_void>(),
@@ -503,9 +522,38 @@ impl MediaLinearRunner {
             )?;
         }
 
+        Ok(PackedNvfp4 {
+            codes: x_codes,
+            scales: x_scales,
+            row_scales: x_row_scales,
+            residual,
+        })
+    }
+
+    unsafe fn matmul_nvfp4(
+        &self,
+        ops: &KernelOps,
+        stream: &Stream,
+        w: &MediaLinearWeight,
+        packed: &PackedNvfp4,
+        y: DevicePtr,
+        tokens: usize,
+    ) -> Result<()> {
+        let module = self.dense_a4.as_ref().expect("native NVFP4 module loaded");
+        let MediaWeightEncoding::Nvfp4 {
+            scales,
+            tensor_scale,
+            nibble_swap,
+            ..
+        } = w.encoding
+        else {
+            unreachable!()
+        };
+        let (mut xc_p, mut xs_p, mut xt_p) = (packed.codes.0, packed.scales.0, packed.row_scales.0);
+        let (mut m_u32, mut k_u32) = (tokens as u32, w.in_features as u32);
         let (mut w_p, mut ws_p, mut y_p) = (w.data.0, scales.0, y.0);
         let (mut ts, mut n_u32) = (tensor_scale, w.out_features as u32);
-        if use_1pass {
+        if !packed.residual {
             let gemm_fn = module.function(c"ion_media_nvfp4_gemm_1pass_bf16")?;
             let mut gemm_params = [
                 (&raw mut w_p).cast::<c_void>(),
@@ -530,10 +578,20 @@ impl MediaLinearRunner {
                     &mut gemm_params,
                 )?;
             }
-            return Ok(true);
+            return Ok(());
         }
 
-        let gemm_fn = module.function(c"ion_media_nvfp4_gemm_bf16")?;
+        let (gemm_fn, tile_width) = if tokens >= 128
+            && w.out_features >= 128
+            && w.in_features >= 1024
+            && let Ok(function) = ops
+                .quant_media
+                .function(c"ion_media_nvfp4_gemm_pipelined_bf16")
+        {
+            (function, 128)
+        } else {
+            (module.function(c"ion_media_nvfp4_gemm_bf16")?, 64)
+        };
         let mut swap_u32 = u32::from(nibble_swap);
         let mut gemm_params = [
             (&raw mut w_p).cast::<c_void>(),
@@ -552,14 +610,14 @@ impl MediaLinearRunner {
             gemm_fn.launch(
                 stream,
                 LaunchConfig {
-                    grid: [n_u32.div_ceil(64), m_u32.div_ceil(64), 1],
+                    grid: [n_u32.div_ceil(tile_width), m_u32.div_ceil(64), 1],
                     block: [256, 1, 1],
                     shared_mem_bytes: 0,
                 },
                 &mut gemm_params,
             )?;
         }
-        Ok(true)
+        Ok(())
     }
 
     unsafe fn prepare_input(
@@ -622,44 +680,6 @@ impl MediaLinearRunner {
                     .gemm_bf16_tn(stream, w.out_features, tokens, w.in_features, w.data, x, y)
                     .map_err(Into::into)
             };
-        }
-        if matches!(w.encoding, MediaWeightEncoding::Nvfp4 { .. })
-            && unsafe { self.try_matmul_nvfp4_native(stream, w, x, y, tokens)? }
-        {
-            return Ok(());
-        }
-        if let MediaWeightEncoding::Fp8Tensorwise { scale } = w.encoding
-            && !force_fp8_dequant()
-            && tokens >= 16
-            && tokens % 16 == 0
-            && w.in_features % 16 == 0
-            && w.out_features % 16 == 0
-            && tokens.saturating_mul(w.in_features) <= SCRATCH_ACT_BYTES
-        {
-            let x_fp8 = self.act_buf.device_ptr();
-            let amax_dev = self.fp8_scalars.device_ptr();
-            let b_scale_dev = amax_dev.offset(64);
-            let one_dev = amax_dev.offset(128);
-            let n_elems = (tokens as u64) * (w.in_features as u64);
-            unsafe {
-                ops.quantize_bf16_to_fp8_e4m3(stream, x, x_fp8, amax_dev, b_scale_dev, n_elems)?;
-                if self.cublas.try_gemm_fp8_e4m3_tn_ex(
-                    stream,
-                    w.out_features,
-                    tokens,
-                    w.in_features,
-                    w.data,
-                    x_fp8,
-                    y,
-                    w.out_features,
-                    one_dev,
-                    b_scale_dev,
-                    scale,
-                    0.0,
-                )? {
-                    return Ok(());
-                }
-            }
         }
         let row_bytes = w
             .in_features
@@ -801,6 +821,13 @@ impl MediaLinearRunner {
             )?;
         }
         Ok(())
+    }
+}
+
+fn svd_branch(w: &MediaLinearWeight) -> Option<LoraBranch> {
+    match w.encoding {
+        MediaWeightEncoding::Nvfp4 { svd_branch, .. } => svd_branch,
+        _ => None,
     }
 }
 

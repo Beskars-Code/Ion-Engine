@@ -1,6 +1,3 @@
-//! cuBLASLt declarations (subset of `cublasLt.h`), compiled only when the
-//! toolkit library was found at build time (`cfg(ion_cublaslt)`).
-
 use std::ffi::{c_int, c_void};
 
 use super::driver::CUstream;
@@ -97,7 +94,6 @@ unsafe extern "C" {
         returned_algo_count: *mut c_int,
     ) -> cublasStatus_t;
 
-    /// `algo` is `const cublasLtMatmulAlgo_t*`; pass null to let cuBLASLt pick.
     pub fn cublasLtMatmul(
         handle: cublasLtHandle_t,
         desc: cublasLtMatmulDesc_t,

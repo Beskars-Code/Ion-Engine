@@ -22,9 +22,6 @@ struct ReferenceMeta {
     greedy_next_tokens: Vec<u32>,
 }
 
-/// Runs the model on the reference prompt, compares every dumped layer
-/// activation and the final logits within `tolerance` and cosine similarity,
-/// and checks greedy continuation tokens (see docs/architecture.md).
 pub fn verify(
     spec: &str,
     ordinal: usize,
@@ -226,7 +223,6 @@ pub fn verify(
     Ok(())
 }
 
-/// Computes per-row top-1 argmax agreement and mean KL(ref || actual) across all rows of `logits`.
 fn logits_distribution_metrics(
     actual: &ion_engine::CapturedTensor,
     reference: &SafetensorsFile,

@@ -1,10 +1,3 @@
-//! GPU weight staging and pinned-host layer streaming for 16 GB VRAM budgets.
-//!
-//! Large encoders (`Qwen3-VL-32B`, 15.69 GB) and video DiTs (`MiniMax-H3`,
-//! 12.83 GB) exceed desktop free VRAM (~13.6 GiB) when combined with activation
-//! buffers. [`LayerStreamer`] keeps layer weights in `PinnedHost` or mmap and
-//! double-buffers one layer at a time into a fixed VRAM slot over PCIe 5.0.
-
 use ion_hal::{
     DevicePtr, DiscreteVramArena, Event, MemoryBackend, Region, Stream, TieredHostOffload,
 };
@@ -13,9 +6,7 @@ use ion_model::{Dtype, QuantScheme, WeightIndex, tensor_quant_scheme};
 
 use crate::error::{EngineError, Result};
 
-/// Internal target for uploading validated weight tensors into either standalone
-/// resident [`GpuBuffer`]s or a pre-allocated pinned/VRAM [`StagingSlot`].
-trait WeightSink {
+pub(super) trait WeightSink {
     fn upload(&mut self, bytes: &[u8]) -> Result<DevicePtr>;
 }
 
@@ -28,7 +19,6 @@ impl WeightSink for Vec<GpuBuffer> {
     }
 }
 
-/// One pre-allocated pinned-host + VRAM staging slab for zero-alloc async layer streaming.
 pub struct StagingSlot {
     _pinned_arena: TieredHostOffload,
     pinned: Region,
@@ -71,15 +61,15 @@ impl StagingSlot {
         Ok(())
     }
 
-    /// Copies `bytes` into the pinned staging slab at a 256-byte-aligned offset and
-    /// returns the matching destination VRAM pointer once committed.
     pub fn stage_bytes(&mut self, bytes: &[u8]) -> Result<DevicePtr> {
         let offset = self.used.next_multiple_of(256);
-        let end = offset.checked_add(bytes.len()).ok_or(EngineError::DoesNotFit {
-            what: "async staging slot",
-            needed: u64::MAX,
-            available: self.capacity as u64,
-        })?;
+        let end = offset
+            .checked_add(bytes.len())
+            .ok_or(EngineError::DoesNotFit {
+                what: "async staging slot",
+                needed: u64::MAX,
+                available: self.capacity as u64,
+            })?;
         if end > self.capacity {
             return Err(EngineError::DoesNotFit {
                 what: "async staging slot",
@@ -89,7 +79,6 @@ impl StagingSlot {
         }
         if !bytes.is_empty() {
             let sub = self.pinned.subregion(offset, bytes.len())?;
-            // SAFETY: `begin_pack` synchronized `copy_done`, so no DMA reads `self.pinned`.
             unsafe { sub.write_host_mapped(bytes)? };
         }
         self.used = end;
@@ -115,7 +104,11 @@ impl StagingSlot {
         if weights.tensor(key).is_none() {
             return Ok(None);
         }
-        Ok(Some(self.stage_bf16_vec_checked(weights, key, expected_len)?))
+        Ok(Some(self.stage_bf16_vec_checked(
+            weights,
+            key,
+            expected_len,
+        )?))
     }
 
     pub fn stage_linear_checked(
@@ -145,8 +138,6 @@ impl WeightSink for StagingSlot {
     }
 }
 
-/// Double-buffered pinned-host -> VRAM streamer with a dedicated copy stream so
-/// PCIe HtoD transfers of layer `i + 1` overlap with GPU compute of layer `i`.
 pub struct DoubleBufferedStaging {
     copy_stream: Stream,
     slots: [StagingSlot; 2],
@@ -156,26 +147,35 @@ impl DoubleBufferedStaging {
     pub fn new(slot_capacity: usize) -> Result<Self> {
         Ok(Self {
             copy_stream: Stream::new()?,
-            slots: [StagingSlot::new(slot_capacity)?, StagingSlot::new(slot_capacity)?],
+            slots: [
+                StagingSlot::new(slot_capacity)?,
+                StagingSlot::new(slot_capacity)?,
+            ],
         })
     }
 
-    /// Waits for any prior DMA from `slot`'s pinned buffer and returns it ready for packing.
+    pub(super) fn prefetch<T>(
+        &mut self,
+        layer: usize,
+        pack: impl FnOnce(&mut StagingSlot) -> Result<T>,
+    ) -> Result<T> {
+        let packed = pack(self.begin_pack(layer)?)?;
+        self.commit_copy(layer)?;
+        Ok(packed)
+    }
+
     pub fn begin_pack(&mut self, slot: usize) -> Result<&mut StagingSlot> {
         let s = &mut self.slots[slot & 1];
         s.begin_pack()?;
         Ok(s)
     }
 
-    /// Enqueues one contiguous pinned-host -> VRAM DMA transfer for `slot` on `copy_stream`.
     pub fn commit_copy(&mut self, slot: usize) -> Result<()> {
         let s = &mut self.slots[slot & 1];
         if s.has_compute {
             self.copy_stream.wait_event(&s.compute_done)?;
         }
         if s.used > 0 {
-            // SAFETY: `s.pinned` is untouched until `s.copy_done` completes on the next
-            // `begin_pack`, and `s.vram` is gated on `s.compute_done` above.
             unsafe {
                 s.vram
                     .copy_from_region_async(&s.pinned, s.used, &self.copy_stream)?;
@@ -186,7 +186,6 @@ impl DoubleBufferedStaging {
         Ok(())
     }
 
-    /// Makes `compute_stream` wait on the GPU until `slot`'s HtoD transfer completes.
     pub fn begin_compute(&self, slot: usize, compute_stream: &Stream) -> Result<()> {
         let s = &self.slots[slot & 1];
         if s.has_copy {
@@ -195,7 +194,6 @@ impl DoubleBufferedStaging {
         Ok(())
     }
 
-    /// Records completion of compute kernels reading `slot` so future DMAs can reuse it.
     pub fn end_compute(&mut self, slot: usize, compute_stream: &Stream) -> Result<()> {
         let s = &mut self.slots[slot & 1];
         s.compute_done.record(compute_stream)?;
@@ -203,7 +201,6 @@ impl DoubleBufferedStaging {
         Ok(())
     }
 
-    /// Synchronizes both copy and compute streams before releasing staging memory.
     pub fn finish(&mut self, compute_stream: &Stream) -> Result<()> {
         self.copy_stream.synchronize()?;
         compute_stream.synchronize()?;
@@ -222,8 +219,75 @@ impl Drop for DoubleBufferedStaging {
     }
 }
 
-/// Computes an aligned byte upper bound for staging a list of tensor keys (including
-/// scale, bias, smooth/pre-quant scale, and SVDQuant companion tensors for linear prefixes).
+pub(super) fn load_resident_blocks<T>(
+    weights: &WeightIndex,
+    prefix: &str,
+    count: usize,
+    mut load: impl FnMut(usize) -> Result<Option<T>>,
+) -> Result<Vec<T>> {
+    with_weight_read_ahead(weights, prefix, |read_ahead| {
+        let mut blocks = Vec::with_capacity(count);
+        for layer in 0..count {
+            if layer + 1 < count {
+                read_ahead(layer + 1);
+            }
+            let Some(block) = load(layer)? else {
+                break;
+            };
+            blocks.push(block);
+        }
+        Ok(blocks)
+    })
+}
+
+pub(super) fn with_weight_read_ahead<T>(
+    weights: &WeightIndex,
+    prefix: &str,
+    load: impl FnOnce(&dyn Fn(usize)) -> Result<T>,
+) -> Result<T> {
+    #[cfg(windows)]
+    {
+        std::thread::scope(|scope| {
+            let (next, pending) = std::sync::mpsc::sync_channel::<usize>(1);
+            let _worker = std::thread::Builder::new().spawn_scoped(scope, move || {
+                for layer in pending {
+                    prefetch_weight_group(weights, &format!("{prefix}.{layer}."));
+                }
+            });
+            load(&|layer| {
+                let _ = next.try_send(layer);
+            })
+        })
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = (weights, prefix);
+        load(&|_| {})
+    }
+}
+
+#[cfg(windows)]
+fn prefetch_weight_group(weights: &WeightIndex, prefix: &str) {
+    let rows: Vec<_> = weights
+        .iter()
+        .filter(|(name, info)| name.starts_with(prefix) && info.bytes() >= 64 << 10)
+        .filter_map(|(name, _)| weights.tensor(name).map(|(_, bytes)| bytes))
+        .collect();
+    ion_hal::prefetch_readonly_rows(&rows);
+}
+
+#[cfg(windows)]
+pub(super) fn prefetch_linear_weights(weights: &WeightIndex, prefixes: &[String]) {
+    let rows: Vec<_> = prefixes
+        .iter()
+        .flat_map(|prefix| ["weight", "weight_scale"].map(|name| format!("{prefix}.{name}")))
+        .filter_map(|name| weights.tensor(&name).map(|(_, bytes)| bytes))
+        .filter(|bytes| bytes.len() >= 64 << 10)
+        .collect();
+    ion_hal::prefetch_readonly_rows(&rows);
+}
+
 pub fn estimate_staged_bytes(
     weights: &WeightIndex,
     linear_prefixes: &[String],
@@ -250,7 +314,6 @@ pub fn estimate_staged_bytes(
         ] {
             let key = format!("{p}.{suffix}");
             if let Some((info, bytes)) = weights.tensor(&key) {
-                // F16 bias expands to F32 (2x bytes) on upload.
                 let factor = if suffix == "bias" && info.dtype == Dtype::F16 {
                     2
                 } else {
@@ -263,7 +326,6 @@ pub fn estimate_staged_bytes(
     total.saturating_add(total / 8).max(4 << 20)
 }
 
-/// Owned GPU tensor backed by a single [`DiscreteVramArena`] allocation.
 pub struct GpuBuffer {
     _arena: DiscreteVramArena,
     region: Region,
@@ -289,7 +351,6 @@ impl GpuBuffer {
     }
 
     pub fn from_f32(vals: &[f32]) -> Result<Self> {
-        // SAFETY: `f32` has no padding bytes and aligns cleanly for byte copies.
         let raw = unsafe {
             std::slice::from_raw_parts(vals.as_ptr().cast::<u8>(), std::mem::size_of_val(vals))
         };
@@ -311,8 +372,6 @@ impl GpuBuffer {
         self.region.bytes()
     }
 
-    /// Stream-ordered copy from pageable host memory into the start of this buffer,
-    /// synchronizing `stream` before returning so temporary host slices drop safely.
     pub fn write_from_host_on_stream(&self, stream: &Stream, src: &[u8]) -> Result<()> {
         if src.len() > self.region.bytes() {
             return Err(EngineError::DoesNotFit {
@@ -343,7 +402,6 @@ impl GpuBuffer {
     }
 }
 
-/// GPU-resident linear projection plus all its auxiliary scale/SVDQuant/bias buffers.
 pub struct LoadedLinear {
     pub weight: MediaLinearWeight,
     _buffers: Vec<GpuBuffer>,
@@ -361,8 +419,6 @@ impl LoadedLinear {
         self._buffers.iter().map(|b| b.bytes() as u64).sum()
     }
 
-    /// Loads one linear projection from `weights` and checks that its logical
-    /// `[out_features, in_features]` shape matches the caller's activation buffers.
     pub fn load_checked(
         weights: &WeightIndex,
         prefix: &str,
@@ -382,9 +438,6 @@ impl LoadedLinear {
         Ok(loaded)
     }
 
-    /// Loads one linear projection from `weights` using its detected [`QuantScheme`].
-    /// Handles BF16, FP16, F32, FP8-tensorwise, INT8+convrot, NVFP4-AWQ, and
-    /// Sfumato NVFP4 + SmoothQuant + Rank-32 BF16 SVDQuant.
     pub fn load(weights: &WeightIndex, prefix: &str) -> Result<Self> {
         let mut buffers = Vec::new();
         let weight = load_linear_into_sink(weights, prefix, &mut buffers)?;
@@ -414,14 +467,13 @@ fn load_linear_into_sink<S: WeightSink>(
     let scheme = tensor_quant_scheme(weights, prefix);
     let out_features = w_info.shape[0] as usize;
     let in_features = match scheme {
-        QuantScheme::Nvfp4SvdQuant { .. } | QuantScheme::Nvfp4Awq { .. } => {
-            (w_info.shape[1] as usize)
-                .checked_mul(2)
-                .ok_or_else(|| EngineError::InvalidWeight {
-                    name: w_key.clone(),
-                    detail: "NVFP4 in_features overflow".into(),
-                })?
-        }
+        QuantScheme::Nvfp4SvdQuant { .. } | QuantScheme::Nvfp4Awq { .. } => (w_info.shape[1]
+            as usize)
+            .checked_mul(2)
+            .ok_or_else(|| EngineError::InvalidWeight {
+                name: w_key.clone(),
+                detail: "NVFP4 in_features overflow".into(),
+            })?,
         _ => w_info.shape[1] as usize,
     };
     if out_features == 0 || in_features == 0 {
@@ -433,7 +485,6 @@ fn load_linear_into_sink<S: WeightSink>(
 
     validate_weight_tensor(&w_key, w_info, w_bytes, &scheme, out_features, in_features)?;
 
-    // Upload raw bytes directly; ComfyUI NVFP4-AWQ nibble-swapping happens in-register on GPU.
     let w_ptr = sink.upload(w_bytes)?;
     let (bias_bf16, bias_f32) = load_optional_bias(weights, prefix, out_features, sink)?;
     let encoding = build_encoding(
@@ -470,7 +521,9 @@ fn validate_weight_tensor(
             if *convrot_group_size == Some(256) && in_features % 256 != 0 {
                 return Err(EngineError::InvalidWeight {
                     name: key.to_owned(),
-                    detail: format!("convrot_256 requires in_features % 256 == 0, got {in_features}"),
+                    detail: format!(
+                        "convrot_256 requires in_features % 256 == 0, got {in_features}"
+                    ),
                 });
             }
             if let Some(g) = convrot_group_size
@@ -483,7 +536,8 @@ fn validate_weight_tensor(
             }
             (Dtype::I8, out_features.checked_mul(in_features))
         }
-        QuantScheme::Nvfp4SvdQuant { block_size, .. } | QuantScheme::Nvfp4Awq { block_size, .. } => {
+        QuantScheme::Nvfp4SvdQuant { block_size, .. }
+        | QuantScheme::Nvfp4Awq { block_size, .. } => {
             if *block_size != 16 {
                 return Err(EngineError::InvalidWeight {
                     name: key.to_owned(),
@@ -501,11 +555,15 @@ fn validate_weight_tensor(
         QuantScheme::Bf16 | QuantScheme::Fp16 | QuantScheme::Fp32 => match info.dtype {
             Dtype::Bf16 | Dtype::F16 => (
                 info.dtype.clone(),
-                out_features.checked_mul(in_features).and_then(|n| n.checked_mul(2)),
+                out_features
+                    .checked_mul(in_features)
+                    .and_then(|n| n.checked_mul(2)),
             ),
             Dtype::F32 => (
                 Dtype::F32,
-                out_features.checked_mul(in_features).and_then(|n| n.checked_mul(4)),
+                out_features
+                    .checked_mul(in_features)
+                    .and_then(|n| n.checked_mul(4)),
             ),
             ref other => {
                 return Err(EngineError::InvalidWeight {
@@ -524,7 +582,10 @@ fn validate_weight_tensor(
     if info.dtype != expected_dtype {
         return Err(EngineError::InvalidWeight {
             name: key.to_owned(),
-            detail: format!("expected dtype {expected_dtype:?} for {scheme:?}, got {:?}", info.dtype),
+            detail: format!(
+                "expected dtype {expected_dtype:?} for {scheme:?}, got {:?}",
+                info.dtype
+            ),
         });
     }
     let expected = expected_bytes.ok_or_else(|| EngineError::InvalidWeight {
@@ -562,7 +623,11 @@ fn load_optional_bias<S: WeightSink>(
             if bytes.len() != out_features * 2 {
                 return Err(EngineError::InvalidWeight {
                     name: key,
-                    detail: format!("BF16 bias byte length {} != {}", bytes.len(), out_features * 2),
+                    detail: format!(
+                        "BF16 bias byte length {} != {}",
+                        bytes.len(),
+                        out_features * 2
+                    ),
                 });
             }
             Ok((Some(sink.upload(bytes)?), None))
@@ -571,7 +636,11 @@ fn load_optional_bias<S: WeightSink>(
             if bytes.len() != out_features * 4 {
                 return Err(EngineError::InvalidWeight {
                     name: key,
-                    detail: format!("F32 bias byte length {} != {}", bytes.len(), out_features * 4),
+                    detail: format!(
+                        "F32 bias byte length {} != {}",
+                        bytes.len(),
+                        out_features * 4
+                    ),
                 });
             }
             Ok((None, Some(sink.upload(bytes)?)))
@@ -580,11 +649,14 @@ fn load_optional_bias<S: WeightSink>(
             if bytes.len() != out_features * 2 {
                 return Err(EngineError::InvalidWeight {
                     name: key,
-                    detail: format!("F16 bias byte length {} != {}", bytes.len(), out_features * 2),
+                    detail: format!(
+                        "F16 bias byte length {} != {}",
+                        bytes.len(),
+                        out_features * 2
+                    ),
                 });
             }
             let f32_vals = fp16_bytes_to_f32(bytes);
-            // SAFETY: `f32` has no padding bytes and aligns cleanly for byte copies.
             let raw = unsafe {
                 std::slice::from_raw_parts(
                     f32_vals.as_ptr().cast::<u8>(),
@@ -696,13 +768,17 @@ fn load_nvfp4_encoding<S: WeightSink>(
 
     let tensor_scale = read_scalar_f32(weights, &format!("{prefix}.weight_scale_2")).unwrap_or(1.0);
 
-    // Sfumato NVFP4 `smooth_scale` divides input (`x / smooth_scale`, `invert = true`);
-    // ComfyUI AWQ `pre_quant_scale` multiplies input (`x * pre_quant_scale`, `invert = false`).
-    let input_scale = if let Some((info, bytes)) = weights.tensor(&format!("{prefix}.smooth_scale")) {
+    let input_scale = if let Some((info, bytes)) = weights.tensor(&format!("{prefix}.smooth_scale"))
+    {
         validate_bf16_vec(&format!("{prefix}.smooth_scale"), info, bytes, in_features)?;
         Some((sink.upload(bytes)?, true))
     } else if let Some((info, bytes)) = weights.tensor(&format!("{prefix}.pre_quant_scale")) {
-        validate_bf16_vec(&format!("{prefix}.pre_quant_scale"), info, bytes, in_features)?;
+        validate_bf16_vec(
+            &format!("{prefix}.pre_quant_scale"),
+            info,
+            bytes,
+            in_features,
+        )?;
         Some((sink.upload(bytes)?, false))
     } else {
         None
@@ -765,7 +841,10 @@ fn load_svd_branch<S: WeightSink>(
     if d_info.shape.len() != 2 || u_info.shape.len() != 2 {
         return Err(EngineError::InvalidWeight {
             name: down_key,
-            detail: format!("SVDQuant branch must be 2D, got {:?} / {:?}", d_info.shape, u_info.shape),
+            detail: format!(
+                "SVDQuant branch must be 2D, got {:?} / {:?}",
+                d_info.shape, u_info.shape
+            ),
         });
     }
     let rank = d_info.shape[0] as usize;
@@ -797,8 +876,6 @@ fn load_svd_branch<S: WeightSink>(
     }))
 }
 
-/// Unswizzles ComfyUI CUTLASS 128x4 NVFP4 `weight_scale` tiles (`[row_blocks, k64, 512]`)
-/// into linear row-major `[out_features, in_features / 16]` FP8 E4M3 scales.
 fn unswizzle_comfy_nvfp4_scales(
     key: &str,
     src: &[u8],
@@ -818,7 +895,10 @@ fn unswizzle_comfy_nvfp4_scales(
     if src.len() < required {
         return Err(EngineError::InvalidWeight {
             name: key.to_owned(),
-            detail: format!("ComfyUI NVFP4 swizzled scales {} bytes < required {required}", src.len()),
+            detail: format!(
+                "ComfyUI NVFP4 swizzled scales {} bytes < required {required}",
+                src.len()
+            ),
         });
     }
     let mut dst = vec![0u8; out_features * scale_cols];
@@ -841,7 +921,6 @@ fn unswizzle_comfy_nvfp4_scales(
     Ok(dst)
 }
 
-/// Reads a scalar F32 tensor (shape `[]` or `[1]`) from `weights`.
 pub fn read_scalar_f32(weights: &WeightIndex, key: &str) -> Option<f32> {
     let (info, bytes) = weights.tensor(key)?;
     match info.dtype {
@@ -858,7 +937,6 @@ pub fn read_scalar_f32(weights: &WeightIndex, key: &str) -> Option<f32> {
     }
 }
 
-/// Converts IEEE-754 half-precision bits to F32 on the host.
 pub fn f16_bits_to_f32(bits: u16) -> f32 {
     let sign = ((bits >> 15) as u32) << 31;
     let exp = ((bits >> 10) & 0x1F) as u32;
@@ -915,10 +993,12 @@ fn validate_bf16_vec_tensor<'a>(
     let (info, bytes) = weights
         .tensor(key)
         .ok_or_else(|| EngineError::MissingWeight(key.to_owned()))?;
-    let expected_bytes = expected_len.checked_mul(2).ok_or_else(|| EngineError::InvalidWeight {
-        name: key.to_owned(),
-        detail: "BF16 vector byte size overflow".into(),
-    })?;
+    let expected_bytes = expected_len
+        .checked_mul(2)
+        .ok_or_else(|| EngineError::InvalidWeight {
+            name: key.to_owned(),
+            detail: "BF16 vector byte size overflow".into(),
+        })?;
     if info.dtype != Dtype::Bf16 || bytes.len() != expected_bytes {
         return Err(EngineError::InvalidWeight {
             name: key.to_owned(),
@@ -933,8 +1013,6 @@ fn validate_bf16_vec_tensor<'a>(
     Ok(bytes)
 }
 
-/// Validates and uploads a 1D BF16 vector (e.g. norm weight or bias) with exact
-/// length `expected_len`.
 pub fn load_bf16_vec_checked(
     weights: &WeightIndex,
     key: &str,

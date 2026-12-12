@@ -1,14 +1,45 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, BufReader};
+use std::ops::Range;
+use std::path::PathBuf;
 use std::time::Instant;
 
 use anyhow::{Context as _, Result, ensure};
-use clap::Parser;
-use ion_engine::{HardwarePlanner, PlannerInput, Qwen4Runtime, RoutingPolicy, SamplingParams};
+use clap::{Parser, ValueEnum};
+use ion_engine::{
+    HardwarePlanner, KvPrecision, PlannerInput, Qwen4Runtime, RoutingPolicy, SamplingParams,
+};
 use ion_hal::{Context, DeviceProfile, host_memory_bytes};
 use ion_model::Model;
 use serde::{Deserialize, Serialize};
+
+#[path = "bf16_fidelity/weights.rs"]
+mod weights;
+
+#[derive(Clone, Copy, Serialize, ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+enum Precision {
+    DenseBf16Activations,
+    RoutedBf16Activations,
+    Bf16Hyperconnections,
+    Fp8Kv,
+    Bf16Kv,
+    Bf16Head,
+    Bf16DenseWeights,
+    Bf16ExpertWeights,
+}
+
+impl Precision {
+    fn set_activation_override(self, runtime: &mut Qwen4Runtime, bf16: bool) -> Result<()> {
+        match self {
+            Self::DenseBf16Activations => runtime.set_dense_verify_bf16_activations(bf16)?,
+            Self::RoutedBf16Activations => runtime.set_routed_verify_bf16_activations(bf16)?,
+            _ => {}
+        }
+        Ok(())
+    }
+}
 
 #[derive(Parser)]
 #[command(about = "Compare native Ion next-token choices with a fixed BF16 teacher")]
@@ -27,6 +58,14 @@ struct Args {
     decode: bool,
     #[arg(long)]
     decode_check: bool,
+    #[arg(long, value_name = "DRAFT_MODEL", conflicts_with_all = ["decode", "decode_check", "chunk_rows"])]
+    tree_verify: Option<String>,
+    #[arg(long, value_enum)]
+    precision: Option<Precision>,
+    #[arg(long, value_name = "SAFETENSORS", requires = "precision")]
+    bf16_weights: Vec<PathBuf>,
+    #[arg(long, value_name = "START..END", value_parser = weights::parse_layers, requires = "bf16_weights")]
+    expert_layers: Option<Range<usize>>,
     #[arg(long)]
     fail_fast: bool,
 }
@@ -180,26 +219,52 @@ fn run_case(
     runtime: &mut Qwen4Runtime,
     case: &Case,
     chunk_rows: usize,
+    tree_verify: bool,
+    precision: Option<Precision>,
 ) -> Result<(Scores, Vec<u32>)> {
     let vocab = runtime.vocab_size() as usize;
     let first = case.rows[0].position;
     runtime.reset()?;
     runtime.forward_tokens(&case.tokens[..first])?;
+    if let Some(precision) = precision {
+        precision.set_activation_override(runtime, true)?;
+    }
     let mut position = first;
     let mut rows = case.rows.iter().peekable();
     let mut scores = Scores::default();
     let mut top_tokens = Vec::with_capacity(case.rows.len());
     while let Some(row) = rows.peek() {
         if row.position > position {
+            if let Some(precision) = precision {
+                precision.set_activation_override(runtime, false)?;
+            }
             runtime.forward_tokens(&case.tokens[position..row.position])?;
             position = row.position;
+            if let Some(precision) = precision {
+                precision.set_activation_override(runtime, true)?;
+            }
         }
-        let end = (position + chunk_rows).min(case.tokens.len() - 1);
-        let logits = runtime
-            .forward_with_capture(&case.tokens[position..end])?
-            .into_iter()
-            .find(|tensor| tensor.name == "logits")
-            .context("missing native logits")?;
+        let end = if tree_verify {
+            position
+                + rows
+                    .clone()
+                    .take(chunk_rows)
+                    .zip(position..)
+                    .take_while(|(row, position)| row.position == *position)
+                    .count()
+        } else {
+            (position + chunk_rows).min(case.tokens.len() - 1)
+        };
+        let tokens = &case.tokens[position..end];
+        let logits = if tree_verify {
+            runtime.forward_tree_with_capture(tokens)?
+        } else {
+            runtime
+                .forward_with_capture(tokens)?
+                .into_iter()
+                .find(|tensor| tensor.name == "logits")
+                .context("missing native logits")?
+        };
         ensure!(
             logits.data_f32.len() == (end - position) * vocab,
             "unexpected native logits shape"
@@ -214,6 +279,9 @@ fn run_case(
             )?);
         }
         position = end;
+    }
+    if let Some(precision) = precision {
+        precision.set_activation_override(runtime, false)?;
     }
     Ok((scores, top_tokens))
 }
@@ -271,6 +339,8 @@ fn check_decode(
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    let tree_verify = args.tree_verify.is_some();
+    let chunk_rows = if tree_verify { 8 } else { args.chunk_rows };
     let suite: Suite = serde_json::from_reader(BufReader::new(File::open(&args.input)?))?;
     let needed_ctx = suite
         .cases
@@ -285,15 +355,31 @@ fn main() -> Result<()> {
     );
     ensure!(plan_ctx >= needed_ctx, "plan context below longest case");
 
-    let model = Model::open(&args.model)?;
+    let model = weights::apply_override(
+        Model::open(&args.model)?,
+        args.precision,
+        &args.bf16_weights,
+        args.expert_layers.clone(),
+    )?;
     let config = model.architecture.config().clone();
+    match args.precision {
+        Some(Precision::DenseBf16Activations) => ensure!(
+            tree_verify && config.dense_fp4_residual_m8,
+            "dense BF16 activation override requires tree verify and a dense residual FP4 checkpoint"
+        ),
+        Some(Precision::RoutedBf16Activations) => ensure!(
+            tree_verify && config.w3_routed_residual_verify() == Some(true),
+            "routed BF16 activation override requires tree verify and a routed residual FP4 checkpoint"
+        ),
+        _ => {}
+    }
     for case in &suite.cases {
         validate_case(case, config.vocab_size).with_context(|| case.id.clone())?;
     }
     let inventory = model.inventory();
     let context = Context::new(0)?;
     let device = DeviceProfile::probe(&context, 0)?;
-    let plan = HardwarePlanner::default().plan(&PlannerInput {
+    let input = PlannerInput {
         device: &device,
         model: &config,
         weights: &inventory,
@@ -302,9 +388,19 @@ fn main() -> Result<()> {
         context_tokens: plan_ctx,
         vram_budget_bytes: None,
         max_resident_experts: args.max_vram_experts,
-        speculation_depth: Some(0),
-        dflash_checkpoint: None,
-    })?;
+        speculation_depth: Some(if tree_verify { 7 } else { 0 }),
+        dflash_checkpoint: args.tree_verify.as_deref(),
+    };
+    let kv_precision = match args.precision {
+        Some(Precision::Fp8Kv) => Some(KvPrecision::Fp8),
+        Some(Precision::Bf16Kv) => Some(KvPrecision::Bf16),
+        _ => None,
+    };
+    let plan = HardwarePlanner::default().plan_with_precision(
+        &input,
+        kv_precision,
+        matches!(args.precision, Some(Precision::Bf16Hyperconnections)),
+    )?;
     eprintln!(
         "Loading {} at context {} with {}/{} experts in VRAM",
         args.model, plan_ctx, plan.experts.resident_experts, plan.experts.total_experts
@@ -329,7 +425,8 @@ fn main() -> Result<()> {
             let tokens = decode_tokens(&mut runtime, case).with_context(|| case.id.clone())?;
             (decode_scores(case, &tokens), tokens)
         } else {
-            run_case(&mut runtime, case, args.chunk_rows).with_context(|| case.id.clone())?
+            run_case(&mut runtime, case, chunk_rows, tree_verify, args.precision)
+                .with_context(|| case.id.clone())?
         };
         eprintln!(
             "{}: {}/{} top-1 agreements, {} input IDs",
@@ -357,12 +454,16 @@ fn main() -> Result<()> {
         "model": args.model,
         "slice": suite.slice,
         "source": suite.source,
-        "mode": if args.decode { "native teacher-forced single-token decode, undrafted" } else { "native teacher-forced forward with logit capture, undrafted" },
+        "mode": if tree_verify { "native teacher-forced 16-row tree verify with logit capture" } else if args.decode { "native teacher-forced single-token decode, undrafted" } else { "native teacher-forced forward with logit capture, undrafted" },
         "plan_context": plan_ctx,
-        "chunk_rows": args.chunk_rows,
+        "chunk_rows": chunk_rows,
+        "tree_draft_model": args.tree_verify,
         "router_threshold": args.router_threshold,
         "resident_experts": plan.experts.resident_experts,
         "kv_precision": format!("{:?}", plan.kv_precision),
+        "precision_override": args.precision,
+        "bf16_weights": args.bf16_weights,
+        "expert_layers": args.expert_layers,
         "elapsed_seconds": start.elapsed().as_secs_f64(),
         "decode_check": decode_check,
         "gate_99": {

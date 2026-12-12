@@ -1,23 +1,3 @@
-# /// script
-# requires-python = ">=3.11"
-# dependencies = [
-#   "numpy>=1.26",
-#   "torch>=2.5",
-#   "safetensors>=0.4",
-#   "tokenizers>=0.20",
-# ]
-# [[tool.uv.index]]
-# name = "pytorch-cpu"
-# url = "https://download.pytorch.org/whl/cpu"
-# explicit = true
-# [tool.uv.sources]
-# torch = { index = "pytorch-cpu" }
-# ///
-"""Generate a seeded tiny Qwen4-MoE checkpoint and PyTorch golden activation dump.
-
-Usage:
-    uv run scripts/reference_dump.py --model-dir target/tiny-qwen4 --dump-dir target/dumps/tiny
-"""
 
 from __future__ import annotations
 
@@ -40,7 +20,6 @@ SPECIAL_TOKENS = [
     "<|im_end|>",
 ]
 
-# Simple ASCII/English byte-level BPE merges so the tiny tokenizer exercises real merges.
 SAMPLE_MERGES = [
     ("t", "h"),
     ("th", "e"),
@@ -140,7 +119,6 @@ def bytes_to_unicode() -> Dict[int, str]:
             n += 1
     return {b: chr(c) for b, c in zip(bs, cs)}
 
-
 def build_tiny_tokenizer(vocab_size: int) -> Tuple[dict, Dict[str, int], List[Tuple[str, str]]]:
     b2u = bytes_to_unicode()
     vocab: Dict[str, int] = {}
@@ -156,7 +134,6 @@ def build_tiny_tokenizer(vocab_size: int) -> Tuple[dict, Dict[str, int], List[Tu
             merges.append((left, right))
             next_id += 1
 
-    # Reserve stable high IDs for special tokens, padding intermediate unused slots.
     special_start = vocab_size - len(SPECIAL_TOKENS)
     for idx in range(next_id, special_start):
         vocab[f"<|unused_{idx}|>"] = idx
@@ -210,13 +187,11 @@ def build_tiny_tokenizer(vocab_size: int) -> Tuple[dict, Dict[str, int], List[Tu
     }
     return tokenizer_json, vocab, merges
 
-
 def splitmix64(x: int) -> int:
     x = (x + 0x9E3779B97F4A7C15) & MASK64
     x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & MASK64
     x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & MASK64
     return (x ^ (x >> 31)) & MASK64
-
 
 def ple_row_id(t0: int, t1: int, t2: int, row_idx: int, num_entries: int) -> int:
     h = splitmix64(t0 & MASK64)
@@ -225,10 +200,9 @@ def ple_row_id(t0: int, t1: int, t2: int, row_idx: int, num_entries: int) -> int
     h = splitmix64(h ^ (row_idx & MASK64))
     return h % num_entries
 
-
 def build_config(preset: str, official_keys: bool) -> dict:
     vocab_size = 512 if preset == "tiny" else 4096
-    eos_ids = [vocab_size - 1, vocab_size - 3]  # <|im_end|>, <|endoftext|>
+    eos_ids = [vocab_size - 1, vocab_size - 3]
     if preset == "wide":
         tc = {
             "hidden_size": 2048,
@@ -312,9 +286,7 @@ def build_config(preset: str, official_keys: bool) -> dict:
         "text_config": tc,
     }
 
-
 def quantize_fp8_block128(weight: torch.Tensor, block: int = 128) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Quantize a 2D weight matrix to float8_e4m3fn + per-128x128 FP32 weight_scale_inv."""
     wf = weight.float()
     rows, cols = wf.shape
     sr = (rows + block - 1) // block
@@ -335,11 +307,9 @@ def quantize_fp8_block128(weight: torch.Tensor, block: int = 128) -> Tuple[torch
             deq[r0:r1, c0:c1] = tile_q.float() * scale_inv
     return q, scales, deq
 
-
 def apply_fp8_format(
     cfg: dict, weights: Dict[str, torch.Tensor]
 ) -> Tuple[Dict[str, torch.Tensor], Dict[str, torch.Tensor]]:
-    """Returns (saved_fp8_tensors, dequantized_bf16_reference_weights)."""
     cfg["quantization_config"] = {
         "quant_method": "fp8",
         "weight_block_size": [128, 128],
@@ -348,7 +318,6 @@ def apply_fp8_format(
     saved: Dict[str, torch.Tensor] = {}
     ref_bf16: Dict[str, torch.Tensor] = {}
     for name, tensor in weights.items():
-        # Quantize 2D linear projections + PLE table; keep embed_tokens, conv1d, norms, and F32 params as-is.
         is_quantizable = (
             tensor.ndim == 2
             and tensor.dtype == torch.bfloat16
@@ -365,20 +334,15 @@ def apply_fp8_format(
             ref_bf16[name] = tensor
     return saved, ref_bf16
 
-
 def make_bf16(gen: torch.Generator, shape: Tuple[int, ...], scale: float) -> torch.Tensor:
     return (torch.randn(shape, generator=gen, dtype=torch.float32) * scale).to(torch.bfloat16)
-
 
 def make_norm(gen: torch.Generator, dim: int) -> torch.Tensor:
     return (1.0 + 0.1 * torch.randn((dim,), generator=gen, dtype=torch.float32)).to(torch.bfloat16)
 
-
 FP4_E2M1_LEVELS = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=torch.float32)
 
-
 def fp4_quantize_nibble(vals: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Quantize FP32 values into OCP FP4 E2M1 codes [0..15] and return (codes_uint8, deq_fp32)."""
     signs = (vals < 0).to(torch.uint8) << 3
     a = vals.abs()
     codes = torch.zeros_like(a, dtype=torch.uint8)
@@ -393,14 +357,11 @@ def fp4_quantize_nibble(vals: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]
     deq = FP4_E2M1_LEVELS[codes.long()] * torch.where(vals < 0, -1.0, 1.0)
     return nibs, deq
 
-
 def quantize_nvfp4(weight: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Quantize a 2D weight matrix to packed NVFP4 E2M1 + per-16 FP8 E4M3 scale + FP32 scale_2."""
     wf = weight.float()
     rows, cols = wf.shape
     assert cols % 16 == 0, f"NVFP4 requires cols divisible by 16 (got {cols})"
     global_amax = float(wf.abs().max().item())
-    # Keep per-16 FP8 scales well inside E4M3 normal range.
     scale_2 = max(global_amax / (6.0 * 16.0), 1e-6)
     w_scaled = wf / scale_2
 
@@ -418,11 +379,9 @@ def quantize_nvfp4(weight: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, to
     scale_2_tensor = torch.tensor([scale_2], dtype=torch.float32)
     return packed, g_scale_fp8.contiguous(), scale_2_tensor, deq
 
-
 def apply_nvfp4_format(
     cfg: dict, weights: Dict[str, torch.Tensor]
 ) -> Tuple[Dict[str, torch.Tensor], Dict[str, torch.Tensor]]:
-    """Quantizes 2D linear matrices (cols % 16 == 0) to NVFP4 and PLE table to FP8."""
     cfg["quantization_config"] = {
         "quant_method": "modelopt",
         "quant_algo": "NVFP4",
@@ -454,9 +413,7 @@ def apply_nvfp4_format(
             ref_bf16[name] = tensor
     return saved, ref_bf16
 
-
 def quantize_awq_int4(weight: torch.Tensor, group_size: int = 128) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Quantize a 2D weight matrix to group-128 unsigned INT4 (`qweight`, FP16 `scales`, U8 `qzeros`)."""
     wf = weight.float()
     rows, cols = wf.shape
     groups = (cols + group_size - 1) // group_size
@@ -484,7 +441,6 @@ def quantize_awq_int4(weight: torch.Tensor, group_size: int = 128) -> Tuple[torc
             shift = 4 * (c & 7)
             qweight[:, w_idx] |= (q[:, c - c0] & 0xF) << shift
     return qweight.contiguous(), scales.contiguous(), qzeros.contiguous(), deq
-
 
 def apply_awq_format(
     cfg: dict, weights: Dict[str, torch.Tensor]
@@ -518,9 +474,7 @@ def apply_awq_format(
             ref_bf16[name] = tensor
     return saved, ref_bf16
 
-
 def fake_quant_kv(x: torch.Tensor, kv_mode: str) -> torch.Tensor:
-    """Simulates quantized QSA KV cache round-trip (`bf16`, `fp8`, or `nvfp4`) on `[kvh, hd]`."""
     if kv_mode == "bf16":
         return x.float()
     xf = x.float()
@@ -529,7 +483,6 @@ def fake_quant_kv(x: torch.Tensor, kv_mode: str) -> torch.Tensor:
         scale = torch.clamp(amax / 448.0, min=1e-12)
         q = torch.clamp(xf / scale, -448.0, 448.0).to(torch.float8_e4m3fn)
         return q.float() * scale
-    # nvfp4: per-16 FP8 E4M3 scale + E2M1 nibble
     kvh, hd = xf.shape
     groups = hd // 16
     xg = xf.reshape(kvh, groups, 16)
@@ -537,7 +490,6 @@ def fake_quant_kv(x: torch.Tensor, kv_mode: str) -> torch.Tensor:
     g_sc = torch.clamp(g_amax / 6.0, min=1e-5, max=448.0).to(torch.float8_e4m3fn).float().clamp(min=1e-6)
     _, deq = fp4_quantize_nibble(xg / g_sc.unsqueeze(-1))
     return (deq * g_sc.unsqueeze(-1)).reshape(kvh, hd)
-
 
 def resolve_tc_fields(tc: dict) -> dict:
     out = dict(tc)
@@ -550,7 +502,6 @@ def resolve_tc_fields(tc: dict) -> dict:
         out["index_topk_blocks"] = tc.get("indexer_budget", 512 * out["index_block_size"]) // out["index_block_size"]
     out.setdefault("ple_rows_per_token", tc.get("heads_per_ngram", 16))
     return out
-
 
 def build_weights(cfg: dict, seed: int) -> Dict[str, torch.Tensor]:
     tc = resolve_tc_fields(cfg["text_config"])
@@ -572,7 +523,6 @@ def build_weights(cfg: dict, seed: int) -> Dict[str, torch.Tensor]:
         p = f"model.layers.{i}"
         is_attn = (i + 1) % interval == 0
 
-        # Mixer HyperConnections + norm
         w[f"{p}.input_layernorm.weight"] = make_norm(gen, h)
         w[f"{p}.mixer_hc.in_down.weight"] = make_bf16(gen, (r, b * h), 0.1 * s_in)
         w[f"{p}.mixer_hc.in_up.weight"] = make_bf16(gen, (b, r), 0.1 * s_in)
@@ -618,14 +568,12 @@ def build_weights(cfg: dict, seed: int) -> Dict[str, torch.Tensor]:
         if i == tc["ple_layer"]:
             w[f"{p}.ple_proj.weight"] = make_bf16(gen, (h, tc["ple_dim"]), 0.05 * s_in)
 
-        # FFN HyperConnections + norm
         w[f"{p}.post_attention_layernorm.weight"] = make_norm(gen, h)
         w[f"{p}.ffn_hc.in_down.weight"] = make_bf16(gen, (r, b * h), 0.1 * s_in)
         w[f"{p}.ffn_hc.in_up.weight"] = make_bf16(gen, (b, r), 0.1 * s_in)
         w[f"{p}.ffn_hc.out_down.weight"] = make_bf16(gen, (r, h), 0.1 * s_in)
         w[f"{p}.ffn_hc.out_up.weight"] = make_bf16(gen, (b, r), 0.1 * s_in)
 
-        # MoE router + routed experts + shared expert
         n_exp = tc["num_experts"]
         inter = tc["moe_intermediate_size"]
         s_inter = tc["shared_expert_intermediate_size"]
@@ -642,20 +590,15 @@ def build_weights(cfg: dict, seed: int) -> Dict[str, torch.Tensor]:
     w["lm_head.weight"] = make_bf16(gen, (v, h), 0.15 * s_in)
     return w
 
-
 def linear_bf16(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    # FP32 accumulation, BF16 result, matching cuBLASLt CUBLAS_COMPUTE_32F with CUDA_R_16BF.
     return torch.matmul(x.float(), weight.float().t()).to(torch.bfloat16)
-
 
 def rmsnorm_bf16(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
     xf = x.float()
     inv_rms = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
     return (xf * inv_rms * weight.float()).to(torch.bfloat16)
 
-
 def apply_partial_rope(x: torch.Tensor, positions: List[int], rope_dim: int, theta: float) -> torch.Tensor:
-    # x: [T, heads, head_dim]
     out = x.float().clone()
     half = rope_dim // 2
     freqs = torch.tensor(
@@ -671,7 +614,6 @@ def apply_partial_rope(x: torch.Tensor, positions: List[int], rope_dim: int, the
         out[t, :, :half] = x1 * cos - x2 * sin
         out[t, :, half:rope_dim] = x1 * sin + x2 * cos
     return out.to(torch.bfloat16)
-
 
 class ReferenceState:
     def __init__(self, tc: dict):
@@ -700,7 +642,6 @@ class ReferenceState:
                 self.gdn_conv[i] = torch.zeros((qkv_dim, ck - 1), dtype=torch.bfloat16)
                 self.gdn_state[i] = torch.zeros((vh, hd, hd), dtype=torch.float32)
 
-
 def hyperconn_in(
     stream: torch.Tensor,
     norm_w: torch.Tensor,
@@ -708,14 +649,12 @@ def hyperconn_in(
     in_up: torch.Tensor,
     eps: float,
 ) -> torch.Tensor:
-    # stream: [T, B, H]
     t, b, h = stream.shape
     flat = stream.reshape(t, b * h)
     hid = F.silu(linear_bf16(flat, in_down).float()).to(torch.bfloat16)
-    alpha = torch.softmax(linear_bf16(hid, in_up).float(), dim=-1)  # [T, B]
+    alpha = torch.softmax(linear_bf16(hid, in_up).float(), dim=-1)
     mixed = (stream.float() * alpha.unsqueeze(-1)).sum(dim=1).to(torch.bfloat16)
     return rmsnorm_bf16(mixed, norm_w, eps)
-
 
 def hyperconn_out(
     stream: torch.Tensor,
@@ -723,11 +662,9 @@ def hyperconn_out(
     out_down: torch.Tensor,
     out_up: torch.Tensor,
 ) -> torch.Tensor:
-    # stream: [T, B, H], y: [T, H]
     hid = F.silu(linear_bf16(y, out_down).float()).to(torch.bfloat16)
-    beta = 2.0 * torch.sigmoid(linear_bf16(hid, out_up).float())  # [T, B]
+    beta = 2.0 * torch.sigmoid(linear_bf16(hid, out_up).float())
     return (stream.float() + beta.unsqueeze(-1) * y.float().unsqueeze(1)).to(torch.bfloat16)
-
 
 def forward_step(
     tokens: List[int],
@@ -750,11 +687,11 @@ def forward_step(
     dumps: Dict[str, torch.Tensor] = {}
 
     embed_table = w["model.embed_tokens.weight"]
-    embed = embed_table[torch.tensor(tokens, dtype=torch.long)]  # [T, H] BF16
+    embed = embed_table[torch.tensor(tokens, dtype=torch.long)]
     if capture:
         dumps["embed"] = embed.float().clone()
 
-    stream = embed.unsqueeze(1).expand(t_len, b, h).clone()  # [T, B, H]
+    stream = embed.unsqueeze(1).expand(t_len, b, h).clone()
 
     for i in range(n_layers):
         p = f"model.layers.{i}"
@@ -787,17 +724,17 @@ def forward_step(
             k = apply_partial_rope(k, positions, rope_dim, tc["rope_theta"])
 
             idx_q = linear_bf16(x_in, w[f"{p}.self_attn.index_q_proj.weight"]).reshape(t_len, ih, idim)
-            idx_k = linear_bf16(x_in, w[f"{p}.self_attn.index_k_proj.weight"])  # [T, idim]
-            idx_w = w[f"{p}.self_attn.index_head_weights"].float()  # [ih]
+            idx_k = linear_bf16(x_in, w[f"{p}.self_attn.index_k_proj.weight"])
+            idx_w = w[f"{p}.self_attn.index_head_weights"].float()
 
             for step in range(t_len):
                 state.qsa_k[i].append(fake_quant_kv(k[step], kv_mode))
                 state.qsa_v[i].append(fake_quant_kv(v_proj[step], kv_mode))
                 state.qsa_idx_k[i].append(idx_k[step])
 
-            all_k = torch.stack(state.qsa_k[i], dim=0).float()  # [S, kvh, hd]
-            all_v = torch.stack(state.qsa_v[i], dim=0).float()  # [S, kvh, hd]
-            all_idx_k = torch.stack(state.qsa_idx_k[i], dim=0).float()  # [S, idim]
+            all_k = torch.stack(state.qsa_k[i], dim=0).float()
+            all_v = torch.stack(state.qsa_v[i], dim=0).float()
+            all_idx_k = torch.stack(state.qsa_idx_k[i], dim=0).float()
 
             attn_out = torch.zeros((t_len, qh, hd), dtype=torch.bfloat16)
             kv_group = qh // kvh
@@ -809,9 +746,8 @@ def forward_step(
                 if num_blocks <= max_blks:
                     selected_blocks = list(range(num_blocks))
                 else:
-                    # Indexer score(pos, s) = sum_h w_h * relu(idx_q[step, h] . all_idx_k[s])
-                    dots = torch.matmul(idx_q[step].float(), all_idx_k[:seq_len].t())  # [ih, seq_len]
-                    tok_scores = (F.relu(dots) * idx_w.unsqueeze(-1)).sum(dim=0)  # [seq_len]
+                    dots = torch.matmul(idx_q[step].float(), all_idx_k[:seq_len].t())
+                    tok_scores = (F.relu(dots) * idx_w.unsqueeze(-1)).sum(dim=0)
                     last_blk = num_blocks - 1
                     prior_scores = []
                     for blk in range(last_blk):
@@ -833,9 +769,9 @@ def forward_step(
 
                 for head in range(qh):
                     kvh_idx = head // kv_group
-                    qh_vec = q[step, head].float()  # [hd]
-                    kh_mat = all_k[sel_idx, kvh_idx]  # [M, hd]
-                    vh_mat = all_v[sel_idx, kvh_idx]  # [M, hd]
+                    qh_vec = q[step, head].float()
+                    kh_mat = all_k[sel_idx, kvh_idx]
+                    vh_mat = all_v[sel_idx, kvh_idx]
                     scores = torch.matmul(kh_mat, qh_vec) * scale
                     probs = torch.softmax(scores, dim=0)
                     attn_out[step, head] = torch.matmul(probs, vh_mat).to(torch.bfloat16)
@@ -851,22 +787,22 @@ def forward_step(
             qkv_dim = 2 * qk_dim + v_dim
             v_per_qk = vh // qkh
 
-            qkv_raw = linear_bf16(x_in, w[f"{p}.linear_attn.in_proj_qkv.weight"])  # [T, qkv_dim]
+            qkv_raw = linear_bf16(x_in, w[f"{p}.linear_attn.in_proj_qkv.weight"])
             z_raw = linear_bf16(x_in, w[f"{p}.linear_attn.in_proj_z.weight"]).reshape(t_len, vh, hd)
-            ab_raw = linear_bf16(x_in, w[f"{p}.linear_attn.in_proj_ab.weight"]).float()  # [T, 2*vh]
-            conv_w = w[f"{p}.linear_attn.conv1d.weight"].float()  # [qkv_dim, ck]
-            a_log = w[f"{p}.linear_attn.A_log"].float()  # [vh]
-            dt_bias = w[f"{p}.linear_attn.dt_bias"].float()  # [vh]
+            ab_raw = linear_bf16(x_in, w[f"{p}.linear_attn.in_proj_ab.weight"]).float()
+            conv_w = w[f"{p}.linear_attn.conv1d.weight"].float()
+            a_log = w[f"{p}.linear_attn.A_log"].float()
+            dt_bias = w[f"{p}.linear_attn.dt_bias"].float()
             gnorm_w = w[f"{p}.linear_attn.norm.weight"]
 
-            conv_tail = state.gdn_conv[i]  # [qkv_dim, ck-1] BF16
-            rec_s = state.gdn_state[i]  # [vh, hd, hd] F32
+            conv_tail = state.gdn_conv[i]
+            rec_s = state.gdn_state[i]
             q_scale = 1.0 / math.sqrt(hd)
             gdn_out = torch.zeros((t_len, vh, hd), dtype=torch.bfloat16)
 
             for step in range(t_len):
-                x_step = qkv_raw[step]  # [qkv_dim] BF16
-                window = torch.cat([conv_tail, x_step.unsqueeze(1)], dim=1).float()  # [qkv_dim, ck]
+                x_step = qkv_raw[step]
+                window = torch.cat([conv_tail, x_step.unsqueeze(1)], dim=1).float()
                 conv_y = F.silu((window * conv_w).sum(dim=1)).to(torch.bfloat16)
                 conv_tail = window[:, 1:].to(torch.bfloat16)
 
@@ -874,23 +810,22 @@ def forward_step(
                 k_vec = conv_y[qk_dim : 2 * qk_dim].reshape(qkh, hd).float()
                 v_vec = conv_y[2 * qk_dim :].reshape(vh, hd).float()
 
-                # L2 norm on Q and K per head
                 q_vec = q_vec * torch.rsqrt(q_vec.pow(2).sum(dim=-1, keepdim=True) + eps) * q_scale
                 k_vec = k_vec * torch.rsqrt(k_vec.pow(2).sum(dim=-1, keepdim=True) + eps)
 
                 a_raw = ab_raw[step, :vh]
                 b_raw = ab_raw[step, vh:]
-                alpha = torch.exp(-torch.exp(a_log) * F.softplus(a_raw + dt_bias))  # [vh]
-                beta = torch.sigmoid(b_raw)  # [vh]
+                alpha = torch.exp(-torch.exp(a_log) * F.softplus(a_raw + dt_bias))
+                beta = torch.sigmoid(b_raw)
 
                 for head in range(vh):
                     qkh_idx = head // v_per_qk
-                    qh_v = q_vec[qkh_idx]  # [hd]
-                    kh_v = k_vec[qkh_idx]  # [hd]
-                    vh_v = v_vec[head]  # [hd]
+                    qh_v = q_vec[qkh_idx]
+                    kh_v = k_vec[qkh_idx]
+                    vh_v = v_vec[head]
 
-                    s_dec = alpha[head] * rec_s[head]  # [hd, hd]
-                    v_pred = torch.matmul(s_dec, kh_v)  # [hd]
+                    s_dec = alpha[head] * rec_s[head]
+                    v_pred = torch.matmul(s_dec, kh_v)
                     rec_s[head] = s_dec + beta[head] * torch.outer(vh_v - v_pred, kh_v)
                     o_h = torch.matmul(rec_s[head], qh_v).to(torch.bfloat16)
                     o_norm = rmsnorm_bf16(o_h, gnorm_w, eps).float() * F.silu(z_raw[step, head].float())
@@ -926,7 +861,6 @@ def forward_step(
             w[f"{p}.mixer_hc.out_up.weight"],
         )
 
-        # MoE FFN
         x_ffn = hyperconn_in(
             stream,
             w[f"{p}.post_attention_layernorm.weight"],
@@ -981,7 +915,6 @@ def forward_step(
         dumps["final_norm"] = final_norm.float().clone()
         dumps["logits"] = logits.float().clone()
     return logits, dumps
-
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Build synthetic Qwen4 checkpoint and golden activation dump.")
@@ -1050,13 +983,11 @@ def main() -> None:
     tok_path.write_text(json.dumps(tokenizer_json, indent=2), encoding="utf-8")
     save_file(saved_weights, str(args.model_dir / "model.safetensors"))
 
-    # Encode via the official HuggingFace tokenizers library from the serialized tokenizer.json.
     hf_tokenizer = HfTokenizer.from_file(str(tok_path))
     prompt_tokens = hf_tokenizer.encode(args.prompt, add_special_tokens=False).ids
     state = ReferenceState(tc)
     logits, dumps = forward_step(prompt_tokens, ref_weights, tc, state, capture=True, kv_mode=kv_mode)
 
-    # Also record greedy autoregressive continuation tokens to verify stateful decode.
     greedy_next: List[int] = []
     next_tok = int(torch.argmax(logits[-1].float()).item())
     greedy_next.append(next_tok)
@@ -1081,7 +1012,6 @@ def main() -> None:
     print(f"Wrote reference dump to {args.dump_dir} ({len(dumps)} tensors)")
     print(f"Prompt ({len(prompt_tokens)} tokens): {prompt_tokens}")
     print(f"Greedy next ({len(greedy_next)} tokens): {greedy_next}")
-
 
 if __name__ == "__main__":
     main()

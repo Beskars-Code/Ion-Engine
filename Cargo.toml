@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/hal", "crates/kernels", "crates/model", "crates/engine", "crates/cli", "crates/ui", "crates/mesh"]
+members = ["crates/hal", "crates/kernels", "crates/model", "crates/engine", "crates/client", "crates/cli", "crates/ui", "crates/mesh"]
 
 [workspace.package]
 version = "0.1.0"
@@ -9,6 +9,7 @@ repository = "https://github.com/Beskars-Code/Ion-Engine"
 rust-version = "1.85"
 
 [workspace.dependencies]
+ion-client = { path = "crates/client" }
 ion-hal = { path = "crates/hal" }
 ion-kernels = { path = "crates/kernels" }
 ion-model = { path = "crates/model" }

@@ -8,11 +8,6 @@ use crate::Dtype;
 use crate::arch::{Architecture, WeightClass};
 use crate::error::{ModelError, Result};
 
-/// Every safetensors shard in a checkpoint, mapped, with a name lookup.
-///
-/// Shards are found by listing `*.safetensors` in the directory, which covers
-/// both single-file checkpoints and `model.safetensors.index.json` sharding
-/// (the index's `weight_map` only restates which shard holds each name).
 pub struct WeightIndex {
     shards: Vec<SafetensorsFile>,
     by_name: BTreeMap<String, usize>,
@@ -35,7 +30,6 @@ impl WeightIndex {
         Self::open_files(&paths)
     }
 
-    /// Maps an explicit list of safetensors shards (for multi-component pipelines).
     pub fn open_files(paths: &[PathBuf]) -> Result<Self> {
         let mut shards = Vec::with_capacity(paths.len());
         let mut by_name = BTreeMap::new();
@@ -49,7 +43,25 @@ impl WeightIndex {
         Ok(Self { shards, by_name })
     }
 
-    /// Merged `__metadata__` entries across all opened shards.
+    pub fn overlay(&mut self, mut source: Self, remove: impl Fn(&str) -> bool) {
+        self.retain(|name| !remove(name) && !source.contains(name));
+        let offset = self.shards.len();
+        self.by_name.extend(
+            source
+                .by_name
+                .into_iter()
+                .map(|(name, index)| (name, offset + index)),
+        );
+        self.shards.append(&mut source.shards);
+    }
+
+    pub fn retain(&mut self, keep: impl Fn(&str) -> bool) {
+        for shard in &mut self.shards {
+            shard.retain_tensors(&keep);
+        }
+        self.by_name.retain(|name, _| keep(name));
+    }
+
     pub fn metadata(&self) -> BTreeMap<String, String> {
         let mut merged = BTreeMap::new();
         for shard in &self.shards {
@@ -72,7 +84,6 @@ impl WeightIndex {
         self.by_name.contains_key(name)
     }
 
-    /// Metadata and borrowed bytes for one tensor.
     pub fn tensor(&self, name: &str) -> Option<(&TensorInfo, &[u8])> {
         let shard = &self.shards[*self.by_name.get(name)?];
         let info = shard.tensors().get(name)?;
@@ -89,20 +100,11 @@ impl WeightIndex {
     }
 }
 
-/// Checkpoint bytes grouped by [`WeightClass`]: the planner's input for
-/// deciding what lives in VRAM, host RAM, or the unified pool.
 #[derive(Clone, Debug, Default)]
 pub struct WeightInventory {
     pub bytes: BTreeMap<WeightClass, u64>,
-    /// True when the checkpoint contains official Qwen4 one-layer attention MTP weights
-    /// (`mtp.pre_fc_norm_embedding.weight`), which require a dedicated MTP KV pool (F12).
     pub has_official_mtp: bool,
-    /// True when QSA layers use the official fused compressed-key indexer
-    /// (`indexer.index_qk_proj.weight`), allowing 4-token pre-compressed indexer keys.
     pub has_official_qsa_indexer: bool,
-    /// Total bytes of BF16 `[256, 8192]` / `[8192, 256]` HyperConnections weights
-    /// (`input_mix_weight_down.weight` / `input_mix_weight_up.weight`) eligible for
-    /// load-time FP8 Block-128 quantization.
     pub bf16_hyperconn_bytes: u64,
 }
 

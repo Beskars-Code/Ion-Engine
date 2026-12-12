@@ -1,6 +1,3 @@
-//! Launch wrappers for `quant_media.cu` (row-chunked FP8/INT8/NVFP4 dequant,
-//! Walsh-Hadamard `convrot`, channel scaling, and dtype conversions).
-
 use std::ffi::c_void;
 
 use ion_hal::{DevicePtr, LaunchConfig, Stream};
@@ -11,11 +8,6 @@ use crate::error::Result;
 const BLOCK_1D: u32 = 256;
 
 impl KernelOps {
-    /// Dequantizes `rows` rows of an FP8 E4M3 matrix (`[total_out, cols]`) starting
-    /// at `row_offset` into BF16 (`[rows, cols]`).
-    ///
-    /// # Safety
-    /// Device pointers must be valid and sized for the slice until `stream` completes.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn fp8_tensorwise_dequant_rows(
         &self,
@@ -53,11 +45,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Dequantizes `rows` rows of a per-channel INT8 matrix (`w: I8`, `scales: F32[out]`)
-    /// starting at `row_offset` into BF16.
-    ///
-    /// # Safety
-    /// Device pointers must be valid and sized for the slice until `stream` completes.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn int8_channelwise_dequant_rows(
         &self,
@@ -95,12 +82,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Dequantizes `rows` rows of a packed NVFP4 matrix (`w: U8[out, in/2]`,
-    /// `scales: F8_E4M3[out, in/16]`) starting at `row_offset` into BF16.
-    /// When `nibble_swap` is true, swaps high/low nibbles on GPU (ComfyUI NVFP4-AWQ).
-    ///
-    /// # Safety
-    /// Device pointers must be 16-byte aligned and `cols` must be divisible by 16.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn nvfp4_dequant_rows(
         &self,
@@ -114,9 +95,7 @@ impl KernelOps {
         cols: u32,
         nibble_swap: bool,
     ) -> Result<()> {
-        let func = self
-            .quant_media
-            .function(c"ion_nvfp4_dequant_rows_bf16")?;
+        let func = self.quant_media.function(c"ion_nvfp4_dequant_rows_bf16")?;
         let (mut w_p, mut sc_p, mut out_p) = (w.0, scales.0, out.0);
         let (mut ts, mut row_offset, mut rows, mut cols) = (tensor_scale, row_offset, rows, cols);
         let mut swap = u32::from(nibble_swap);
@@ -140,10 +119,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Gathers token rows from an INT8 per-row quantized embedding table into BF16.
-    ///
-    /// # Safety
-    /// Token IDs must be in bounds of `table` and `scales`.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn int8_embed_gather(
         &self,
@@ -176,11 +151,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Multiplies (or divides when `invert = true`) each channel of `x[tokens, cols]`
-    /// by `scale[cols]` (used for SmoothQuant `smooth_scale` and AWQ `pre_quant_scale`).
-    ///
-    /// # Safety
-    /// Buffers must remain valid until `stream` completes.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn channel_scale_bf16(
         &self,
@@ -213,10 +183,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Normalized 256-point Walsh-Hadamard transform along the last dimension (`int8_convrot`).
-    ///
-    /// # Safety
-    /// `cols` must be divisible by 256 and `x`/`out` sized for `tokens * cols` BF16 elements.
     pub unsafe fn fwht_256_bf16(
         &self,
         stream: &Stream,
@@ -242,8 +208,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// # Safety
-    /// Buffers must hold `n` elements of their respective dtypes.
     pub unsafe fn f32_to_bf16(
         &self,
         stream: &Stream,
@@ -254,8 +218,6 @@ impl KernelOps {
         unsafe { self.launch_cast(stream, c"ion_f32_to_bf16", src, dst, n) }
     }
 
-    /// # Safety
-    /// Buffers must hold `n` elements of their respective dtypes.
     pub unsafe fn bf16_to_f32(
         &self,
         stream: &Stream,
@@ -266,8 +228,6 @@ impl KernelOps {
         unsafe { self.launch_cast(stream, c"ion_bf16_to_f32", src, dst, n) }
     }
 
-    /// # Safety
-    /// Buffers must hold `n` elements of their respective dtypes.
     pub unsafe fn fp16_to_bf16(
         &self,
         stream: &Stream,
@@ -278,8 +238,6 @@ impl KernelOps {
         unsafe { self.launch_cast(stream, c"ion_fp16_to_bf16", src, dst, n) }
     }
 
-    /// # Safety
-    /// Buffers must hold `n` elements of their respective dtypes.
     pub unsafe fn fp16_to_f32(
         &self,
         stream: &Stream,
@@ -290,11 +248,6 @@ impl KernelOps {
         unsafe { self.launch_cast(stream, c"ion_fp16_to_f32", src, dst, n) }
     }
 
-    /// Computes dynamic tensorwise BF16 -> FP8 E4M3fn activation quantization on GPU
-    /// with zero host sync, writing the FP8 tensor into `out_fp8` and its F32 scale into `scale_out`.
-    ///
-    /// # Safety
-    /// `x` must hold `n` BF16 values, `out_fp8` `n` bytes, and `amax_scratch` / `scale_out` 4 bytes each.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn quantize_bf16_to_fp8_e4m3(
         &self,

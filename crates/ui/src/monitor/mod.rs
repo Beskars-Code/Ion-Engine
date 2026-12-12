@@ -1,8 +1,3 @@
-//! The Monitor page: live hardware, every model, engine internals and recent requests.
-//!
-//! It only reads the telemetry store. Load and Unload leave as [`MonitorEvent`]s
-//! for the app to carry out.
-
 pub mod brief;
 mod engine;
 mod limits;
@@ -22,7 +17,6 @@ use crate::telemetry::{Link, TelemetrySnapshot, TelemetryStore};
 use crate::theme;
 use crate::ui;
 
-/// What the user asked for from the Monitor. The page itself changes nothing.
 pub enum MonitorEvent {
     LoadModel(String),
     UnloadModel,
@@ -71,7 +65,6 @@ impl MonitorView {
         }
     }
 
-    /// One range for every chart on the page, so their time axes always agree.
     fn range_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut picker = ui::segmented();
         for range in Range::ALL {
@@ -130,7 +123,6 @@ impl Render for MonitorView {
     }
 }
 
-/// Which machine these numbers describe.
 fn device_line(snapshot: Option<&TelemetrySnapshot>) -> impl IntoElement {
     let line = div()
         .flex_1()
@@ -171,9 +163,9 @@ fn link_notice(link: &Link) -> Option<impl IntoElement + use<>> {
             .px_3()
             .py_2()
             .rounded_md()
-            .bg(theme::err_dim())
+            .bg(theme::surface())
             .border_1()
-            .border_color(theme::err())
+            .border_color(theme::hairline())
             .flex()
             .items_center()
             .gap_2()
@@ -190,7 +182,6 @@ fn uptime_label(secs: u64) -> String {
     duration_label(secs * 1000)
 }
 
-/// `850 ms`, `2.14 s`, `1 min 12 s`, `2 h 05 min`.
 fn duration_label(millis: u64) -> String {
     let secs = millis / 1000;
     if millis < 1000 {
@@ -205,7 +196,6 @@ fn duration_label(millis: u64) -> String {
     format!("{} h {:02} min", secs / 3600, secs % 3600 / 60)
 }
 
-/// How long ago a server timestamp was, in words.
 fn ago(unix_ms: u64) -> String {
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -223,7 +213,6 @@ fn ago(unix_ms: u64) -> String {
     format!("{} h ago", secs / 3600)
 }
 
-/// A table reading, or a dimmed dash when it does not apply to the row.
 fn reading(value: Option<String>) -> AnyElement {
     let Some(value) = value else {
         return div()

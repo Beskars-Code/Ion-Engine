@@ -6,13 +6,9 @@ use crate::context::Context;
 use crate::error::{Result, check};
 use crate::ffi::driver::{self, attr};
 
-/// How the GPU reaches its memory. Drives the whole placement strategy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemoryKind {
-    /// Dedicated VRAM behind PCIe (RTX 5080). Capacity-bound: tier to host RAM.
     Discrete,
-    /// CPU and GPU share one coherent pool (DGX Spark / GB10). Bandwidth-bound:
-    /// keep everything resident, zero-copy.
     UnifiedCoherent,
 }
 
@@ -23,12 +19,10 @@ pub struct SmVersion {
 }
 
 impl SmVersion {
-    /// Blackwell (SM 10.x and 12.x) has FP4 tensor cores.
     pub fn has_fp4_tensor_cores(self) -> bool {
         self.major >= 10
     }
 
-    /// Ada (8.9) and newer have FP8 tensor cores.
     pub fn has_fp8_tensor_cores(self) -> bool {
         self >= SmVersion { major: 8, minor: 9 }
     }
@@ -40,7 +34,6 @@ impl fmt::Display for SmVersion {
     }
 }
 
-/// What the engine knows about one GPU after probing it at startup.
 #[derive(Clone, Debug)]
 pub struct DeviceProfile {
     pub ordinal: usize,
@@ -48,22 +41,19 @@ pub struct DeviceProfile {
     pub sm: SmVersion,
     pub sm_count: u32,
     pub vram_bytes: u64,
+    pub free_vram_bytes: Option<u64>,
     pub memory: MemoryKind,
     pub l2_cache_bytes: u64,
     pub max_shared_mem_per_block_bytes: u64,
     pub driver_version: u32,
-    /// Device-to-device copy bandwidth measured at probe time. This is the
-    /// practical roofline ceiling every benchmark is reported against.
     pub measured_bandwidth_gb_s: Option<f64>,
 }
 
 impl DeviceProfile {
-    /// Reads device attributes from the driver. Cheap; does not touch memory.
     pub fn probe(context: &Context, ordinal: usize) -> Result<Self> {
         let device = context.device();
         let attribute = |id: c_int, call: &'static str| -> Result<u32> {
             let mut value = 0;
-            // SAFETY: valid device handle and out-pointer.
             check(call, unsafe {
                 driver::cuDeviceGetAttribute(&mut value, id, device)
             })?;
@@ -73,7 +63,6 @@ impl DeviceProfile {
         let mut name_buf = [0 as c_char; 256];
         let mut vram_bytes = 0usize;
         let mut driver_version = 0;
-        // SAFETY: buffers are sized as passed; device handle is valid.
         unsafe {
             check(
                 "cuDeviceGetName",
@@ -88,12 +77,12 @@ impl DeviceProfile {
                 driver::cuDriverGetVersion(&mut driver_version),
             )?;
         }
-        // SAFETY: the driver NUL-terminates within the buffer.
         let name = unsafe { CStr::from_ptr(name_buf.as_ptr()) }
             .to_string_lossy()
             .into_owned();
 
         let integrated = attribute(attr::INTEGRATED, "cuDeviceGetAttribute(INTEGRATED)")?;
+        let free_vram_bytes = context.memory_info().ok().map(|(free, _)| free as u64);
         Ok(Self {
             ordinal,
             name,
@@ -109,6 +98,7 @@ impl DeviceProfile {
             },
             sm_count: attribute(attr::MULTIPROCESSOR_COUNT, "cuDeviceGetAttribute(SM_COUNT)")?,
             vram_bytes: vram_bytes as u64,
+            free_vram_bytes,
             memory: if integrated == 1 {
                 MemoryKind::UnifiedCoherent
             } else {
@@ -125,15 +115,12 @@ impl DeviceProfile {
         })
     }
 
-    /// Probes, then measures copy bandwidth with `bytes`-sized buffers.
     pub fn probe_with_bandwidth(context: &Context, ordinal: usize, bytes: usize) -> Result<Self> {
         let mut profile = Self::probe(context, ordinal)?;
         profile.measured_bandwidth_gb_s = Some(bandwidth::measure_copy_gb_s(bytes)?);
         Ok(profile)
     }
 
-    /// Upper bound on batch-1 decode speed if every token must stream
-    /// `bytes_per_token` from memory at the measured bandwidth.
     pub fn decode_ceiling_tokens_per_s(&self, bytes_per_token: u64) -> Option<f64> {
         self.measured_bandwidth_gb_s
             .map(|gb_s| gb_s * 1e9 / bytes_per_token as f64)

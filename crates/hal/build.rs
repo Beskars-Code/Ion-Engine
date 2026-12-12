@@ -1,10 +1,3 @@
-//! Links cuBLASLt when a CUDA toolkit is present.
-//!
-//! The CUDA Driver API needs no build step: on Windows it binds to `nvcuda.dll`
-//! with `raw-dylib`, and on Linux it links `libcuda`, which ships with the driver.
-//! cuBLASLt ships with the toolkit, so its bindings compile only when
-//! `cfg(ion_cublaslt)` is set here.
-
 use std::env;
 use std::path::PathBuf;
 
@@ -33,7 +26,6 @@ fn main() {
     };
 
     if !windows {
-        // `libcuda.so` link stub for machines where only `libcuda.so.1` is installed.
         for dir in &lib_dirs {
             let stubs = dir.join("stubs");
             if stubs.exists() {

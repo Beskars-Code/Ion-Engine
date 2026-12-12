@@ -1,5 +1,3 @@
-//! GPU token sampling kernel launcher.
-
 use std::ffi::c_void;
 
 use ion_hal::{DevicePtr, LaunchConfig, Stream};
@@ -19,10 +17,57 @@ pub struct SampleArgs {
     pub seed: u64,
 }
 
+#[derive(Clone, Copy)]
+pub struct LogitAdjustments {
+    pub bias: DevicePtr,
+    pub min_p: f32,
+    pub penalties: Option<HistoryPenalties>,
+}
+
+#[derive(Clone, Copy)]
+pub struct HistoryPenalties {
+    pub counts: DevicePtr,
+    pub repetition: f32,
+    pub presence: f32,
+    pub frequency: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AdjustedSampling {
+    seed: u64,
+    seed_ptr: u64,
+    depths: u64,
+    seed_stride: u64,
+    bias: u64,
+    log_min_p: f64,
+    history_counts: u64,
+    repetition: f32,
+    presence: f32,
+    frequency: f32,
+    padding: u32,
+}
+
 impl SampleArgs {
-    fn shortlist_tiles_for_rows(&self, rows: u32, scratch_bytes: usize) -> Option<u32> {
+    pub fn shortlist_row_bytes(vocab_size: u32, top_k: u32, raw_topk: bool) -> usize {
+        if raw_topk && vocab_size >= 8192 && (2..=64).contains(&top_k) {
+            let tiles = vocab_size.div_ceil(1024);
+            let first = tiles * top_k;
+            let second = first.div_ceil(1024) * top_k;
+            (first + second).next_multiple_of(2) as usize * 8
+        } else {
+            vocab_size.next_multiple_of(2) as usize * 4
+        }
+    }
+
+    fn shortlist_tiles_for_rows(
+        &self,
+        rows: u32,
+        scratch_bytes: usize,
+        raw_topk: bool,
+    ) -> Option<u32> {
         let tiles = self.shortlist_tiles()?;
-        let row_bytes = self.vocab_size.next_multiple_of(2) as usize * 4;
+        let row_bytes = Self::shortlist_row_bytes(self.vocab_size, self.top_k, raw_topk);
         ((2..=65535).contains(&rows) && rows as usize <= scratch_bytes / row_bytes).then_some(tiles)
     }
 
@@ -39,14 +84,11 @@ impl SampleArgs {
         }
         let tiles = self.vocab_size.div_ceil(1024);
         let keys = tiles * k;
-        // The two disjoint key arrays share the dense fallback's FP32 scratch.
         let words = 4 + 2 * (keys + keys.div_ceil(1024) * k);
         (words <= self.vocab_size).then_some(tiles)
     }
 }
 
-/// Exact conditional draft distribution used to sample the proposed token.
-/// Zero-mass entries are padding. CUDA receives this record by value.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct SparseProposal {
@@ -61,6 +103,10 @@ const _: () = assert!(size_of::<[SparseProposal; MAX_SPARSE_PROPOSALS]>() == 924
 enum ShortlistDrafts<'a> {
     None,
     TreeDepths(DevicePtr),
+    TreeDepthsDynSeed {
+        depths: DevicePtr,
+        seed_ptr: DevicePtr,
+    },
     One(&'a SparseProposal),
     Batch(&'a [SparseProposal; MAX_SPARSE_PROPOSALS]),
 }
@@ -77,11 +123,6 @@ pub struct LmHeadArgmaxArgs {
 }
 
 impl KernelOps {
-    /// Projects a block of verification hidden states with the greedy BF16 head's arithmetic.
-    ///
-    /// # Safety
-    /// Pointers must be 16-byte aligned and span the respective BF16 matrices on `stream`.
-    /// The hidden dimension must be divisible by eight.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn lm_head_verify(
         &self,
@@ -113,11 +154,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Reduces all rows of a BF16 vocabulary projection in two kernel launches.
-    ///
-    /// # Safety
-    /// The two partial buffers must each hold rows * tiles elements and output must
-    /// hold rows token IDs. All buffers must remain live on the supplied stream.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn logits_argmax_rows(
         &self,
@@ -164,17 +200,208 @@ impl KernelOps {
         Ok(())
     }
 
-    /// # Safety
-    /// All device pointers in `args` must remain live and properly sized until `stream` finishes.
     pub unsafe fn sample_logits(&self, stream: &Stream, args: SampleArgs) -> Result<()> {
         unsafe { self.sample_row(stream, args, None) }
     }
 
-    /// Returns false without enqueuing work if the rows do not fit the shortlist path.
-    ///
-    /// # Safety
-    /// Supply contiguous BF16 logits and u32 output IDs for all rows. The
-    /// nonoverlapping workspace must span `scratch_bytes` and stay live on `stream`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn sample_adjusted_logits(
+        &self,
+        stream: &Stream,
+        args: SampleArgs,
+        adjustments: LogitAdjustments,
+        rows: u32,
+        scratch_bytes: usize,
+        seed_stride: u64,
+        tree: Option<(DevicePtr, DevicePtr)>,
+    ) -> Result<()> {
+        let (depths, seed_ptr) = tree.unwrap_or((DevicePtr(0), DevicePtr(0)));
+        let penalties = adjustments.penalties.unwrap_or(HistoryPenalties {
+            counts: DevicePtr(0),
+            repetition: 1.0,
+            presence: 0.0,
+            frequency: 0.0,
+        });
+        let options = AdjustedSampling {
+            seed: args.seed,
+            seed_ptr: seed_ptr.0,
+            depths: depths.0,
+            seed_stride,
+            bias: adjustments.bias.0,
+            log_min_p: f64::from(adjustments.min_p).ln(),
+            history_counts: penalties.counts.0,
+            repetition: penalties.repetition,
+            presence: penalties.presence,
+            frequency: penalties.frequency,
+            padding: 0,
+        };
+        let vocab = args.vocab_size;
+        let tiles = vocab.div_ceil(1024);
+        let greedy = args.temperature <= 0.0 || args.top_k == 1;
+        let nucleus = args.top_p > 0.0 && args.top_p < 1.0;
+        let untruncated = (args.top_k == 0 || args.top_k >= vocab) && !nucleus;
+        if (greedy || untruncated) && tiles as usize * rows as usize * 16 <= scratch_bytes {
+            let draw = |temperature: f32, peak_ids: u64| -> Result<()> {
+                let config = |blocks| LaunchConfig {
+                    grid: [blocks, rows, 1],
+                    block: [128, 1, 1],
+                    shared_mem_bytes: 0,
+                };
+                unsafe {
+                    self.sample.function(c"ion_sample_adjusted_tiles")?.launch(
+                        stream,
+                        config(tiles),
+                        &mut [
+                            (&raw const args.logits.0).cast_mut().cast(),
+                            (&raw const args.scratch_probs.0).cast_mut().cast(),
+                            (&raw const vocab).cast_mut().cast(),
+                            (&raw const temperature).cast_mut().cast(),
+                            (&raw const options).cast_mut().cast(),
+                            (&raw const peak_ids).cast_mut().cast(),
+                        ],
+                    )?;
+                    self.sample.function(c"ion_sample_gumbel_finish")?.launch(
+                        stream,
+                        config(1),
+                        &mut [
+                            (&raw const args.scratch_probs.0).cast_mut().cast(),
+                            (&raw const args.out_token.0).cast_mut().cast(),
+                            (&raw const tiles).cast_mut().cast(),
+                            (&raw const temperature).cast_mut().cast(),
+                        ],
+                    )?;
+                }
+                Ok(())
+            };
+            if greedy {
+                return draw(0.0, 0);
+            }
+            let peak_ids = if adjustments.min_p > 0.0 {
+                draw(0.0, 0)?;
+                args.out_token.0
+            } else {
+                0
+            };
+            return draw(args.temperature, peak_ids);
+        }
+
+        let shortlist = args.shortlist_tiles().filter(|&tiles| {
+            let len = tiles * args.top_k;
+            let row_keys = (len + len.div_ceil(1024) * args.top_k).next_multiple_of(2);
+            rows as usize * row_keys as usize * 8 <= scratch_bytes
+        });
+        if let Some(tiles) = shortlist {
+            return unsafe { self.sample_adjusted_shortlist(stream, args, options, rows, tiles) };
+        }
+        let row_bytes = vocab as usize * size_of::<f32>();
+        let chunk = (scratch_bytes / row_bytes).min(rows as usize);
+        assert!(chunk > 0);
+        for first in (0..rows as usize).step_by(chunk) {
+            let count = (rows as usize - first).min(chunk) as u32;
+            let logits = args.logits.offset(first * vocab as usize * 2);
+            let out = args.out_token.offset(first * 4);
+            let mut chunk_options = options;
+            if depths.0 == 0 {
+                chunk_options.seed = options
+                    .seed
+                    .wrapping_add((first as u64).wrapping_mul(seed_stride));
+            } else {
+                chunk_options.depths = depths.offset(first * 4).0;
+            }
+            unsafe {
+                self.sample.function(c"ion_sample_adjusted_dense")?.launch(
+                    stream,
+                    LaunchConfig {
+                        grid: [1, count, 1],
+                        block: [256, 1, 1],
+                        shared_mem_bytes: 0,
+                    },
+                    &mut [
+                        (&raw const logits.0).cast_mut().cast(),
+                        (&raw const args.scratch_probs.0).cast_mut().cast(),
+                        (&raw const out.0).cast_mut().cast(),
+                        (&raw const vocab).cast_mut().cast(),
+                        (&raw const args.temperature).cast_mut().cast(),
+                        (&raw const args.top_k).cast_mut().cast(),
+                        (&raw const args.top_p).cast_mut().cast(),
+                        (&raw const chunk_options).cast_mut().cast(),
+                    ],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    unsafe fn sample_adjusted_shortlist(
+        &self,
+        stream: &Stream,
+        args: SampleArgs,
+        options: AdjustedSampling,
+        rows: u32,
+        tiles: u32,
+    ) -> Result<()> {
+        let k = args.top_k;
+        let mut len = tiles * k;
+        let row_keys = (len + len.div_ceil(1024) * k).next_multiple_of(2);
+        let mut first = args.scratch_probs.0;
+        let mut second = first + u64::from(len) * 8;
+        let cfg = |blocks, threads| LaunchConfig {
+            grid: [blocks, rows, 1],
+            block: [threads, 1, 1],
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            self.sample
+                .function(c"ion_sample_adjusted_topk_tiles")?
+                .launch(
+                    stream,
+                    cfg(tiles, 128),
+                    &mut [
+                        (&raw const args.logits.0).cast_mut().cast(),
+                        (&raw const first).cast_mut().cast(),
+                        (&raw const args.vocab_size).cast_mut().cast(),
+                        (&raw const k).cast_mut().cast(),
+                        (&raw const row_keys).cast_mut().cast(),
+                        (&raw const options).cast_mut().cast(),
+                    ],
+                )?;
+            while len > k {
+                let blocks = len.div_ceil(1024);
+                self.sample
+                    .function(c"ion_sample_raw_topk_merge_rows")?
+                    .launch(
+                        stream,
+                        cfg(blocks, 128),
+                        &mut [
+                            (&raw const first).cast_mut().cast(),
+                            (&raw const second).cast_mut().cast(),
+                            (&raw const len).cast_mut().cast(),
+                            (&raw const k).cast_mut().cast(),
+                            (&raw const row_keys).cast_mut().cast(),
+                        ],
+                    )?;
+                std::mem::swap(&mut first, &mut second);
+                len = blocks * k;
+            }
+            self.sample
+                .function(c"ion_sample_adjusted_topk_finish")?
+                .launch(
+                    stream,
+                    cfg(1, 64),
+                    &mut [
+                        (&raw const first).cast_mut().cast(),
+                        (&raw const args.out_token.0).cast_mut().cast(),
+                        (&raw const args.temperature).cast_mut().cast(),
+                        (&raw const k).cast_mut().cast(),
+                        (&raw const args.top_p).cast_mut().cast(),
+                        (&raw const row_keys).cast_mut().cast(),
+                        (&raw const options).cast_mut().cast(),
+                    ],
+                )?;
+        }
+        Ok(())
+    }
+
     pub unsafe fn try_sample_logits_rows(
         &self,
         stream: &Stream,
@@ -183,7 +410,7 @@ impl KernelOps {
         scratch_bytes: usize,
         seed_stride: u64,
     ) -> Result<bool> {
-        let Some(tiles) = args.shortlist_tiles_for_rows(rows, scratch_bytes) else {
+        let Some(tiles) = args.shortlist_tiles_for_rows(rows, scratch_bytes, true) else {
             return Ok(false);
         };
         unsafe {
@@ -199,11 +426,6 @@ impl KernelOps {
         Ok(true)
     }
 
-    /// Samples `rows` speculative tree nodes using per-node depth RNG draws (`seed + depth * stride`),
-    /// matching standard autoregressive sampling bit-for-bit along any accepted path.
-    ///
-    /// # Safety
-    /// Same buffer contracts as `try_sample_logits_rows`; `node_depths` holds `rows` u32 depths.
     pub unsafe fn try_sample_logits_tree(
         &self,
         stream: &Stream,
@@ -213,7 +435,7 @@ impl KernelOps {
         seed_stride: u64,
         node_depths: DevicePtr,
     ) -> Result<bool> {
-        let Some(tiles) = args.shortlist_tiles_for_rows(rows, scratch_bytes) else {
+        let Some(tiles) = args.shortlist_tiles_for_rows(rows, scratch_bytes, true) else {
             return Ok(false);
         };
         unsafe {
@@ -229,13 +451,113 @@ impl KernelOps {
         Ok(true)
     }
 
-    /// Verify one through seven sparse proposals and sample their bonus row.
-    /// Returns false before launching if the batch cannot use the tiled shortlist.
-    ///
-    /// # Safety
-    /// The contiguous logits, output and scratch follow `try_sample_logits_rows`
-    /// for `drafts.len() + 1` rows. Draft records are copied by the CUDA driver
-    /// at launch and need no device allocation.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn sample_logits_tree_dynseed(
+        &self,
+        stream: &Stream,
+        args: SampleArgs,
+        rows: u32,
+        scratch_bytes: usize,
+        seed_stride: u64,
+        depths: DevicePtr,
+        seed_ptr: DevicePtr,
+    ) -> Result<()> {
+        let vocab = args.vocab_size;
+        let tiles = vocab.div_ceil(1024);
+        let tile_bytes = tiles as usize * rows as usize * 16;
+        if (args.top_k == 0 || args.top_k >= vocab)
+            && !(args.top_p > 0.0 && args.top_p < 1.0)
+            && args.temperature.is_finite()
+            && args.temperature > 0.0
+            && tile_bytes <= scratch_bytes
+        {
+            let config = |blocks| LaunchConfig {
+                grid: [blocks, rows, 1],
+                block: [128, 1, 1],
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                self.sample.function(c"ion_sample_gumbel_tiles")?.launch(
+                    stream,
+                    config(tiles),
+                    &mut [
+                        (&raw const args.logits.0).cast_mut().cast(),
+                        (&raw const args.scratch_probs.0).cast_mut().cast(),
+                        (&raw const vocab).cast_mut().cast(),
+                        (&raw const args.temperature).cast_mut().cast(),
+                        (&raw const depths.0).cast_mut().cast(),
+                        (&raw const seed_ptr.0).cast_mut().cast(),
+                        (&raw const seed_stride).cast_mut().cast(),
+                    ],
+                )?;
+                self.sample.function(c"ion_sample_gumbel_finish")?.launch(
+                    stream,
+                    config(1),
+                    &mut [
+                        (&raw const args.scratch_probs.0).cast_mut().cast(),
+                        (&raw const args.out_token.0).cast_mut().cast(),
+                        (&raw const tiles).cast_mut().cast(),
+                        (&raw const args.temperature).cast_mut().cast(),
+                    ],
+                )?;
+            }
+            return Ok(());
+        }
+
+        let shortlist_bytes = SampleArgs::shortlist_row_bytes(vocab, args.top_k, true);
+        let shortlist = args
+            .shortlist_tiles()
+            .filter(|_| shortlist_bytes <= scratch_bytes);
+        let row_bytes = shortlist.map_or(vocab as usize * size_of::<f32>(), |_| shortlist_bytes);
+        let chunk = (scratch_bytes / row_bytes).min(rows as usize);
+        assert!(chunk > 0);
+        for first in (0..rows as usize).step_by(chunk) {
+            let count = (rows as usize - first).min(chunk) as u32;
+            let args = SampleArgs {
+                logits: args.logits.offset(first * vocab as usize * 2),
+                out_token: args.out_token.offset(first * 4),
+                ..args
+            };
+            let depths = depths.offset(first * 4);
+            if let Some(tiles) = shortlist {
+                unsafe {
+                    self.sample_shortlist(
+                        stream,
+                        args,
+                        tiles,
+                        ShortlistDrafts::TreeDepthsDynSeed { depths, seed_ptr },
+                        count,
+                        seed_stride,
+                    )?
+                };
+                continue;
+            }
+            unsafe {
+                self.sample.function(c"ion_sample_dense_tree")?.launch(
+                    stream,
+                    LaunchConfig {
+                        grid: [1, count, 1],
+                        block: [256, 1, 1],
+                        shared_mem_bytes: 0,
+                    },
+                    &mut [
+                        (&raw const args.logits.0).cast_mut().cast(),
+                        (&raw const args.scratch_probs.0).cast_mut().cast(),
+                        (&raw const args.out_token.0).cast_mut().cast(),
+                        (&raw const vocab).cast_mut().cast(),
+                        (&raw const args.temperature).cast_mut().cast(),
+                        (&raw const args.top_k).cast_mut().cast(),
+                        (&raw const args.top_p).cast_mut().cast(),
+                        (&raw const depths.0).cast_mut().cast(),
+                        (&raw const seed_ptr.0).cast_mut().cast(),
+                        (&raw const seed_stride).cast_mut().cast(),
+                    ],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     pub unsafe fn try_verify_sparse_logits_rows(
         &self,
         stream: &Stream,
@@ -248,7 +570,7 @@ impl KernelOps {
             return Ok(false);
         }
         let rows = drafts.len() as u32 + 1;
-        let Some(tiles) = args.shortlist_tiles_for_rows(rows, scratch_bytes) else {
+        let Some(tiles) = args.shortlist_tiles_for_rows(rows, scratch_bytes, false) else {
             return Ok(false);
         };
         let mut records = [drafts[0]; MAX_SPARSE_PROPOSALS];
@@ -266,10 +588,6 @@ impl KernelOps {
         Ok(true)
     }
 
-    /// Accept the draft token or sample the target-minus-draft residual on rejection.
-    ///
-    /// # Safety
-    /// The pointer requirements are identical to `sample_logits`.
     pub unsafe fn verify_sparse_logits(
         &self,
         stream: &Stream,
@@ -356,11 +674,129 @@ impl KernelOps {
             block: [threads, 1, 1],
             shared_mem_bytes: 0,
         };
+        let use_raw_topk = vocab_size >= 8192
+            && !matches!(drafts, ShortlistDrafts::One(_) | ShortlistDrafts::Batch(_));
+        if use_raw_topk {
+            let mut len = tiles * top_k;
+            let row_keys = (len + len.div_ceil(1024) * top_k).next_multiple_of(2);
+            let mut first = scratch_probs.0;
+            let mut second = first + u64::from(len) * 8;
+            unsafe {
+                self.sample.function(c"ion_sample_raw_topk_tiles")?.launch(
+                    stream,
+                    cfg(tiles, 128),
+                    &mut [
+                        (&raw const logits.0).cast_mut().cast(),
+                        (&raw const first).cast_mut().cast(),
+                        (&raw const vocab_size).cast_mut().cast(),
+                        (&raw const top_k).cast_mut().cast(),
+                        (&raw const row_keys).cast_mut().cast(),
+                    ],
+                )?;
+                while len > top_k {
+                    let blocks = len.div_ceil(1024);
+                    self.sample
+                        .function(c"ion_sample_raw_topk_merge_rows")?
+                        .launch(
+                            stream,
+                            cfg(blocks, 128),
+                            &mut [
+                                (&raw const first).cast_mut().cast(),
+                                (&raw const second).cast_mut().cast(),
+                                (&raw const len).cast_mut().cast(),
+                                (&raw const top_k).cast_mut().cast(),
+                                (&raw const row_keys).cast_mut().cast(),
+                            ],
+                        )?;
+                    std::mem::swap(&mut first, &mut second);
+                    len = blocks * top_k;
+                }
+                match drafts {
+                    ShortlistDrafts::None if rows == 1 => {
+                        self.sample
+                            .function(c"ion_sample_raw_topk_finish")?
+                            .launch(
+                                stream,
+                                cfg(1, 64),
+                                &mut [
+                                    (&raw const first).cast_mut().cast(),
+                                    (&raw const out_token.0).cast_mut().cast(),
+                                    (&raw const temperature).cast_mut().cast(),
+                                    (&raw const top_k).cast_mut().cast(),
+                                    (&raw const top_p).cast_mut().cast(),
+                                    (&raw const seed).cast_mut().cast(),
+                                ],
+                            )?;
+                    }
+                    ShortlistDrafts::None => {
+                        self.sample
+                            .function(c"ion_sample_raw_topk_finish_rows")?
+                            .launch(
+                                stream,
+                                cfg(1, 64),
+                                &mut [
+                                    (&raw const first).cast_mut().cast(),
+                                    (&raw const out_token.0).cast_mut().cast(),
+                                    (&raw const temperature).cast_mut().cast(),
+                                    (&raw const top_k).cast_mut().cast(),
+                                    (&raw const top_p).cast_mut().cast(),
+                                    (&raw const seed).cast_mut().cast(),
+                                    (&raw const seed_stride).cast_mut().cast(),
+                                    (&raw const row_keys).cast_mut().cast(),
+                                ],
+                            )?;
+                    }
+                    ShortlistDrafts::TreeDepths(depths) => {
+                        let mut depths_ptr = depths.0;
+                        self.sample
+                            .function(c"ion_sample_raw_topk_finish_tree")?
+                            .launch(
+                                stream,
+                                cfg(1, 64),
+                                &mut [
+                                    (&raw const first).cast_mut().cast(),
+                                    (&raw const out_token.0).cast_mut().cast(),
+                                    (&raw const temperature).cast_mut().cast(),
+                                    (&raw const top_k).cast_mut().cast(),
+                                    (&raw const top_p).cast_mut().cast(),
+                                    (&raw const seed).cast_mut().cast(),
+                                    (&raw const seed_stride).cast_mut().cast(),
+                                    (&raw mut depths_ptr).cast::<c_void>(),
+                                    (&raw const row_keys).cast_mut().cast(),
+                                ],
+                            )?;
+                    }
+                    ShortlistDrafts::TreeDepthsDynSeed { depths, seed_ptr } => {
+                        let mut depths_ptr = depths.0;
+                        let mut dyn_seed = seed_ptr.0;
+                        self.sample
+                            .function(c"ion_sample_raw_topk_finish_tree_dynseed")?
+                            .launch(
+                                stream,
+                                cfg(1, 64),
+                                &mut [
+                                    (&raw const first).cast_mut().cast(),
+                                    (&raw const out_token.0).cast_mut().cast(),
+                                    (&raw const temperature).cast_mut().cast(),
+                                    (&raw const top_k).cast_mut().cast(),
+                                    (&raw const top_p).cast_mut().cast(),
+                                    (&raw mut dyn_seed).cast::<c_void>(),
+                                    (&raw const seed_stride).cast_mut().cast(),
+                                    (&raw mut depths_ptr).cast::<c_void>(),
+                                    (&raw const row_keys).cast_mut().cast(),
+                                ],
+                            )?;
+                    }
+                    ShortlistDrafts::One(_) | ShortlistDrafts::Batch(_) => {
+                        unreachable!("sparse proposal verification uses full-vocab normalizer")
+                    }
+                }
+            }
+            return Ok(());
+        }
         let mut len = tiles * top_k;
         let mut first = scratch_probs.offset(16).0;
         let mut second = first + u64::from(len) * 8;
-        // SAFETY: argument addresses live through each driver call. The caller
-        // checked both shortlist capacities, and all launches share one stream.
         unsafe {
             if vocab_size >= 8192 {
                 self.sample.function(c"ion_sample_norm_max_split")?.launch(
@@ -433,7 +869,12 @@ impl KernelOps {
                 len = blocks * top_k;
             }
             let mut depths_ptr = match drafts {
-                ShortlistDrafts::TreeDepths(ptr) => ptr.0,
+                ShortlistDrafts::TreeDepths(ptr)
+                | ShortlistDrafts::TreeDepthsDynSeed { depths: ptr, .. } => ptr.0,
+                _ => 0u64,
+            };
+            let mut dyn_seed_ptr = match drafts {
+                ShortlistDrafts::TreeDepthsDynSeed { seed_ptr, .. } => seed_ptr.0,
                 _ => 0u64,
             };
             let mut finish = [
@@ -456,6 +897,11 @@ impl KernelOps {
                     finish[10] = (&raw mut depths_ptr).cast::<c_void>();
                     (c"ion_sample_topk_finish_tree", 11)
                 }
+                ShortlistDrafts::TreeDepthsDynSeed { .. } => {
+                    finish[7] = (&raw mut dyn_seed_ptr).cast::<c_void>();
+                    finish[10] = (&raw mut depths_ptr).cast::<c_void>();
+                    (c"ion_sample_topk_finish_tree_dynseed", 11)
+                }
                 ShortlistDrafts::One(q) => {
                     finish[9] = std::ptr::from_ref(q).cast_mut().cast();
                     (c"ion_verify_sparse_topk", 10)
@@ -472,11 +918,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Fused LM-head GEMV + two-stage block argmax (M2): computes greedy next token
-    /// without round-tripping `[vocab_size]` logits through DRAM.
-    ///
-    /// # Safety
-    /// All device pointers in `args` must remain live and properly sized until `stream` finishes.
     pub unsafe fn lm_head_argmax(&self, stream: &Stream, args: LmHeadArgmaxArgs) -> Result<()> {
         let s1 = self.gemv.function(c"ion_lm_head_argmax_stage1")?;
         let s2 = self.gemv.function(c"ion_lm_head_argmax_stage2")?;
@@ -522,11 +963,6 @@ impl KernelOps {
         Ok(())
     }
 
-    /// Gathers per-node target logits and parent->child draft logits (`[f32; 32]`) for
-    /// opt-in ratio-to-mode typical acceptance on speculative trees (`n <= 16`).
-    ///
-    /// # Safety
-    /// All device pointers must remain live on `stream`; `out_logits` must hold at least 32 floats.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn tree_edge_logits(
         &self,

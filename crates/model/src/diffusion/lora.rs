@@ -1,13 +1,9 @@
-//! LoRA adapter metadata and tensor indexing for runtime low-rank deltas
-//! (including 4-step Turbo LoRAs on quantized FP8/NVFP4 DiT weights).
-
 use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::error::{ModelError, Result};
 use crate::hf::{Dtype, SafetensorsFile, TensorInfo};
 
-/// One low-rank adapter pair `delta = (alpha / rank) * (lora_B @ lora_A)`.
 #[derive(Clone, Debug)]
 pub struct LoraLayer {
     pub target_prefix: String,
@@ -20,16 +16,12 @@ pub struct LoraLayer {
     pub dtype: Dtype,
 }
 
-/// Strategy for translating Diffusers/ComfyUI LoRA keys to a model's weight keys
-/// (for example split `gate_layer`/`proj` targeting fused `gate_up`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoraTargetMapping {
     Identity,
-    /// Strips leading `transformer.` / `diffusion_model.` prefixes.
     StripModelPrefix,
 }
 
-/// Memory-mapped LoRA safetensors file with indexed target layers.
 pub struct LoraAdapter {
     file: SafetensorsFile,
     layers: BTreeMap<String, LoraLayer>,
@@ -154,10 +146,26 @@ fn read_alpha(file: &SafetensorsFile, base: &str) -> Option<f32> {
     let key = format!("{base}.alpha");
     let info = file.tensors().get(&key)?;
     let bytes = file.data(info);
-    if info.dtype == Dtype::F32 && bytes.len() == 4 {
-        return Some(f32::from_le_bytes(bytes.try_into().ok()?));
+    match info.dtype {
+        Dtype::F32 => Some(f32::from_le_bytes(bytes.try_into().ok()?)),
+        Dtype::Bf16 => {
+            let bits = u16::from_le_bytes(bytes.try_into().ok()?);
+            Some(f32::from_bits(u32::from(bits) << 16))
+        }
+        Dtype::F16 => {
+            let bits = u32::from(u16::from_le_bytes(bytes.try_into().ok()?));
+            let sign = (bits & 0x8000) << 16;
+            let exponent = (bits >> 10) & 0x1f;
+            let fraction = bits & 0x03ff;
+            let magnitude = match exponent {
+                0 => (fraction as f32 * (1.0 / 16_777_216.0)).to_bits(),
+                31 => 0x7f80_0000 | (fraction << 13),
+                _ => ((exponent + 112) << 23) | (fraction << 13),
+            };
+            Some(f32::from_bits(sign | magnitude))
+        }
+        _ => None,
     }
-    None
 }
 
 fn normalize_target(base: &str, mapping: LoraTargetMapping) -> String {

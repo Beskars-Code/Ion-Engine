@@ -1,8 +1,3 @@
-//! Live telemetry service: polls `GET /v1/telemetry` once a second and keeps chart history.
-//!
-//! Views hold the [`TelemetryStore`] entity, observe it, and read the latest
-//! snapshot and metric windows. Nothing here loads, unloads or runs a model.
-
 mod history;
 mod snapshot;
 
@@ -20,14 +15,12 @@ pub use snapshot::{
 
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const BYTES_PER_GIB: f32 = 1024.0 * 1024.0 * 1024.0;
-/// A denoising rate needs this much of a run before it means anything.
 const MIN_STEP_RATE_SECS: f32 = 0.5;
 
 pub fn gib(bytes: u64) -> f32 {
     bytes as f32 / BYTES_PER_GIB
 }
 
-/// `part` as a fraction of `whole`, or zero when there is no whole.
 pub fn share(part: u64, whole: u64) -> f32 {
     if whole == 0 {
         return 0.0;
@@ -35,7 +28,6 @@ pub fn share(part: u64, whole: u64) -> f32 {
     part as f32 / whole as f32
 }
 
-/// Whether the last poll reached a server that reports telemetry.
 pub enum Link {
     Connecting,
     Live,
@@ -50,7 +42,6 @@ pub struct TelemetryStore {
 }
 
 impl TelemetryStore {
-    /// Starts polling `client` for as long as the entity lives.
     pub fn new(client: StudioClient, cx: &mut Context<Self>) -> Self {
         cx.spawn(async move |this, cx| {
             loop {
@@ -78,7 +69,6 @@ impl TelemetryStore {
         }
     }
 
-    /// The latest snapshot, or `None` while the server is unreachable.
     pub fn snapshot(&self) -> Option<&TelemetrySnapshot> {
         self.snapshot.as_ref()
     }
@@ -87,7 +77,6 @@ impl TelemetryStore {
         &self.link
     }
 
-    /// The most recent reading, or `None` while the server is unreachable.
     pub fn latest(&self, metric: Metric) -> Option<f32> {
         self.snapshot.as_ref()?;
         self.history.latest(metric)
@@ -150,7 +139,6 @@ struct Rates {
     step: Option<f32>,
 }
 
-/// Each sampling stage starts its own step counter within a job.
 struct DenoiseRun {
     job_id: String,
     stage: String,
@@ -158,7 +146,6 @@ struct DenoiseRun {
     first_step: u32,
 }
 
-/// Turns the server's ever-growing counters into per-second rates.
 #[derive(Default)]
 struct RateTracker {
     previous: Option<(Instant, LiveCounters)>,
@@ -176,7 +163,6 @@ impl RateTracker {
         }
     }
 
-    /// Average steps per second since the first poll of the current sampling stage.
     fn step_rate(&mut self, snapshot: &TelemetrySnapshot, at: Instant) -> f32 {
         let denoising = snapshot
             .engine
@@ -206,7 +192,6 @@ impl RateTracker {
     }
 }
 
-/// Tokens decoded per second, or `None` when the counter restarted.
 fn decode_rate(before: LiveCounters, after: LiveCounters, elapsed: Duration) -> Option<f32> {
     let secs = elapsed.as_secs_f32();
     if secs <= 0.0 {

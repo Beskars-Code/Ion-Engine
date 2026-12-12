@@ -49,16 +49,13 @@ pub(crate) fn check_cublas(call: &'static str, code: i32) -> Result<()> {
     Err(HalError::CublasLt { call, code })
 }
 
-/// Turns a driver status code into a [`HalError::Driver`] naming the call.
 pub(crate) fn check(call: &'static str, code: CUresult) -> Result<()> {
     if code == driver::CUDA_SUCCESS {
         return Ok(());
     }
     let mut name = std::ptr::null();
-    // SAFETY: cuGetErrorName writes a pointer to a static string or leaves it null.
     let known = unsafe { driver::cuGetErrorName(code, &mut name) } == driver::CUDA_SUCCESS;
     let name = if known && !name.is_null() {
-        // SAFETY: the driver returned a valid NUL-terminated static string.
         unsafe { CStr::from_ptr(name) }
             .to_string_lossy()
             .into_owned()

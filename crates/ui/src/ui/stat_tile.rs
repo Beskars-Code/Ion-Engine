@@ -1,5 +1,3 @@
-//! A headline number with its trend and, when it has a limit, a meter.
-
 use gpui::{AnyElement, FontWeight, IntoElement, ParentElement, Styled, div, px};
 
 use super::ellipsis::ellipsized;
@@ -12,12 +10,9 @@ const METER_HEIGHT: f32 = 4.0;
 
 pub struct StatTile {
     pub label: &'static str,
-    /// `None` when the reading is unavailable.
     pub value: Option<String>,
     pub unit: &'static str,
-    /// A supporting fact, such as the limit the value counts against.
     pub detail: Option<String>,
-    /// The value as a share of its limit, graded.
     pub level: Option<(f32, Severity)>,
     pub trend: Option<AnyElement>,
 }
@@ -57,7 +52,6 @@ pub fn stat_tile(tile: StatTile) -> impl IntoElement {
                 .child(tile.unit),
         );
 
-    // Tiles without a limit keep the meter's row, so every tile's detail sits on one line.
     let level = match tile.level {
         Some((fraction, severity)) => meter(fraction, severity),
         None => div().h(px(METER_HEIGHT)),

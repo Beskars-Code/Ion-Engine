@@ -1,22 +1,16 @@
-//! Maps a probed GPU and a checkpoint to a concrete execution plan.
-//!
-//! Discrete GPUs are capacity-bound: dense weights and as many routed experts
-//! as fit go to VRAM, the rest of the experts to pinned host RAM, and the PLE
-//! table stays memory-mapped on the host. Unified-memory machines are
-//! bandwidth-bound: everything lives in the one coherent pool.
-
 use ion_hal::{DeviceProfile, MemoryKind};
 use ion_kernels::linear::{WeightFormat, backend_for};
 use ion_model::arch::RoutedLayerFormat;
 use ion_model::{ModelConfig, WeightClass, WeightInventory};
 
 use crate::error::{EngineError, Result};
-use crate::runtime::EXPERT_SLOT_ALIGNMENT;
 use crate::runtime::state::{KvResidency, StateMemoryLayout, config_supports_compressed_indexer};
+use crate::runtime::{EXPERT_SLOT_ALIGNMENT, planned_activation_scratch};
 
 const GIB: u64 = 1 << 30;
-/// Maximum speculative draft tokens per step (`MAX_VERIFY_TOKENS - 1`), shared
-/// across planning, rollback ring sizing, and drafting (F1 + F12).
+const DEFAULT_ACTIVATION_RESERVE: u64 = 3 * GIB / 2;
+const DFLASH_LINEAR_WORKSPACE_ALLOWANCE: u64 = 128 << 20;
+const DFLASH_VRAM_SAFETY_MARGIN: u64 = 512 << 20;
 pub const MAX_SPECULATION_DEPTH: u32 = 63;
 
 pub struct PlannerInput<'a> {
@@ -25,25 +19,17 @@ pub struct PlannerInput<'a> {
     pub weights: &'a WeightInventory,
     pub host_ram_bytes: u64,
     pub max_batch: u32,
-    /// Context length to reserve KV pages for, per sequence.
     pub context_tokens: u64,
-    /// Optional cap on usable VRAM (e.g. leaving headroom on Windows WDDM).
     pub vram_budget_bytes: Option<u64>,
-    /// Optional cap on routed experts placed in VRAM (the remainder offload to pinned host RAM).
     pub max_resident_experts: Option<u64>,
-    /// Optional explicit speculative draft depth (`Some(0)` forces standard decode;
-    /// `None` auto-enables MTP speculation on unified-memory machines when MTP weights exist).
     pub speculation_depth: Option<u32>,
-    /// Local directory or cached hub ID of the DFlash2 draft checkpoint.
     pub dflash_checkpoint: Option<&'a str>,
 }
 
-/// Where a class of weights is stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pool {
     Vram,
     PinnedHost,
-    /// Memory-mapped from the checkpoint file; rows are gathered on demand.
     HostMmap,
     Unified,
     NotLoaded,
@@ -56,7 +42,6 @@ pub struct Placement {
     pub bytes: u64,
 }
 
-/// How routed experts split between VRAM and host RAM.
 #[derive(Clone, Debug)]
 pub struct ExpertTiering {
     pub total_experts: u64,
@@ -77,7 +62,6 @@ impl KvPrecision {
         match self {
             Self::Bf16 => 2.0,
             Self::Fp8 => 1.0,
-            // 4-bit values plus one FP8 scale per 16.
             Self::Nvfp4 => 0.5625,
         }
     }
@@ -86,12 +70,8 @@ impl KvPrecision {
 #[derive(Clone, Debug)]
 pub struct ExecutionPlan {
     pub weight_format: WeightFormat,
-    /// Store selected NVFP4 target projections in the 16-row DFlash verification layout.
     pub(crate) tile_nvfp4: bool,
-    /// Quantize BF16 `[256, 8192]` / `[8192, 256]` HyperConnections weights to FP8 Block-128
-    /// at load time, halving HyperConn bandwidth (671 -> 335 MB/step) and freeing ~320 MiB VRAM.
     pub(crate) fp8_hyperconn: bool,
-    /// Exact VRAM bytes saved in `WeightClass::Dense` by `fp8_hyperconn`.
     pub(crate) fp8_hc_saved_bytes: u64,
     pub iq_decode_activations: Option<&'static str>,
     pub split_fp8_routed_layers: usize,
@@ -103,9 +83,7 @@ pub struct ExecutionPlan {
     pub kv_host_pinned_bytes: u64,
     pub compressed_indexer: bool,
     pub recurrent_state_bytes: u64,
-    /// Batch sizes with a captured CUDA Graph; other sizes pad up.
     pub graph_buckets: Vec<u32>,
-    /// Draft tokens per step; 0 runs standard decode.
     pub speculation_depth: u32,
     pub dflash_bytes: u64,
     pub dflash_pinned_bytes: u64,
@@ -142,20 +120,28 @@ impl ExecutionPlan {
 }
 
 pub struct HardwarePlanner {
-    /// VRAM held back for activations, cuBLASLt workspace, and the driver.
     pub activation_reserve_bytes: u64,
 }
 
 impl Default for HardwarePlanner {
     fn default() -> Self {
         Self {
-            activation_reserve_bytes: 3 * GIB / 2,
+            activation_reserve_bytes: DEFAULT_ACTIVATION_RESERVE,
         }
     }
 }
 
 impl HardwarePlanner {
     pub fn plan(&self, input: &PlannerInput) -> Result<ExecutionPlan> {
+        self.plan_with_precision(input, None, false)
+    }
+
+    pub fn plan_with_precision(
+        &self,
+        input: &PlannerInput,
+        kv_precision: Option<KvPrecision>,
+        bf16_hyperconn: bool,
+    ) -> Result<ExecutionPlan> {
         let device = input.device;
         let format = input.model.checkpoint_format;
         if !backend_for(format).supports(device) {
@@ -165,13 +151,15 @@ impl HardwarePlanner {
             });
         }
 
-        let kv_precision = if format == WeightFormat::Nvfp4 && device.sm.has_fp4_tensor_cores() {
-            KvPrecision::Nvfp4
-        } else if format == WeightFormat::Fp8Block128 && device.sm.has_fp8_tensor_cores() {
-            KvPrecision::Fp8
-        } else {
-            KvPrecision::Bf16
-        };
+        let kv_precision = kv_precision.unwrap_or(
+            if format == WeightFormat::Nvfp4 && device.sm.has_fp4_tensor_cores() {
+                KvPrecision::Nvfp4
+            } else if format == WeightFormat::Fp8Block128 && device.sm.has_fp8_tensor_cores() {
+                KvPrecision::Fp8
+            } else {
+                KvPrecision::Bf16
+            },
+        );
         let weights = input.weights;
         let routed = weights.bytes_of(WeightClass::RoutedExpert);
         let total_experts: u64 = input
@@ -211,12 +199,14 @@ impl HardwarePlanner {
             input.dflash_checkpoint.is_some(),
             compressed_indexer,
         );
-        let recurrent_state_bytes = state_mem.total_recurrent_bytes();
+        let unified_mem = device.memory == MemoryKind::UnifiedCoherent;
+        let recurrent_state_bytes = state_mem.vram_recurrent_bytes(unified_mem);
+        let host_snapshot_bytes = state_mem.host_snapshot_bytes(unified_mem);
         let (dflash_bytes, dflash_pinned_bytes) = if let Some(path) =
             input.dflash_checkpoint.filter(|_| speculation_depth > 0)
         {
             let context = input.context_tokens.min(input.model.max_context).max(1) as usize;
-            let slots = state_mem.max_batch + state_mem.snapshot_count;
+            let slots = state_mem.max_batch;
             let (device_bytes, pinned_bytes) = crate::runtime::dflash_memory(path, context, slots)?;
             let tap_tokens = state_mem.max_batch.max(512).min(context) as u64;
             let tap_bytes = tap_tokens * 5 * u64::from(input.model.hidden_size) * 2;
@@ -225,7 +215,8 @@ impl HardwarePlanner {
             (0, 0)
         };
 
-        let fp8_hyperconn = device.sm.has_fp8_tensor_cores()
+        let fp8_hyperconn = !bf16_hyperconn
+            && device.sm.has_fp8_tensor_cores()
             && format != WeightFormat::Bf16
             && weights.bf16_hyperconn_bytes > 0;
         let fp8_hc_tensors = weights.bf16_hyperconn_bytes / (256 * 8192 * 2);
@@ -237,7 +228,6 @@ impl HardwarePlanner {
         } else {
             0
         };
-        // `Fp8Blockwise` shares `DequantGemm` with `Nvfp4Gemv`, so no extra 32 MiB workspace is needed.
         let fp8_dequant_extra = if fp8_hyperconn
             && !matches!(format, WeightFormat::Fp8Block128 | WeightFormat::Nvfp4)
         {
@@ -263,7 +253,6 @@ impl HardwarePlanner {
             };
             placements.push(Placement { class, pool, bytes })
         };
-        // Vision/unused weights are never loaded; MTP loads only when speculation is active.
         if !load_mtp {
             place(WeightClass::Mtp, Pool::NotLoaded);
         }
@@ -283,8 +272,7 @@ impl HardwarePlanner {
                     && input.model.architecture == "Qwen4Moe"
                     && input.dflash_checkpoint.is_some()
                     && speculation_depth == 7
-                    && input.max_batch == 1
-                    && !input.model.dense_fp4_residual_m8,
+                    && input.max_batch == 1,
                 fp8_hyperconn,
                 fp8_hc_saved_bytes,
                 iq_decode_activations: input.model.iq_experts.as_ref().and_then(|layers| {
@@ -385,10 +373,19 @@ impl HardwarePlanner {
                 let avail_vram = input
                     .vram_budget_bytes
                     .map_or(device.vram_bytes, |cap| cap.min(device.vram_bytes));
-                let reserve = if input.vram_budget_bytes.is_some() {
-                    // Explicit budgets target tight consumer VRAM (e.g. RTX 5080 16 GiB):
-                    // runtime scratch + cuBLASLt + dequant buffer need ~350 MiB, so 640 MiB
-                    // preserves ~300 MiB safety margin while freeing ~896 MiB for extra experts.
+                let reserve = if input.vram_budget_bytes.is_none()
+                    && dflash_bytes > 0
+                    && self.activation_reserve_bytes == DEFAULT_ACTIVATION_RESERVE
+                {
+                    let context = input.context_tokens.min(input.model.max_context).max(1) as usize;
+                    planned_activation_scratch(
+                        input.model,
+                        state_mem.max_batch,
+                        context,
+                        kv_precision,
+                    ) + DFLASH_LINEAR_WORKSPACE_ALLOWANCE
+                        + DFLASH_VRAM_SAFETY_MARGIN
+                } else if input.vram_budget_bytes.is_some() {
                     self.activation_reserve_bytes
                         .min(640 << 20)
                         .min(avail_vram / 4)
@@ -396,13 +393,13 @@ impl HardwarePlanner {
                 } else {
                     self.activation_reserve_bytes
                 };
-                let fixed_base = dense_bytes_planned
+                let fixed_weights_and_state = dense_bytes_planned
                     + dense_residual_bytes
                     + weights.bytes_of(WeightClass::LmHead)
                     + if load_mtp { mtp_bytes } else { 0 }
                     + recurrent_state_bytes
-                    + dflash_bytes
-                    + reserve;
+                    + dflash_bytes;
+                let fixed_base = fixed_weights_and_state + reserve;
                 let (kv_all_vram, _) = state_mem.kv_bytes_for(KvResidency::Vram);
                 let (kv_idx_vram, kv_data_host) =
                     state_mem.kv_bytes_for(KvResidency::PinnedHostWithVramIndexer);
@@ -411,15 +408,24 @@ impl HardwarePlanner {
                     .unwrap_or(total_experts)
                     .min(total_experts);
                 let expert_fit_floor = fixed_base + kv_idx_vram + routed;
-                let pinned_residency = if input.vram_budget_bytes.is_some() && cap == total_experts
-                {
-                    state_mem.split_kv_residency(avail_vram.saturating_sub(expert_fit_floor))
+                let live_kv_ceiling = if input.vram_budget_bytes.is_some() {
+                    avail_vram.saturating_sub(reserve)
+                } else {
+                    let live_free = device
+                        .free_vram_bytes
+                        .map_or(avail_vram, |free| free.min(avail_vram));
+                    live_free.saturating_sub(reserve)
+                };
+                let pinned_residency = if cap == total_experts {
+                    let kv_extra = live_kv_ceiling
+                        .saturating_sub(fixed_weights_and_state + kv_idx_vram + routed);
+                    state_mem.hybrid_kv_residency(kv_extra)
                 } else {
                     KvResidency::PinnedHostWithVramIndexer
                 };
-                // Keep all indexer keys in VRAM. With an explicit budget, spend any
-                // space above the routed experts on whole QSA K/V layers.
-                let host_base = weights.bytes_of(WeightClass::Embedding) + dflash_pinned_bytes;
+                let host_base = weights.bytes_of(WeightClass::Embedding)
+                    + dflash_pinned_bytes
+                    + host_snapshot_bytes;
                 let offload_needed_host = state_mem.kv_bytes_for(pinned_residency).1
                     + host_base
                     + if expert_fit_floor > avail_vram {
@@ -427,7 +433,9 @@ impl HardwarePlanner {
                     } else {
                         0
                     };
-                let kv_residency = if fixed_base + kv_all_vram + routed <= avail_vram {
+                let all_vram_kv_fits = fixed_base + kv_all_vram + routed <= avail_vram
+                    && fixed_weights_and_state + kv_all_vram + routed <= live_kv_ceiling;
+                let kv_residency = if all_vram_kv_fits {
                     KvResidency::Vram
                 } else if kv_data_host > 0
                     && fixed_base + kv_idx_vram <= avail_vram
@@ -455,8 +463,6 @@ impl HardwarePlanner {
                         (count, count * per_expert, count * per_expert)
                     };
                 let offloaded_bytes = routed - resident_bytes;
-                // Tiered mode pins authoritative host backing copies of all routed experts
-                // so cold misses and evictions never re-read from disk (F12).
                 let pinned = if offloaded_bytes > 0 {
                     routed + weights.bytes_of(WeightClass::Embedding)
                 } else {
@@ -464,7 +470,7 @@ impl HardwarePlanner {
                 };
                 fits(
                     "offloaded experts and pinned KV in host RAM",
-                    pinned + kv_host_pinned_bytes + dflash_pinned_bytes,
+                    pinned + kv_host_pinned_bytes + dflash_pinned_bytes + host_snapshot_bytes,
                     input.host_ram_bytes,
                 )?;
                 placements.push(Placement {
@@ -520,7 +526,6 @@ fn plan_tiered_routed(
     }
 
     let (mut count, mut bytes, mut vram) = (0, 0, 0);
-    // Match the round-robin layer order used to size and warm VRAM slots.
     for expert in 0..layers.iter().map(|layer| layer.0).max().unwrap_or(0) {
         for &(experts, payload, slot) in &layers {
             if expert >= experts {
@@ -548,10 +553,11 @@ fn fits(what: &'static str, needed: u64, available: u64) -> Result<()> {
     Ok(())
 }
 
-/// Shared snapshot slot count policy used by both [`HardwarePlanner`] and
-/// [`crate::Qwen4Runtime`] so planned memory matches runtime allocation (F12).
-pub fn snapshot_slot_count(per_seq_state_bytes: u64) -> usize {
-    if per_seq_state_bytes <= (16 << 20) {
+pub fn snapshot_slot_count(per_seq_state_bytes: u64, dflash: bool) -> usize {
+    const DFLASH_SNAPSHOT_BUDGET: u64 = 1 << 30;
+    if dflash {
+        (DFLASH_SNAPSHOT_BUDGET / per_seq_state_bytes.max(1)).clamp(1, 16) as usize
+    } else if per_seq_state_bytes <= (16 << 20) {
         8
     } else if per_seq_state_bytes <= (128 << 20) {
         2
@@ -560,8 +566,6 @@ pub fn snapshot_slot_count(per_seq_state_bytes: u64) -> usize {
     }
 }
 
-/// Picks an updated speculative draft depth from measured mean accepted draft
-/// tokens per verification step (M5 adaptive policy for bandwidth-bound devices).
 pub fn recommended_speculation_depth(mean_accepted_per_step: f64, max_depth: u32) -> u32 {
     if max_depth == 0 || !mean_accepted_per_step.is_finite() {
         return 0;
@@ -573,7 +577,6 @@ pub fn recommended_speculation_depth(mean_accepted_per_step: f64, max_depth: u32
     }
 }
 
-/// Powers of two up to `max_batch`, plus `max_batch` itself.
 fn graph_buckets(max_batch: u32) -> Vec<u32> {
     let mut buckets: Vec<u32> = (0..)
         .map(|shift| 1u32 << shift)
