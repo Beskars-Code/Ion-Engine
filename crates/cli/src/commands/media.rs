@@ -1,4 +1,4 @@
-//! CLI commands driving image, video, and GPUI studio workflows against `ion serve`.
+//! CLI commands driving image, video, mesh, and GPUI studio workflows against `ion serve`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -7,6 +7,7 @@ use std::process::Command;
 use anyhow::{Context, anyhow, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use ion_engine::MeshSampling;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -44,6 +45,18 @@ pub struct VideoCliArgs {
     pub audio: Option<bool>,
     pub lora: Option<String>,
     pub lora_strength: f32,
+    pub out: PathBuf,
+}
+
+pub struct MeshCliArgs {
+    pub url: String,
+    pub model: Option<String>,
+    pub prompt: String,
+    pub images: Vec<PathBuf>,
+    pub seed: Option<u64>,
+    pub texture_size: Option<u32>,
+    pub faces: Option<u32>,
+    pub sampler: MeshSampling,
     pub out: PathBuf,
 }
 
@@ -158,6 +171,47 @@ pub fn run_video(args: VideoCliArgs) -> anyhow::Result<()> {
             done["height"].as_u64().unwrap_or(0),
             done["frames"].as_u64().unwrap_or(0),
             done["fps"].as_u64().unwrap_or(24),
+            done["seed"].as_u64().unwrap_or(0),
+            done["elapsed_ms"].as_u64().unwrap_or(0) as f64 / 1000.0
+        );
+        Ok(())
+    })
+}
+
+pub fn run_mesh(args: MeshCliArgs) -> anyhow::Result<()> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async move {
+        let mut input_b64 = Vec::with_capacity(args.images.len());
+        for path in &args.images {
+            input_b64.push(encode_file_b64(path)?);
+        }
+        let payload = json!({
+            "prompt": args.prompt,
+            "model": args.model,
+            "input_images": input_b64,
+            "seed": args.seed,
+            "texture_size": args.texture_size,
+            "target_faces": args.faces,
+            "sampler": args.sampler,
+            "async_job": true,
+        });
+        let accepted = post_json(&args.url, "/v1/meshes/generations", &payload).await?;
+        let job_id = accepted["job_id"]
+            .as_str()
+            .ok_or_else(|| anyhow!("missing job_id in server response: {accepted}"))?;
+        let done = stream_job_until_done(&args.url, job_id).await?;
+        let art_url = done["artifact_url"]
+            .as_str()
+            .ok_or_else(|| anyhow!("job finished without artifact_url: {done}"))?;
+        let bytes = get_bytes(&args.url, art_url).await?;
+        write_out(&args.out, &bytes)?;
+        println!(
+            "saved {} ({} vertices, {} faces, seed {}, {:.2}s)",
+            args.out.display(),
+            done["vertex_count"].as_u64().unwrap_or(0),
+            done["face_count"].as_u64().unwrap_or(0),
             done["seed"].as_u64().unwrap_or(0),
             done["elapsed_ms"].as_u64().unwrap_or(0) as f64 / 1000.0
         );

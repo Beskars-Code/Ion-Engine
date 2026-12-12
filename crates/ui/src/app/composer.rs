@@ -50,7 +50,9 @@ impl IonStudioApp {
             )
             .children(self.show_settings.then(|| self.render_settings(cx)))
             .children(self.render_attachments(cx))
-            .child(div().px_4().pt_3().child(self.prompt_input.clone()))
+            .children(
+                (!self.using_mesh_views()).then(|| div().px_4().pt_3().child(self.prompt_input.clone())),
+            )
             .child(self.render_composer_footer(can_run, window, cx))
     }
 
@@ -72,10 +74,13 @@ impl IonStudioApp {
                 "Remove",
                 ButtonKind::Ghost,
             )
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(cx.listener(move |this, _, window, cx| {
                 let list = &mut this.draft_mut().attached;
                 if index < list.len() {
                     list.remove(index);
+                    if list.is_empty() && this.selected_kind == ModelKind::Mesh {
+                        this.focus_prompt(window, cx);
+                    }
                     cx.notify();
                 }
             }));
@@ -84,7 +89,7 @@ impl IonStudioApp {
         Some(row)
     }
 
-    /// What a video model does with the attachment at `index`. Image models have no roles.
+    /// What a video model does with the attachment at `index`. Other models have no roles.
     fn attachment_role(&self, index: usize) -> Option<&'static str> {
         if self.selected_kind != ModelKind::Video {
             return None;
@@ -107,7 +112,12 @@ impl IonStudioApp {
         if self.selected_supports_inputs() {
             options = options.child(
                 ui::button("attach-img-btn", "Attach", ButtonKind::Ghost)
-                    .on_click(cx.listener(|this, _, _, cx| this.attach_image_dialog(cx))),
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.attach_image_dialog(cx);
+                        if this.using_mesh_views() {
+                            window.focus(&this.focus_handle);
+                        }
+                    })),
             );
         }
         div()
@@ -190,7 +200,8 @@ fn idle_run_label(kind: ModelKind, has_inputs: bool) -> &'static str {
         (ModelKind::Text, _) => "Send",
         (ModelKind::Image, true) => "Edit image",
         (ModelKind::Video, true) => "Animate",
-        (ModelKind::Image | ModelKind::Video, false) => "Generate",
+        (ModelKind::Mesh, true) => "Reconstruct",
+        (ModelKind::Image | ModelKind::Video | ModelKind::Mesh, _) => "Generate",
     }
 }
 

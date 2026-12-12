@@ -1,4 +1,4 @@
-//! Safe RAII wrapper around `cuBLASLt` for BF16 matrix multiplications.
+//! Safe RAII wrapper around `cuBLASLt` for BF16 and FP16 matrix multiplications.
 
 #[cfg(ion_cublaslt)]
 use std::{
@@ -23,6 +23,9 @@ const WORKSPACE_BYTES: usize = 32 << 20;
 
 #[cfg(ion_cublaslt)]
 type PlanKey = (usize, usize, usize, usize);
+/// A [`PlanKey`] plus the element type of the three matrices.
+#[cfg(ion_cublaslt)]
+type DensePlanKey = (cublaslt::cudaDataType_t, usize, usize, usize, usize);
 
 /// Owns a `cuBLASLt` handle and a reusable scratch workspace in VRAM.
 pub struct CublasLt {
@@ -33,7 +36,7 @@ pub struct CublasLt {
     #[cfg(ion_cublaslt)]
     workspace: Region,
     #[cfg(ion_cublaslt)]
-    plans: RefCell<HashMap<PlanKey, MatmulPlan>>,
+    plans: RefCell<HashMap<DensePlanKey, MatmulPlan>>,
     #[cfg(ion_cublaslt)]
     fp8_plans: RefCell<HashMap<PlanKey, Option<Fp8MatmulPlan>>>,
 }
@@ -138,17 +141,132 @@ impl CublasLt {
         alpha: f32,
         beta: f32,
     ) -> Result<()> {
+        #[cfg(ion_cublaslt)]
+        {
+            let dims = (out_features, tokens, in_features, ldy);
+            // SAFETY: forwarded with the BF16 element type the caller's buffers hold.
+            unsafe { self.gemm_tn(cublaslt::CUDA_R_16BF, stream, dims, w, x, y, alpha, beta) }
+        }
+        #[cfg(not(ion_cublaslt))]
+        {
+            let _ = (
+                stream,
+                out_features,
+                tokens,
+                in_features,
+                w,
+                x,
+                y,
+                ldy,
+                alpha,
+                beta,
+            );
+            Err(crate::error::HalError::CublasLtUnavailable)
+        }
+    }
+
+    /// [`Self::gemm_bf16_tn`] for IEEE half precision: row-major
+    /// `Y[tokens, out_features] = X[tokens, in_features] @ W[out_features, in_features]^T + beta * Y`
+    /// in FP16 with FP32 accumulation on `stream`, rounded to FP16 once.
+    ///
+    /// # Safety
+    /// Same buffer lifetime and extent requirements as [`Self::gemm_bf16_tn`].
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn gemm_f16_tn(
+        &self,
+        stream: &Stream,
+        out_features: usize,
+        tokens: usize,
+        in_features: usize,
+        w: DevicePtr,
+        x: DevicePtr,
+        y: DevicePtr,
+        beta: f32,
+    ) -> Result<()> {
+        #[cfg(ion_cublaslt)]
+        {
+            let dims = (out_features, tokens, in_features, out_features);
+            // SAFETY: forwarded with the FP16 element type the caller's buffers hold.
+            unsafe { self.gemm_tn(cublaslt::CUDA_R_16F, stream, dims, w, x, y, 1.0, beta) }
+        }
+        #[cfg(not(ion_cublaslt))]
+        {
+            let _ = (stream, out_features, tokens, in_features, w, x, y, beta);
+            Err(crate::error::HalError::CublasLtUnavailable)
+        }
+    }
+
+    /// [`Self::gemm_bf16_tn_ex`] for F32 matrices in full FP32 math (no TF32):
+    /// `Y[:, :out_features] = X @ W^T + beta * Y` where `Y` has row stride `ldy`.
+    ///
+    /// # Safety
+    /// Caller guarantees valid device extents and lifetimes until `stream` completes.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn gemm_f32_tn(
+        &self,
+        stream: &Stream,
+        out_features: usize,
+        tokens: usize,
+        in_features: usize,
+        w: DevicePtr,
+        x: DevicePtr,
+        y: DevicePtr,
+        ldy: usize,
+        beta: f32,
+    ) -> Result<()> {
+        #[cfg(ion_cublaslt)]
+        {
+            let dims = (out_features, tokens, in_features, ldy);
+            // SAFETY: forwarded with the F32 element type the caller's buffers hold.
+            unsafe { self.gemm_tn(cublaslt::CUDA_R_32F, stream, dims, w, x, y, 1.0, beta) }
+        }
+        #[cfg(not(ion_cublaslt))]
+        {
+            let _ = (
+                stream,
+                out_features,
+                tokens,
+                in_features,
+                w,
+                x,
+                y,
+                ldy,
+                beta,
+            );
+            Err(crate::error::HalError::CublasLtUnavailable)
+        }
+    }
+
+    /// `Y = alpha * (X @ W^T) + beta * Y` for matrices of element type `dtype`,
+    /// with `dims = (out_features, tokens, in_features, ldy)`.
+    ///
+    /// # Safety
+    /// Caller guarantees valid device extents and lifetimes until `stream` completes.
+    #[cfg(ion_cublaslt)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn gemm_tn(
+        &self,
+        dtype: cublaslt::cudaDataType_t,
+        stream: &Stream,
+        dims: PlanKey,
+        w: DevicePtr,
+        x: DevicePtr,
+        y: DevicePtr,
+        alpha: f32,
+        beta: f32,
+    ) -> Result<()> {
+        let (out_features, tokens, in_features, ldy) = dims;
         if tokens == 0 || out_features == 0 || in_features == 0 {
             return Ok(());
         }
-        #[cfg(ion_cublaslt)]
         {
             let mut plans = self.plans.borrow_mut();
-            let plan = match plans.entry((out_features, tokens, in_features, ldy)) {
+            let plan = match plans.entry((dtype, out_features, tokens, in_features, ldy)) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => entry.insert(MatmulPlan::new(
                     self.handle,
                     self.workspace.bytes(),
+                    dtype,
                     out_features,
                     tokens,
                     in_features,
@@ -193,11 +311,6 @@ impl CublasLt {
                     stream.as_raw(),
                 )
             })
-        }
-        #[cfg(not(ion_cublaslt))]
-        {
-            let _ = (stream, w, x, y, ldy, alpha, beta);
-            Err(crate::error::HalError::CublasLtUnavailable)
         }
     }
 
@@ -325,6 +438,7 @@ impl MatmulPlan {
     fn new(
         handle: cublasLtHandle_t,
         workspace_bytes: usize,
+        dtype: cublaslt::cudaDataType_t,
         out_features: usize,
         tokens: usize,
         in_features: usize,
@@ -335,9 +449,12 @@ impl MatmulPlan {
         //   X_row[tok, in]  == X_col[in, tok]    -> op(B) = N -> [in, tok]
         //   Y_row[tok, out] == Y_col[out, tok]   -> C/D       -> [out, tok], ld = ldy
         let desc = MatmulDesc::new_tn()?;
-        let a_layout = MatrixLayout::bf16_col(in_features as u64, out_features as u64)?;
-        let b_layout = MatrixLayout::bf16_col(in_features as u64, tokens as u64)?;
-        let c_layout = MatrixLayout::bf16_col_strided(out_features as u64, tokens as u64, ldy as i64)?;
+        let layout = |rows: usize, cols: usize, ld: usize| {
+            MatrixLayout::typed_col_strided(dtype, rows as u64, cols as u64, ld as i64)
+        };
+        let a_layout = layout(in_features, out_features, in_features)?;
+        let b_layout = layout(in_features, tokens, in_features)?;
+        let c_layout = layout(out_features, tokens, ldy)?;
         let pref = MatmulPreference::new(workspace_bytes)?;
 
         let mut heuristic = cublaslt::cublasLtMatmulHeuristicResult_t::default();
@@ -542,14 +659,6 @@ struct MatrixLayout(cublasLtMatrixLayout_t);
 
 #[cfg(ion_cublaslt)]
 impl MatrixLayout {
-    fn bf16_col(rows: u64, cols: u64) -> Result<Self> {
-        Self::bf16_col_strided(rows, cols, rows as i64)
-    }
-
-    fn bf16_col_strided(rows: u64, cols: u64, ld: i64) -> Result<Self> {
-        Self::typed_col_strided(cublaslt::CUDA_R_16BF, rows, cols, ld)
-    }
-
     fn typed_col_strided(
         dtype: cublaslt::cudaDataType_t,
         rows: u64,

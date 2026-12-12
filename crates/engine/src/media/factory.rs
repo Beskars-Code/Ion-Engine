@@ -1,6 +1,6 @@
 //! Media model family seam (`MediaFamily`) and registry.
 //!
-//! Adding a new image or video model family (for example FLUX.2 or Wan2.2)
+//! Adding a new image, video, or mesh model family (for example FLUX.2 or Wan2.2)
 //! implements [`MediaFamily`] and adds one entry to [`MEDIA_FAMILIES`] without
 //! editing manifest discovery, HTTP validation, `ResidencyManager`, or `ion serve`.
 
@@ -9,12 +9,13 @@ use std::sync::Arc;
 use ion_hal::Context;
 use ion_model::{ModelCapability, ModelKind, ModelManifest};
 
+use super::blip3d::Blip3dPipeline;
 use super::flux2::Flux2KleinPipeline;
 use super::minimax_h3::MiniMaxH3Pipeline;
 use super::qwen_image21::{QwenImage21Pipeline, estimate_edit_prefix_kv_bytes};
 use super::{
     ImageRequest, MAX_AGGREGATE_INPUT_PIXELS, MAX_IMAGE_INPUTS, MAX_INPUT_IMAGE_DIM,
-    MAX_VIDEO_LATENT_TOKENS, MAX_VIDEO_REFERENCES, MediaPipeline, VideoRequest,
+    MAX_VIDEO_LATENT_TOKENS, MAX_VIDEO_REFERENCES, MediaPipeline, MeshRequest, VideoRequest,
 };
 use crate::error::{EngineError, Result};
 use crate::registry::MediaPipelineLoader;
@@ -56,6 +57,10 @@ pub trait MediaFamily: Send + Sync {
     }
 
     fn validate_video_request(&self, _manifest: &ModelManifest, _req: &VideoRequest) -> Result<()> {
+        Ok(())
+    }
+
+    fn validate_mesh_request(&self, _manifest: &ModelManifest, _req: &MeshRequest) -> Result<()> {
         Ok(())
     }
 
@@ -253,8 +258,62 @@ impl MediaFamily for Flux2KleinFamily {
     }
 }
 
-static MEDIA_FAMILIES: &[&dyn MediaFamily] =
-    &[&QwenImage21Family, &MiniMaxH3Family, &Flux2KleinFamily];
+struct Blip3dFamily;
+
+impl MediaFamily for Blip3dFamily {
+    fn family(&self) -> &'static str {
+        "blip3d"
+    }
+
+    fn normalize_manifest(&self, manifest: &mut ModelManifest) {
+        manifest.family = self.family().to_owned();
+        manifest.kind = ModelKind::Mesh;
+        if manifest.capabilities.is_empty() {
+            manifest.capabilities = vec![ModelCapability::TextTo3d, ModelCapability::ImageTo3d];
+        }
+    }
+
+    fn validate_manifest(&self, manifest: &ModelManifest) -> Result<()> {
+        for name in [
+            "ss_flow",
+            "shape_flow",
+            "tex_flow",
+            "text_encoder",
+            "image_encoder",
+            "ss_decoder",
+            "shape_decoder",
+            "tex_decoder",
+        ] {
+            require_weighted_component(manifest, name)?;
+        }
+        require_path_component(manifest, "tokenizer")
+    }
+
+    /// An install without the background remover still serves prompts and cut-out views.
+    fn validate_mesh_request(&self, manifest: &ModelManifest, req: &MeshRequest) -> Result<()> {
+        for (index, image) in req.input_images.iter().enumerate() {
+            super::blip3d::views::validate_view(image, index + 1)?;
+        }
+        if req.input_images.iter().all(super::blip3d::views::has_alpha) {
+            return Ok(());
+        }
+        require_weighted_component(manifest, "background_remover")
+    }
+
+    fn load(&self, manifest: &ModelManifest, ctx: &Arc<Context>) -> Result<Box<dyn MediaPipeline>> {
+        Ok(Box::new(Blip3dPipeline::open(
+            manifest.clone(),
+            Arc::clone(ctx),
+        )?))
+    }
+}
+
+static MEDIA_FAMILIES: &[&dyn MediaFamily] = &[
+    &QwenImage21Family,
+    &MiniMaxH3Family,
+    &Flux2KleinFamily,
+    &Blip3dFamily,
+];
 
 pub fn find_media_family(family_or_class: &str) -> Result<&'static dyn MediaFamily> {
     MEDIA_FAMILIES
@@ -321,6 +380,10 @@ pub fn validate_family_image_request(manifest: &ModelManifest, req: &ImageReques
 
 pub fn validate_family_video_request(manifest: &ModelManifest, req: &VideoRequest) -> Result<()> {
     find_media_family(&manifest.family)?.validate_video_request(manifest, req)
+}
+
+pub fn validate_family_mesh_request(manifest: &ModelManifest, req: &MeshRequest) -> Result<()> {
+    find_media_family(&manifest.family)?.validate_mesh_request(manifest, req)
 }
 
 /// Instantiates the concrete [`MediaPipeline`] for `manifest.family`.

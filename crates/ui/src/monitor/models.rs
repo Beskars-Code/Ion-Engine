@@ -87,6 +87,7 @@ fn kind_label(kind: ModelKind) -> &'static str {
         ModelKind::Text => "Text",
         ModelKind::Image => "Image",
         ModelKind::Video => "Video",
+        ModelKind::Mesh => "3D",
     }
 }
 

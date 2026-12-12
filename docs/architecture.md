@@ -7,6 +7,7 @@ Ion-Engine turns a HuggingFace checkpoint and whatever NVIDIA GPU is present int
 ```
 ui  --> (HTTP/SSE to ion serve, WorkflowStage/WorkflowArtifact types from engine)
 cli --> engine --> model --> kernels --> hal --> CUDA Driver API, cuBLASLt
+ui, engine --> mesh (CPU)
 ```
 
 (`engine` also uses `hal` and `kernels` directly for device profiles and weight formats.)
@@ -16,9 +17,10 @@ cli --> engine --> model --> kernels --> hal --> CUDA Driver API, cuBLASLt
 | `hal` | Owns every call into the CUDA driver | `Context`, `DeviceProfile`, `MemoryBackend` + three arenas, `Stream`, `Event`, `GraphCapture`/`CudaGraph`, `Module`/`Function`, `CublasLt`, `host_memory_bytes`, `HardwareMonitor` (NVML and OS counters, every sensor optional), raw `ffi` | Know about models or kernels |
 | `kernels` | Custom CUDA code and linear-layer dispatch | `LinearBackend`, `MediaLinearRunner`, `WeightFormat`, `backend_for`, embedded fatbins, `KernelOps`, autotune schema | Decide placement or batching |
 | `model` | What a checkpoint is | `Model::open`, `ModelManifest`, `discover_models`, `WeightIndex`, `SafetensorsFile`, `Architecture`, `LoraAdapter`, `QuantScheme` | Touch the GPU |
+| `mesh` | CPU mesh work for 3D models; one private nearest-point index (`nearest`) serves both cleanup and bake | `Mesh`, `Asset` (one vertex set, shared `PbrTextures`, faces grouped into `Part`s that each carry an `AlphaMode` and sidedness), `voxel::VoxelField`, `dual_grid::extract`, `blocks::occupancy_blocks`, `clean::clean`, `simplify::simplify`, `bake::bake(mesh, surface, attributes, options)` returning the asset with an opaque and a translucent part and a `BakeReport` of fallbacks and face counts, `glb::write` and `glb::read` (one primitive and material per part), `render::RenderMesh::render(camera, shading, quality, width, height)` | Touch the GPU or know a model |
 | `engine` | How the model runs here | `HardwarePlanner`, `ExecutionPlan`, `DecodeStrategy`, `Scheduler`, `HybridCacheManager`, `MediaFamily`, `MediaPipeline`, `FlowMatchEulerScheduler`, `ModelRegistry`, `ResidencyManager`, `WorkflowGraph` | Parse HTTP or draw UI |
-| `cli` | The `ion` binary | `info`, `serve` (multi-model selector for text, image, video), `chat` (TUI), `image`, `video`, `ui`, `bench`, `verify` | Contain engine logic |
-| `ui` | The `ion-ui` Zed GPUI desktop studio | Single-window dark app (`docs/design.md`): a sidebar (views, media history, hardware gauges) beside the Chat, Image and Video creation views (markdown chat thread, output stage, composer with model picker, image attachment and output chaining) and the Monitor page (hardware charts, model table, engine internals, request log) over one `TelemetryStore` | Load GPU weights directly, or measure hardware itself |
+| `cli` | The `ion` binary | `info`, `serve` (multi-model selector), `chat` (TUI), `image`, `video`, `mesh`, `ui`, `bench`, `verify` | Contain engine logic |
+| `ui` | The `ion-ui` GPUI desktop studio | Chat, Image, Video and 3D views with a shared composer, media history and hardware gauges. The Monitor reads hardware charts, model residency, engine internals and request history from one `TelemetryStore`. | Load GPU weights directly, or measure hardware itself |
 
 ### The CUDA boundary (`hal`)
 
@@ -42,14 +44,16 @@ Each area that will grow has a named seam and one real or pending implementation
 | `engine::Scheduler`, `engine::HybridCacheManager` | engine construction | `ContinuousScheduler`, `PagedHybridCache` | multi-node prefix routing |
 | `model::ModelManifest` | `discover_models` (`ion_pipeline.json`, `model_index.json`, `config.json`) | `QwenImage21` (FP8 DiT + RGBA VAE + Qwen3-VL-8B INT8 ConvRot), `MiniMaxH3` (NVFP4+SVDQuant DiT + ViT3D Video VAE + BigVGAN Audio VAE + Qwen3-VL-32B NVFP4-AWQ), `Qwen4Moe` | FLUX.2, Wan2.2, LTX-Video |
 | `model::LoraAdapter` | `LoraAdapter::open` + runtime `LoraBranch` | `Qwen-Image-2.1` rank-64 4-step Turbo, `MiniMax-H3` rank-128 4-step Turbo | ControlNet, IP-Adapter |
-| `engine::MediaFamily`, `MediaPipeline`, `NoiseScheduler` | `MEDIA_FAMILIES` (`factory.rs`) + `ResidencyManager` | `QwenImage21Pipeline`, `MiniMaxH3Pipeline`, `FlowMatchEulerScheduler` | FLUX.2, Wan2.2, DPM-Solver++ |
+| `engine::MediaFamily`, `MediaPipeline`, `NoiseScheduler` | `MEDIA_FAMILIES` (`factory.rs`) + `ResidencyManager` | `QwenImage21Pipeline`, `MiniMaxH3Pipeline`, `Flux2KleinPipeline`, `Blip3dPipeline`, `FlowMatchEulerScheduler` | Wan2.2, DPM-Solver++ |
 | `engine::WorkflowGraph`, `WorkflowStage`, `WorkflowArtifact` | shared typed workflow contract (`ion-engine` <-> `ion-ui`) | Phase-1 linear session (`ion-ui`) | Phase-2 ComfyUI-style visual node canvas |
 
 Pending implementations return a typed `Pending { milestone }` error instead of fake output, so `ion` reports exactly what is missing.
 
-## Image and video generation pipelines
+## Media generation pipelines
 
-Multi-component media checkpoints live in `<models-root>/<family>/<variant>/` with an `ion_pipeline.json` manifest discovered alongside text checkpoints by `discover_models`. `ion serve` manages a `ModelRegistry` and guarantees exclusive GPU VRAM ownership through `ResidencyManager`: switching between text, image, and video models tears down the active worker and synchronizes CUDA before allocating the next model.
+Multi-component media checkpoints live in `<models-root>/<family>/<variant>/` with an `ion_pipeline.json` manifest discovered alongside text checkpoints by `discover_models`. `ion serve` manages a `ModelRegistry`. When switching between text, image, video and mesh models, `ResidencyManager` releases the current model and synchronizes CUDA before allocating the next one.
+
+### Images and video
 
 Inside each media pipeline, stages execute sequentially on one 16 GB RTX 5080 so peak VRAM never stacks across components:
 
@@ -59,6 +63,14 @@ Inside each media pipeline, stages execute sequentially on one 16 GB RTX 5080 so
    - `Qwen-Image-2.1`: 32 single-stream blocks in per-tensor FP8 (~7.12 GB resident in VRAM), shared `modulation.1`, zero-centered `txt_in.text_norm`, 3-axis `[16, 56, 56]` RoPE, block-causal prefix KV cache (`extract` on step 0, `cached` on steps 1..N), and runtime rank-64 4-step Turbo LoRA mapped onto fused `img_mlp.gate_up`.
    - `MiniMax-H3` FL2VA: 50 joint video+audio+text DiT blocks streamed layer-by-layer in native NVFP4 + Rank-32 BF16 SVDQuant + SmoothQuant, 2 BF16 `token_refiner` blocks, compressed `adaln_t_table [1025, 8]`, dual video (`shift=12.0`) and audio (`shift=3.0`) FlowMatch schedules, and runtime rank-128 4-step Turbo LoRA.
 4. **Media decode.** `AutoencoderKLQwenImage21` outputs RGBA8 PNG; `MiniMaxH3VideoVAE` decodes via a spatially tiled (256 px, 64 px overlap) and temporally chunked (5-latent / 17-frame) 36-layer `ViT3DDecoder` while `MiniMaxH3AudioVAE` synthesizes 32 kHz stereo PCM audio via BigVGAN + SnakeBeta.
+
+### BLIP-3D
+
+`POST /v1/meshes/generations` accepts a `prompt` or one to four base64-encoded `input_images` of the same object. BiRefNet removes the background from views without transparency. Views take precedence over text. The optional `seed`, `target_faces` (10,000 to 1,000,000, default 200,000) and `texture_size` (1024, 2048 or 4096, default 2048) control the result. By default, the server returns a job ID. Stream `/v1/jobs/{id}/events` for progress, then download the GLB from the completed job's `artifact_url`. Set `async_job` to `false` to wait for the job in the original request.
+
+The native [BLIP-3D](https://github.com/SalesforceAIResearch/BLIP-3D) pipeline encodes text with Qwen3-VL-2B. For image input, DINOv3 encodes cropped views and Qwen3-VL encodes the full frames. Ion loads the structure, shape and texture flows and their decoders in sequence. The structure decoder supplies a coarse preview and the occupied cells for both later stages. The texture decoder follows the shape decoder's subdivisions so the material samples align with the surface.
+
+`ion-mesh` extracts and cleans the surface, simplifies it toward the requested face count and bakes color, metallic and roughness textures. It writes a binary glTF asset (`model/gltf-binary`). Studio reads the same GLB for its CPU renderer and saves the original artifact on export.
 
 ## Qwen4-35B-A3B forward pass
 

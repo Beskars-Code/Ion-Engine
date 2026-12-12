@@ -114,9 +114,16 @@ pub fn trends(store: &TelemetryStore, span: Duration) -> Div {
 
 /// Text models decode tokens and media models denoise steps: chart the one that applies.
 fn throughput(resident: Option<ModelKind>) -> (&'static str, Entry, Unit, f32) {
-    if matches!(resident, Some(ModelKind::Image | ModelKind::Video)) {
+    if matches!(
+        resident,
+        Some(ModelKind::Image | ModelKind::Video | ModelKind::Mesh)
+    ) {
         return (
-            "Denoising speed",
+            if resident == Some(ModelKind::Mesh) {
+                "Sampling speed"
+            } else {
+                "Denoising speed"
+            },
             ("Steps", Metric::StepRate),
             STEPS_PER_SEC,
             1.0,

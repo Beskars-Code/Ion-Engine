@@ -961,3 +961,31 @@ pub fn tensor_to_bf16_bytes(name: &str, dtype: &Dtype, raw: &[u8]) -> Result<Vec
         }),
     }
 }
+
+/// Reads a BF16, F16, or F32 tensor of exactly `expected_elems` elements as host `f32`.
+pub fn read_tensor_f32(weights: &WeightIndex, key: &str, expected_elems: usize) -> Result<Vec<f32>> {
+    let (info, raw) = weights
+        .tensor(key)
+        .ok_or_else(|| EngineError::MissingWeight(key.to_owned()))?;
+    let vals: Vec<f32> = match info.dtype {
+        Dtype::Bf16 => bf16_bytes_to_f32(raw),
+        Dtype::F16 => fp16_bytes_to_f32(raw),
+        Dtype::F32 => raw
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect(),
+        ref other => {
+            return Err(EngineError::InvalidWeight {
+                name: key.to_owned(),
+                detail: format!("expected BF16, F16, or F32 tensor, got {other:?}"),
+            });
+        }
+    };
+    if vals.len() != expected_elems {
+        return Err(EngineError::InvalidWeight {
+            name: key.to_owned(),
+            detail: format!("expected {expected_elems} elements, got {}", vals.len()),
+        });
+    }
+    Ok(vals)
+}

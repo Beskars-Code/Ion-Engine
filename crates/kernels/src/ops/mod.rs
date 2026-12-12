@@ -1,19 +1,25 @@
 //! Typed launch wrappers over the embedded CUDA kernel modules.
 
+mod deform_conv;
 mod deltanet;
 mod dflash;
 mod diffusion;
 mod elementwise;
+mod feature_map;
+mod half;
 mod moe;
 mod qsa;
 mod quant_media;
 mod sample;
+mod sparse_conv;
 mod speculative;
+mod swin;
 mod vision;
 mod w3;
 pub use w3::w3_workspace_bytes;
 
 pub use deltanet::{GdnCommitLayer, GdnConvArgs, GdnDecodeArgs, GdnRecurrenceArgs};
+pub use deform_conv::DeformIm2colArgs;
 pub use dflash::DflashScalar;
 pub use diffusion::{
     AdalnGateAddArgs, AdalnModulateArgs, AttentionMaskMode, DenseSdpaArgs, LayerNormArgs,
@@ -23,6 +29,8 @@ pub use elementwise::{
     DilatedConvArgs, GatedResidualMixArgs, GroupedRmsNormArgs, HyperConnAddArgs, HyperConnMixArgs,
     PleGatedValueArgs, RmsNormArgs, RmsNormHyperConnInArgs,
 };
+pub use feature_map::{Activation, Im2colArgs, MapRows, ResizeArgs};
+pub use half::{HalfLayerNormArgs, HalfLinearArgs};
 pub use moe::{
     MoeBuildTilesArgs, MoeFinishArgs, MoeGroupedDownArgs, MoeGroupedDownQuantArgs,
     MoeGroupedGateUpArgs, MoeGroupedGateUpQuantArgs, MoeRouteArgs, MoeTiledDownQuantArgs,
@@ -34,10 +42,14 @@ pub use qsa::{
     QsaIndexOfficialArgs, QsaSparseAttnArgs, QsaStageKvArgs,
 };
 pub use sample::{LmHeadArgmaxArgs, SampleArgs, SparseProposal};
+pub use sparse_conv::{
+    SPARSE_CONV_TAPS, SparseChildGatherArgs, SparseConvArgs, SparseNeighborArgs,
+};
 pub use speculative::{
     GdnRollbackArgs, MAX_TREE_CHECKPOINTS, MAX_TREE_NODES, MtpCombineArgs, PleGatherGpuArgs,
     TreeAcceptedPath, TreeMaskArgs, TreeVerifyMeta,
 };
+pub use swin::{SWIN_HEAD_DIM, SWIN_WINDOW, WindowAttentionArgs};
 pub use vision::{Conv1dArgs, Conv3dArgs, GroupNorm3dArgs};
 
 use std::sync::Mutex;
@@ -110,6 +122,9 @@ impl SageScratch {
 /// context for construction and every launch.
 pub struct KernelOps {
     pub(crate) elementwise: Module,
+    deform_conv: Module,
+    feature_map: Module,
+    swin: Module,
     pub(crate) deltanet: Module,
     dflash: Module,
     pub(crate) diffusion: Module,
@@ -119,7 +134,9 @@ pub struct KernelOps {
     moe_iq: Module,
     w3: Option<w3::W3Kernels>,
     pub(crate) gemv: Module,
+    half: Module,
     pub(crate) sample: Module,
+    sparse_conv: Module,
     pub(crate) speculative: Module,
     pub(crate) vision: Module,
     pub(crate) sage_scratch: Mutex<Option<SageScratch>>,
@@ -129,6 +146,9 @@ impl KernelOps {
     pub fn load() -> Result<Self> {
         Ok(Self {
             elementwise: images::load_embedded("elementwise")?,
+            deform_conv: images::load_embedded("deform_conv")?,
+            feature_map: images::load_embedded("feature_map")?,
+            swin: images::load_embedded("swin")?,
             deltanet: images::load_embedded("deltanet")?,
             dflash: images::load_embedded("dflash")?,
             diffusion: images::load_embedded("diffusion")?,
@@ -138,7 +158,9 @@ impl KernelOps {
             w3: None,
             moe_iq: images::load_embedded("moe_iq")?,
             gemv: images::load_embedded("gemv")?,
+            half: images::load_embedded("half")?,
             sample: images::load_embedded("sample")?,
+            sparse_conv: images::load_embedded("sparse_conv")?,
             speculative: images::load_embedded("speculative")?,
             vision: images::load_embedded("vision")?,
             sage_scratch: Mutex::new(None),

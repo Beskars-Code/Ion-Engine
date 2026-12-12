@@ -1,5 +1,5 @@
 //! HTTP/SSE handlers for multi-model selection, image generation/editing,
-//! video generation, job progress/cancellation, and generated media artifacts.
+//! video and mesh generation, job progress/cancellation, and generated media artifacts.
 
 use std::convert::Infallible;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -13,11 +13,12 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use ion_engine::media::codec::{decode_image_bytes, inspect_image_dimensions};
+use ion_engine::media::mesh::{DEFAULT_MESH_FACES, DEFAULT_MESH_TEXTURE_SIZE, MAX_MESH_VIEWS};
 use ion_engine::media::{
     MAX_AGGREGATE_INPUT_PIXELS, MAX_IMAGE_INPUTS, MAX_INPUT_IMAGE_DIM, MAX_VIDEO_REFERENCES,
 };
-use ion_engine::{ImageBuffer, ImageRequest, VideoRequest};
-use ion_model::ModelKind;
+use ion_engine::{ImageBuffer, ImageRequest, MeshRequest, VideoRequest};
+use ion_model::{ModelKind, ModelManifest};
 use tokio::sync::{broadcast, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -26,8 +27,8 @@ use super::hub::{HubError, ServerHub, is_terminal_status};
 use super::telemetry::TelemetrySnapshot;
 use super::types::{
     ChatCompletionRequest, CompletionRequest, ErrorDetail, ErrorEnvelope,
-    ImageGenerationApiRequest, JobAcceptedResponse, ModelListResponse, ModelObject,
-    SelectModelRequest, VideoGenerationApiRequest,
+    ImageGenerationApiRequest, JobAcceptedResponse, MeshGenerationApiRequest, ModelListResponse,
+    ModelObject, SelectModelRequest, VideoGenerationApiRequest,
 };
 use super::worker::ServerStatusSnapshot;
 
@@ -234,16 +235,7 @@ async fn handle_image_request(
     };
 
     if req.async_job.unwrap_or(false) {
-        return (
-            StatusCode::ACCEPTED,
-            Json(JobAcceptedResponse {
-                status_url: format!("/v1/jobs/{job_id}"),
-                events_url: format!("/v1/jobs/{job_id}/events"),
-                job_id,
-                status: "queued",
-            }),
-        )
-            .into_response();
+        return job_accepted(job_id);
     }
 
     match done_rx.await {
@@ -387,16 +379,7 @@ pub async fn video_generations(
         Err(err) => return hub_error_response(err),
     };
     if req.async_job.unwrap_or(true) {
-        return (
-            StatusCode::ACCEPTED,
-            Json(JobAcceptedResponse {
-                status_url: format!("/v1/jobs/{job_id}"),
-                events_url: format!("/v1/jobs/{job_id}/events"),
-                job_id,
-                status: "queued",
-            }),
-        )
-            .into_response();
+        return job_accepted(job_id);
     }
 
     match done_rx.await {
@@ -408,6 +391,86 @@ pub async fn video_generations(
             "video job task dropped",
         ),
     }
+}
+
+pub async fn mesh_generations(
+    State(hub): State<ServerHub>,
+    payload: Result<Json<MeshGenerationApiRequest>, JsonRejection>,
+) -> Response {
+    let Json(req) = match payload {
+        Ok(j) => j,
+        Err(err) => return json_rejection_error(err),
+    };
+    let manifest = match hub.resolve_model_id(req.model.as_deref()) {
+        Ok(m) => m,
+        Err(err) => return hub_error_response(err),
+    };
+    let wait = !req.async_job.unwrap_or(true);
+    let mesh_req = match mesh_request(&manifest, req) {
+        Ok(mesh_req) => mesh_req,
+        Err(msg) => return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg),
+    };
+    let (job_id, done_rx) = match hub.submit_mesh_job(manifest, mesh_req) {
+        Ok(pair) => pair,
+        Err(err) => return hub_error_response(err),
+    };
+    if !wait {
+        return job_accepted(job_id);
+    }
+    match done_rx.await {
+        Ok(Ok(job)) => Json(job).into_response(),
+        Ok(Err(err)) => hub_error_response(err),
+        Err(_) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "mesh job task dropped",
+        ),
+    }
+}
+
+/// Builds the engine request. Image sizes are checked from the file headers before any
+/// image is decoded.
+fn mesh_request(
+    manifest: &ModelManifest,
+    req: MeshGenerationApiRequest,
+) -> Result<MeshRequest, String> {
+    if manifest.kind != ModelKind::Mesh {
+        return Err(format!(
+            "model `{}` is {:?}, not a mesh model",
+            manifest.id, manifest.kind
+        ));
+    }
+    if req.input_images.len() > MAX_MESH_VIEWS {
+        return Err(format!(
+            "at most {MAX_MESH_VIEWS} input views are supported"
+        ));
+    }
+    let mut running_pixels = 0u64;
+    let encoded = parse_b64_headers_checked(&req.input_images, &mut running_pixels)?;
+    let input_images = encoded
+        .iter()
+        .map(|(raw, _)| decode_image_bytes(raw).map_err(|e| e.to_string()))
+        .collect::<Result<_, _>>()?;
+    let mesh_req = MeshRequest {
+        prompt: req.prompt,
+        input_images,
+        seed: req.seed.unwrap_or_else(unix_now),
+        texture_size: req.texture_size.unwrap_or(DEFAULT_MESH_TEXTURE_SIZE),
+        target_faces: req.target_faces.unwrap_or(DEFAULT_MESH_FACES),
+        sampler: req.sampler,
+    };
+    mesh_req.validate(manifest).map_err(|e| e.to_string())?;
+    Ok(mesh_req)
+}
+
+fn job_accepted(job_id: String) -> Response {
+    let accepted = JobAcceptedResponse {
+        status_url: format!("/v1/jobs/{job_id}"),
+        events_url: format!("/v1/jobs/{job_id}/events"),
+        job_id,
+        status: "queued",
+    };
+    (StatusCode::ACCEPTED, Json(accepted)).into_response()
 }
 
 pub async fn get_job(State(hub): State<ServerHub>, Path(job_id): Path<String>) -> Response {

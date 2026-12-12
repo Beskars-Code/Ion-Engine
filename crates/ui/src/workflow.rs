@@ -9,6 +9,7 @@ use gpui::RenderImage;
 use ion_engine::{WorkflowArtifact, WorkflowGraph, WorkflowStage};
 
 use crate::media::DecodedVideoFrame;
+use crate::mesh_view::MeshModel;
 
 /// One completed output in the current local workflow session.
 #[derive(Clone)]
@@ -24,6 +25,7 @@ pub struct SessionItem {
     pub preview_png: Option<Vec<u8>>,
     pub preview_image: Option<Arc<RenderImage>>,
     pub video_frames: Vec<DecodedVideoFrame>,
+    pub mesh: Option<Arc<MeshModel>>,
     pub waveform_bars: Vec<f32>,
     pub wav_bytes: Option<Arc<Vec<u8>>>,
     pub audio_duration_secs: f32,
@@ -31,7 +33,16 @@ pub struct SessionItem {
     pub elapsed_ms: u64,
 }
 
-/// An input image attached to the next edit or image-to-video run.
+impl SessionItem {
+    pub fn title(&self) -> String {
+        if self.mesh.is_some() && self.prompt.is_empty() {
+            return format!("3D from images · {}", self.model_id);
+        }
+        self.prompt.clone()
+    }
+}
+
+/// An input image attached to the next edit, video or mesh run.
 #[derive(Clone)]
 pub struct AttachedImage {
     pub label: String,

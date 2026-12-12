@@ -1,6 +1,8 @@
 //! Per-mode draft state, quality/resolution presets, and attachment validation.
 
-use ion_model::{ModelCapability, ModelKind};
+use ion_engine::MeshSampling;
+use ion_engine::media::mesh::{DEFAULT_MESH_FACES, DEFAULT_MESH_TEXTURE_SIZE};
+use ion_model::{Blip3dStage, ModelCapability, ModelKind};
 
 use crate::client::ServedModel;
 use crate::workflow::AttachedImage;
@@ -112,6 +114,14 @@ pub const VIDEO_QUALITY_PRESETS: &[QualityPreset] = &[
 ];
 
 pub const VIDEO_FRAME_PRESETS: &[u32] = &[9, 17, 25, 49, 97];
+pub const MESH_FACE_PRESETS: &[u32] = &[50_000, 100_000, 200_000, 500_000];
+pub const MESH_STEP_PRESETS: &[u32] = &[8, 12, 16, 24, 32];
+/// The 3D flow stages in sampling order, with their labels.
+pub const MESH_STAGES: [(Blip3dStage, &str); 3] = [
+    (Blip3dStage::Structure, "Structure"),
+    (Blip3dStage::Shape, "Shape"),
+    (Blip3dStage::Texture, "Texture"),
+];
 pub const CHAT_MAX_TOKEN_PRESETS: &[u32] = &[256, 512, 1024, 2048];
 pub const CHAT_TEMP_PRESETS: &[f32] = &[0.0, 0.3, 0.7, 1.0];
 
@@ -131,13 +141,16 @@ pub struct ModeDraft {
     pub use_turbo_lora: bool,
     pub max_tokens: u32,
     pub temperature: f32,
+    pub target_faces: u32,
+    pub texture_size: u32,
+    pub mesh_sampler: MeshSampling,
     pub synced_model_id: String,
 }
 
 impl ModeDraft {
     pub fn for_kind(kind: ModelKind) -> Self {
         match kind {
-            ModelKind::Image => Self {
+            ModelKind::Image | ModelKind::Mesh => Self {
                 prompt: String::new(),
                 negative_prompt: String::new(),
                 seed_text: String::new(),
@@ -152,6 +165,9 @@ impl ModeDraft {
                 use_turbo_lora: false,
                 max_tokens: 512,
                 temperature: 0.7,
+                target_faces: DEFAULT_MESH_FACES,
+                texture_size: DEFAULT_MESH_TEXTURE_SIZE,
+                mesh_sampler: MeshSampling::default(),
                 synced_model_id: String::new(),
             },
             ModelKind::Video => Self {
@@ -169,6 +185,9 @@ impl ModeDraft {
                 use_turbo_lora: true,
                 max_tokens: 512,
                 temperature: 0.7,
+                target_faces: DEFAULT_MESH_FACES,
+                texture_size: DEFAULT_MESH_TEXTURE_SIZE,
+                mesh_sampler: MeshSampling::default(),
                 synced_model_id: String::new(),
             },
             ModelKind::Text => Self {
@@ -186,6 +205,9 @@ impl ModeDraft {
                 use_turbo_lora: false,
                 max_tokens: 1024,
                 temperature: 0.7,
+                target_faces: DEFAULT_MESH_FACES,
+                texture_size: DEFAULT_MESH_TEXTURE_SIZE,
+                mesh_sampler: MeshSampling::default(),
                 synced_model_id: String::new(),
             },
         }
@@ -305,6 +327,11 @@ impl ModeDraft {
                 )
             }
             ModelKind::Text => format!("max {} tok  T {:.1}", self.max_tokens, self.temperature),
+            ModelKind::Mesh => format!(
+                "{}k faces  {}K texture",
+                self.target_faces / 1000,
+                self.texture_size / 1024
+            ),
         }
     }
 

@@ -27,6 +27,15 @@ pub enum AttentionMaskMode {
     BlockCausalPrefix { prefix_len: u32 },
 }
 
+/// Kernel `(mask_mode, aux)` pair of an attention mask.
+fn mask_params(mask: AttentionMaskMode) -> (u32, u32) {
+    match mask {
+        AttentionMaskMode::Bidirectional => (0, 0),
+        AttentionMaskMode::Causal { q_offset } => (1, q_offset),
+        AttentionMaskMode::BlockCausalPrefix { prefix_len } => (2, prefix_len),
+    }
+}
+
 pub struct DenseSdpaArgs {
     pub q: DevicePtr,
     pub k: DevicePtr,
@@ -214,6 +223,26 @@ impl KernelOps {
         Ok(())
     }
 
+    /// Exact (erf) GELU, for models trained without the tanh approximation.
+    ///
+    /// # Safety
+    /// `x` must point to at least `n` BF16 elements.
+    pub unsafe fn gelu_erf_inplace_bf16(&self, stream: &Stream, x: DevicePtr, n: u64) -> Result<()> {
+        let func = self.diffusion.function(c"ion_gelu_erf_inplace_bf16")?;
+        let (mut x_p, mut n_val) = (x.0, n);
+        let mut params = [
+            (&raw mut x_p).cast::<c_void>(),
+            (&raw mut n_val).cast::<c_void>(),
+        ];
+        let cfg = LaunchConfig {
+            grid: [n.div_ceil(BLOCK_1D as u64) as u32, 1, 1],
+            block: [BLOCK_1D, 1, 1],
+            shared_mem_bytes: 0,
+        };
+        unsafe { func.launch(stream, cfg, &mut params)? };
+        Ok(())
+    }
+
     /// # Safety
     /// `gate_up` holds `[tokens, 2*hidden]` BF16, `out` holds `[tokens, hidden]` BF16.
     pub unsafe fn swiglu_fused_bf16(
@@ -379,6 +408,31 @@ impl KernelOps {
         if args.q_len == 0 || args.q_heads == 0 {
             return Ok(());
         }
+        let (mode, aux) = mask_params(args.mask);
+        if args.head_dim == 128
+            && args.q_len >= 512
+            && args.kv_len >= 512
+            && use_fp8_attn()
+            && unsafe { self.try_dense_sdpa_fp8_d128(stream, args, mode, aux)? }
+        {
+            return Ok(());
+        }
+        unsafe { self.dense_sdpa_full_precision_bf16(stream, args) }
+    }
+
+    /// [`Self::dense_sdpa_bf16`] without the FP8 fast path, for models whose
+    /// outputs drift too far with FP8 keys and values.
+    ///
+    /// # Safety
+    /// Q/K/V/O buffers must match `DenseSdpaArgs` shapes and `head_dim <= 128`.
+    pub unsafe fn dense_sdpa_full_precision_bf16(
+        &self,
+        stream: &Stream,
+        args: &DenseSdpaArgs,
+    ) -> Result<()> {
+        if args.q_len == 0 || args.q_heads == 0 {
+            return Ok(());
+        }
         let (mut q, mut k, mut v, mut out) = (args.q.0, args.k.0, args.v.0, args.out.0);
         let (mut ql, mut kvl, mut qh, mut kvh, mut hd, mut scale) = (
             args.q_len,
@@ -388,19 +442,7 @@ impl KernelOps {
             args.head_dim,
             args.scale,
         );
-        let (mut mode, mut aux) = match args.mask {
-            AttentionMaskMode::Bidirectional => (0u32, 0u32),
-            AttentionMaskMode::Causal { q_offset } => (1u32, q_offset),
-            AttentionMaskMode::BlockCausalPrefix { prefix_len } => (2u32, prefix_len),
-        };
-        if args.head_dim == 128
-            && args.q_len >= 512
-            && args.kv_len >= 512
-            && use_fp8_attn()
-            && unsafe { self.try_dense_sdpa_fp8_d128(stream, args, mode, aux)? }
-        {
-            return Ok(());
-        }
+        let (mut mode, mut aux) = mask_params(args.mask);
         if args.head_dim == 128 || args.head_dim == 64 {
             let sym = if args.head_dim == 128 {
                 c"ion_flash_attn_mma_d128_bf16"

@@ -135,4 +135,5 @@ pub struct RequestRecord {
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub frames: Option<u32>,
+    pub face_count: Option<u32>,
 }

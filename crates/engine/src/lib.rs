@@ -21,8 +21,9 @@ pub use decode::{
 pub use error::{EngineError, Result};
 pub use media::{
     AudioBuffer, FlowMatchConfig, FlowMatchEulerScheduler, ImageBuffer, ImageOutput, ImageRequest,
-    MediaPipeline, NoiseScheduler, ProgressCallback, ProgressEvent, ProgressStage, SigmaSchedule,
-    VideoOutput, VideoRequest, WorkflowArtifact, WorkflowGraph, WorkflowNode, WorkflowStage,
+    MediaPipeline, MeshOutput, MeshRequest, MeshSampling, NoiseScheduler, ProgressCallback,
+    ProgressEvent, ProgressStage, SigmaSchedule, VideoOutput, VideoRequest, WorkflowArtifact,
+    WorkflowGraph, WorkflowNode, WorkflowStage,
     factory::{default_media_loader, load_media_pipeline},
 };
 pub use plan::{

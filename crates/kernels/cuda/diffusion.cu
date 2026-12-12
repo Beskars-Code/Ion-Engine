@@ -125,6 +125,14 @@ extern "C" __global__ void ion_gelu_tanh_inplace_bf16(__nv_bfloat16* x, uint64_t
     x[idx] = __float2bfloat16(gelu_tanh_f32(__bfloat162float(x[idx])));
 }
 
+// In-place exact (erf) GELU for DINOv3 MLPs.
+extern "C" __global__ void ion_gelu_erf_inplace_bf16(__nv_bfloat16* x, uint64_t n) {
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    float v = __bfloat162float(x[idx]);
+    x[idx] = __float2bfloat16(0.5f * v * (1.0f + erff(v * 0.7071067811865476f)));
+}
+
 // Fused SwiGLU on a `[tokens, 2 * hidden]` matrix.
 // `gate_first != 0`: `[gate; up]`, `gate_first == 0`: `[up; gate]`.
 extern "C" __global__ void ion_swiglu_fused_bf16(

@@ -15,6 +15,7 @@ pub enum WorkflowStage {
     DecodeImage,
     DecodeVideo,
     DecodeAudio,
+    DecodeMesh,
 }
 
 /// Reference to a produced artifact that can be fed into a downstream node.
@@ -25,6 +26,7 @@ pub enum WorkflowArtifact {
     Image { artifact_id: String, width: u32, height: u32 },
     Video { artifact_id: String, width: u32, height: u32, frames: u32, fps: u32, has_audio: bool },
     Audio { artifact_id: String, sample_rate: u32, channels: u16 },
+    Mesh { artifact_id: String, vertices: u32, faces: u32 },
 }
 
 /// One node in a local workflow DAG.

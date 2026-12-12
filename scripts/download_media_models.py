@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Resumable downloader for Ion-Engine's first image and video checkpoints.
+"""Resumable downloader for Ion-Engine's image, video and 3D checkpoints.
 
 Downloads:
   1. Z:/models/qwen-image-2.1/ion-fp8/
@@ -11,6 +11,11 @@ Downloads:
      - Qwen3-VL-32B NVFP4-AWQ encoder, Video VAE FP16, Audio VAE FP32, and
        4-step Turbo LoRA from Comfy-Org/MiniMax-H3
      - Configs & tokenizer from MiniMaxAI/MiniMax-H3
+  3. Z:/models/blip-3d/ion-bf16/
+     - Structure, shape and texture flows (BF16) from weikaih/BLIP-3D
+     - Qwen3-VL-2B-Instruct and DINOv3 ViT-L condition encoders
+     - Structure, shape and texture decoders from microsoft/TRELLIS-image-large and TRELLIS.2-4B
+     - BiRefNet background remover from ZhengPeng7/BiRefNet (MIT)
 
 Uses `curl.exe -C -` for fast, resumable downloads with zero extra Python deps.
 """
@@ -29,7 +34,9 @@ HF_BASE = "https://huggingface.co"
 
 
 def hf_resolve(repo: str, filename: str) -> str:
-    return f"{HF_BASE}/{repo}/resolve/main/{filename}"
+    """`repo` may pin a revision as `owner/name@revision`; the default is `main`."""
+    name, _, revision = repo.partition("@")
+    return f"{HF_BASE}/{name}/resolve/{revision or 'main'}/{filename}"
 
 
 QWEN_IMAGE_21_FILES: list[tuple[str, str, str]] = [
@@ -164,6 +171,49 @@ FLUX2_KLEIN_9B_FILES: list[tuple[str, str, str]] = [
     ("unsloth/FLUX.2-klein-base-9B", "tokenizer/merges.txt", "tokenizer/merges.txt"),
 ]
 
+BLIP3D_REPO = "weikaih/BLIP-3D@a9b3ccab1b8f561a9d663f720315451ef87f2e51"
+BLIP3D_QWEN_REPO = "Qwen/Qwen3-VL-2B-Instruct@89644892e4d85e24eaac8bacfd4f463576704203"
+BLIP3D_DINO_REPO = "camenduru/dinov3-vitl16-pretrain-lvd1689m@3c276edd87d6f6e569ff0c4400e086807d0f3881"
+TRELLIS2_REPO = "microsoft/TRELLIS.2-4B"
+TRELLIS1_REPO = "microsoft/TRELLIS-image-large"
+BIREFNET_REPO = "ZhengPeng7/BiRefNet@e2bf8e4460fc8fa32bba5ea4d94b3233d367b0e4"
+
+BLIP3D_FILES: list[tuple[str, str, str]] = [
+    (BLIP3D_REPO, "config.json", "blip3d_config.json"),
+    (BLIP3D_REPO, "ss_ema/config.json", "ss_flow/config.json"),
+    (BLIP3D_REPO, "shape_ema/config.json", "shape_flow/config.json"),
+    (BLIP3D_REPO, "tex_ema/config.json", "tex_flow/config.json"),
+    (BLIP3D_QWEN_REPO, "config.json", "text_encoder/config.json"),
+    (BLIP3D_QWEN_REPO, "preprocessor_config.json", "text_encoder/preprocessor_config.json"),
+    (BLIP3D_QWEN_REPO, "chat_template.json", "text_encoder/chat_template.json"),
+    (BLIP3D_QWEN_REPO, "tokenizer.json", "tokenizer/tokenizer.json"),
+    (BLIP3D_QWEN_REPO, "tokenizer_config.json", "tokenizer/tokenizer_config.json"),
+    (BLIP3D_QWEN_REPO, "vocab.json", "tokenizer/vocab.json"),
+    (BLIP3D_QWEN_REPO, "merges.txt", "tokenizer/merges.txt"),
+    (BLIP3D_DINO_REPO, "config.json", "image_encoder/config.json"),
+    (BLIP3D_DINO_REPO, "preprocessor_config.json", "image_encoder/preprocessor_config.json"),
+    (TRELLIS2_REPO, "pipeline.json", "trellis2_pipeline.json"),
+    (TRELLIS2_REPO, "ckpts/shape_dec_next_dc_f16c32_fp16.json", "shape_decoder/config.json"),
+    (TRELLIS2_REPO, "ckpts/tex_dec_next_dc_f16c32_fp16.json", "tex_decoder/config.json"),
+    (TRELLIS1_REPO, "ckpts/ss_dec_conv3d_16l8_fp16.json", "ss_decoder/config.json"),
+    (TRELLIS1_REPO, "ckpts/ss_dec_conv3d_16l8_fp16.safetensors", "ss_decoder/model.safetensors"),
+    (BLIP3D_REPO, "ss_ema/model.safetensors", "ss_flow/model.safetensors"),
+    (BLIP3D_QWEN_REPO, "model.safetensors", "text_encoder/model.safetensors"),
+    (TRELLIS2_REPO, "ckpts/shape_dec_next_dc_f16c32_fp16.safetensors", "shape_decoder/model.safetensors"),
+    (TRELLIS2_REPO, "ckpts/tex_dec_next_dc_f16c32_fp16.safetensors", "tex_decoder/model.safetensors"),
+    (BLIP3D_DINO_REPO, "model.safetensors", "image_encoder/model.safetensors"),
+    (BLIP3D_REPO, "shape_ema/model.safetensors", "shape_flow/model.safetensors"),
+    (BLIP3D_REPO, "tex_ema/model.safetensors", "tex_flow/model.safetensors"),
+    (BIREFNET_REPO, "config.json", "background_remover/config.json"),
+    (BIREFNET_REPO, "model.safetensors", "background_remover/model.safetensors"),
+]
+
+
+def write_pipeline_manifest(root: Path, manifest: dict) -> None:
+    tmp = root / "ion_pipeline.json.tmp"
+    tmp.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(root / "ion_pipeline.json")
+
 
 def write_qwen_manifest(root: Path) -> None:
     manifest = {
@@ -216,9 +266,7 @@ def write_qwen_manifest(root: Path) -> None:
             }
         ],
     }
-    tmp = root / "ion_pipeline.json.tmp"
-    tmp.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(root / "ion_pipeline.json")
+    write_pipeline_manifest(root, manifest)
 
 
 def write_minimax_manifest(root: Path) -> None:
@@ -284,9 +332,7 @@ def write_minimax_manifest(root: Path) -> None:
             }
         ],
     }
-    tmp = root / "ion_pipeline.json.tmp"
-    tmp.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(root / "ion_pipeline.json")
+    write_pipeline_manifest(root, manifest)
 
 
 def write_flux2_klein_manifest(root: Path) -> None:
@@ -340,9 +386,44 @@ def write_flux2_klein_manifest(root: Path) -> None:
         },
         "loras": [],
     }
-    tmp = root / "ion_pipeline.json.tmp"
-    tmp.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(root / "ion_pipeline.json")
+    write_pipeline_manifest(root, manifest)
+
+
+def blip3d_weights(folder: str, architecture: str, quant: str) -> dict:
+    return {
+        "architecture": architecture,
+        "config": f"{folder}/config.json",
+        "weights": [f"{folder}/model.safetensors"],
+        "quant": quant,
+    }
+
+
+def write_blip3d_manifest(root: Path) -> None:
+    manifest = {
+        "schema_version": 1,
+        "id": "blip-3d/ion-bf16",
+        "kind": "mesh",
+        "family": "blip3d",
+        "capabilities": ["text_to_3d", "image_to_3d"],
+        "defaults": {"steps": 24},
+        "components": {
+            "ss_flow": blip3d_weights("ss_flow", "SparseStructureFlowModel", "bf16"),
+            "shape_flow": blip3d_weights("shape_flow", "SLatFlowModel", "bf16"),
+            "tex_flow": blip3d_weights("tex_flow", "SLatFlowModel", "bf16"),
+            "text_encoder": blip3d_weights("text_encoder", "Qwen3VLForConditionalGeneration", "bf16"),
+            "image_encoder": blip3d_weights("image_encoder", "DINOv3ViTModel", "fp32"),
+            "ss_decoder": blip3d_weights("ss_decoder", "SparseStructureDecoder", "fp16"),
+            "shape_decoder": blip3d_weights("shape_decoder", "FlexiDualGridVaeDecoder", "fp16"),
+            "tex_decoder": blip3d_weights("tex_decoder", "SparseUnetVaeDecoder", "fp16"),
+            "background_remover": blip3d_weights("background_remover", "BiRefNet", "fp16"),
+            "tokenizer": {
+                "path": "tokenizer/tokenizer.json",
+                "config": "tokenizer/tokenizer_config.json",
+            },
+        },
+        "loras": [],
+    }
+    write_pipeline_manifest(root, manifest)
 
 
 def download_file(url: str, dst: Path, quiet_progress: bool = False) -> None:
@@ -391,11 +472,11 @@ def download_batch(files: list[tuple[str, str, str]], root: Path, jobs: int) -> 
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Download Ion-Engine image and video checkpoints")
+    parser = argparse.ArgumentParser(description="Download Ion-Engine image, video and 3D checkpoints")
     parser.add_argument("--root", type=Path, default=Path("Z:/models"))
     parser.add_argument(
         "--only",
-        choices=["all", "qwen-image-2.1", "minimax-h3", "flux2-klein-base-9b"],
+        choices=["all", "qwen-image-2.1", "minimax-h3", "flux2-klein-base-9b", "blip-3d"],
         default="all",
     )
     parser.add_argument("--jobs", type=int, default=4, help="Concurrent file downloads")
@@ -415,6 +496,11 @@ def main() -> int:
         flux_dir = args.root / "flux2-klein-base-9b" / "ion-bf16"
         download_batch(FLUX2_KLEIN_9B_FILES, flux_dir, args.jobs)
         write_flux2_klein_manifest(flux_dir)
+
+    if args.only in ("all", "blip-3d"):
+        blip_dir = args.root / "blip-3d" / "ion-bf16"
+        download_batch(BLIP3D_FILES, blip_dir, args.jobs)
+        write_blip3d_manifest(blip_dir)
 
     print("All requested downloads complete.", flush=True)
     return 0

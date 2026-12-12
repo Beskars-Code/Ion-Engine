@@ -150,9 +150,10 @@ struct Rates {
     step: Option<f32>,
 }
 
-/// One denoising run, tracked from the first poll that saw it.
+/// Each sampling stage starts its own step counter within a job.
 struct DenoiseRun {
     job_id: String,
+    stage: String,
     since: Instant,
     first_step: u32,
 }
@@ -175,21 +176,22 @@ impl RateTracker {
         }
     }
 
-    /// Average steps per second since this run's first sighting; zero when nothing is denoising.
+    /// Average steps per second since the first poll of the current sampling stage.
     fn step_rate(&mut self, snapshot: &TelemetrySnapshot, at: Instant) -> f32 {
         let denoising = snapshot
             .engine
             .active_job
             .as_ref()
-            .filter(|job| job.stage == "denoising");
+            .filter(|job| job.stage == "denoising" || job.stage.starts_with("sampling_"));
         let Some(job) = denoising else {
             self.denoise = None;
             return 0.0;
         };
         let run = match self.denoise.take() {
-            Some(run) if run.job_id == job.job_id => run,
+            Some(run) if run.job_id == job.job_id && run.stage == job.stage => run,
             _ => DenoiseRun {
                 job_id: job.job_id.clone(),
+                stage: job.stage.clone(),
                 since: at,
                 first_step: job.step,
             },

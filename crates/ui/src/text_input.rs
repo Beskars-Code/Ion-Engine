@@ -91,11 +91,20 @@ pub enum TextInputEvent {
     Blur,
 }
 
+/// Characters an input accepts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputChars {
+    Any,
+    Digits,
+    /// Digits and a decimal point.
+    Decimal,
+}
+
 #[derive(Clone, Debug)]
 pub struct TextInputConfig {
     pub placeholder: SharedString,
     pub multiline: bool,
-    pub numeric_only: bool,
+    pub chars: InputChars,
     pub monospace: bool,
     pub font_size_px: f32,
     pub line_height_px: f32,
@@ -111,7 +120,7 @@ impl Default for TextInputConfig {
         Self {
             placeholder: SharedString::from(""),
             multiline: true,
-            numeric_only: false,
+            chars: InputChars::Any,
             monospace: false,
             font_size_px: 13.5,
             line_height_px: 20.0,
@@ -191,7 +200,11 @@ impl TextInput {
     }
 
     pub fn set_placeholder(&mut self, placeholder: impl Into<SharedString>, cx: &mut Context<Self>) {
-        self.config.placeholder = placeholder.into();
+        let placeholder = placeholder.into();
+        if self.config.placeholder == placeholder {
+            return;
+        }
+        self.config.placeholder = placeholder;
         cx.notify();
     }
 
@@ -243,10 +256,11 @@ impl TextInput {
 
     fn sanitize_text(&self, raw: &str) -> String {
         let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
-        if self.config.numeric_only {
+        let decimal = self.config.chars == InputChars::Decimal;
+        if self.config.chars != InputChars::Any {
             normalized
                 .chars()
-                .filter(|c| c.is_ascii_digit())
+                .filter(|c| c.is_ascii_digit() || (decimal && *c == '.'))
                 .collect()
         } else if self.config.multiline {
             normalized
@@ -823,7 +837,7 @@ impl EntityInputHandler for TextInput {
         cx: &mut Context<Self>,
     ) {
         let sanitized = self.sanitize_text(new_text);
-        if self.config.numeric_only && !new_text.is_empty() && sanitized.is_empty() {
+        if self.config.chars != InputChars::Any && !new_text.is_empty() && sanitized.is_empty() {
             return;
         }
         let range = range_utf16

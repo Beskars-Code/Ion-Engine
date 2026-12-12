@@ -61,7 +61,7 @@ impl IonStudioApp {
         )
     }
 
-    /// Chat, Image and Video open a creation view. Opening one never loads a model.
+    /// Chat, Image, Video and 3D open a creation view. Opening one never loads a model.
     fn navigation(&self, cx: &mut Context<Self>) -> Div {
         let mut nav = div().flex().flex_col().gap(px(2.0));
         for (kind, label) in VIEWS {
@@ -103,7 +103,7 @@ impl IonStudioApp {
             }))
     }
 
-    /// The images and clips this session made, newest first. Replies live in the chat thread.
+    /// The images, clips and meshes this session made, newest first. Replies live in the chat thread.
     fn history_section(&self, cx: &mut Context<Self>) -> Div {
         let shown = self.shown_item_id();
         let mut list = div()
@@ -231,7 +231,7 @@ fn heading(title: &'static str, aside: Option<Div>) -> Div {
         .children(aside)
 }
 
-/// An image's or clip's size and the results it was made from. Other artifacts are not
+/// An image's, clip's or mesh's size and the results it was made from. Other artifacts are not
 /// history entries.
 fn media_facts(item: &SessionItem) -> Option<String> {
     let size = match &item.artifact {
@@ -242,6 +242,7 @@ fn media_facts(item: &SessionItem) -> Option<String> {
             frames,
             ..
         } => format!("{width}x{height}  {frames}f"),
+        WorkflowArtifact::Mesh { faces, .. } => format!("{faces} faces"),
         WorkflowArtifact::Text { .. } | WorkflowArtifact::Audio { .. } => return None,
     };
     if item.parent_ids.is_empty() {
@@ -268,7 +269,7 @@ fn history_entry(index: usize, item: &SessionItem, facts: String, selected: bool
                 .flex()
                 .flex_col()
                 .gap(px(2.0))
-                .child(ui::ellipsized(item.prompt.clone()).text_size(px(12.0)))
+                .child(ui::ellipsized(item.title()).text_size(px(12.0)))
                 .child(
                     ui::ellipsized(facts)
                         .font_family(theme::mono_font())

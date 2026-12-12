@@ -147,6 +147,44 @@ impl KernelOps {
     }
 
     /// # Safety
+    /// `x`/`out` hold `[c, spatial_voxels]` F32 and `weight`/`bias` hold `[c]` F32.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn channel_layernorm_3d_f32(
+        &self,
+        stream: &Stream,
+        x: DevicePtr,
+        weight: DevicePtr,
+        bias: DevicePtr,
+        out: DevicePtr,
+        c: u32,
+        spatial_voxels: u32,
+        eps: f32,
+        apply_silu: bool,
+    ) -> Result<()> {
+        let func = self.vision.function(c"ion_channel_layernorm_3d_f32")?;
+        let (mut x_p, mut w_p, mut b_p, mut out_p) = (x.0, weight.0, bias.0, out.0);
+        let (mut c, mut voxels, mut eps, mut silu) =
+            (c, spatial_voxels, eps, u32::from(apply_silu));
+        let mut params = [
+            (&raw mut x_p).cast::<c_void>(),
+            (&raw mut w_p).cast::<c_void>(),
+            (&raw mut b_p).cast::<c_void>(),
+            (&raw mut out_p).cast::<c_void>(),
+            (&raw mut c).cast::<c_void>(),
+            (&raw mut voxels).cast::<c_void>(),
+            (&raw mut eps).cast::<c_void>(),
+            (&raw mut silu).cast::<c_void>(),
+        ];
+        let cfg = LaunchConfig {
+            grid: [spatial_voxels.div_ceil(BLOCK_1D), 1, 1],
+            block: [BLOCK_1D, 1, 1],
+            shared_mem_bytes: 0,
+        };
+        unsafe { func.launch(stream, cfg, &mut params)? };
+        Ok(())
+    }
+
+    /// # Safety
     /// Buffers must match the F32 shapes specified in `Conv3dArgs`.
     pub unsafe fn conv3d_f32(&self, stream: &Stream, args: &Conv3dArgs) -> Result<()> {
         let func = self.vision.function(c"ion_conv3d_f32")?;

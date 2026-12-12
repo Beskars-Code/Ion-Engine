@@ -1,4 +1,4 @@
-//! Unified model manifest covering text, image, and video checkpoints.
+//! Unified model manifest covering text, image, video, and 3D mesh checkpoints.
 //!
 //! Reads Ion's `ion_pipeline.json` (multi-component media models), Diffusers
 //! `model_index.json`, or standard HuggingFace `config.json` (text LLMs) into
@@ -24,6 +24,7 @@ pub enum ModelKind {
     Text,
     Image,
     Video,
+    Mesh,
 }
 
 /// Concrete actions a served model supports.
@@ -38,6 +39,10 @@ pub enum ModelCapability {
     ImageToVideo,
     FirstLastFrame,
     Audio,
+    #[serde(rename = "text_to_3d")]
+    TextTo3d,
+    #[serde(rename = "image_to_3d")]
+    ImageTo3d,
 }
 
 /// Default generation knobs advertised by `/v1/models` and `/v1/status`.
@@ -129,7 +134,7 @@ struct RawIonPipeline {
 
 impl ModelManifest {
     /// Opens a checkpoint specification (directory path or local HF cache id)
-    /// and determines whether it is a text, image, or video model.
+    /// and determines whether it is a text, image, video, or mesh model.
     pub fn open(spec: &str) -> Result<Self> {
         let dir = ModelDir::resolve(spec)?;
         Self::from_dir(dir.root())

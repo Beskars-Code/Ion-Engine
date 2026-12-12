@@ -15,8 +15,33 @@ use crate::media::streaming::{
     GpuBuffer, LoadedLinear, bf16_bytes_to_f32, f32_to_bf16_bytes, load_bf16_vec_checked,
 };
 
-const IMAGENET_MEAN: [f32; 3] = [0.481_454_66, 0.457_827_5, 0.408_210_73];
-const IMAGENET_STD: [f32; 3] = [0.268_629_55, 0.261_302_6, 0.275_777_1];
+/// How a model's image processor turns an input image into ViT pixels.
+#[derive(Clone, Copy, Debug)]
+pub struct VisionPreprocess {
+    pub mean: [f32; 3],
+    pub std: [f32; 3],
+    /// Pixel-area window the image is scaled into before patching.
+    pub min_pixels: u64,
+    pub max_pixels: u64,
+}
+
+impl VisionPreprocess {
+    /// CLIP statistics and the 384^2 to 768^2 window of the image and video pipelines.
+    pub const CLIP_WINDOW: Self = Self {
+        mean: [0.481_454_66, 0.457_827_5, 0.408_210_73],
+        std: [0.268_629_55, 0.261_302_6, 0.275_777_1],
+        min_pixels: 384 * 384,
+        max_pixels: 768 * 768,
+    };
+
+    /// Defaults of the released Qwen3-VL processor.
+    pub const QWEN3_VL: Self = Self {
+        mean: [0.5; 3],
+        std: [0.5; 3],
+        min_pixels: 256 * 256,
+        max_pixels: 4096 * 4096,
+    };
+}
 
 /// Visual embeddings produced for one input image.
 pub struct EncodedImage {
@@ -36,6 +61,7 @@ impl EncodedImage {
 }
 
 /// Encodes one input image through the 27-layer Qwen3-VL ViT on GPU.
+#[allow(clippy::too_many_arguments)]
 pub fn encode_image_vit(
     cfg: &Qwen3VlVisionConfig,
     weights: &WeightIndex,
@@ -44,16 +70,19 @@ pub fn encode_image_vit(
     linear: &MediaLinearRunner,
     stream: &Stream,
     image: &ImageBuffer,
+    preprocess: &VisionPreprocess,
 ) -> Result<EncodedImage> {
     let unit = (cfg.patch_size * cfg.spatial_merge_size) as u32;
-    let (tw, th) = smart_resize_dims(image.width, image.height, unit, 384 * 384, 768 * 768);
+    let (min_px, max_px) = (preprocess.min_pixels, preprocess.max_pixels);
+    let (tw, th) = smart_resize_dims(image.width, image.height, unit, min_px, max_px);
     let resized = resize_image(image, tw, th)?;
     let grid_h = (th as usize) / cfg.patch_size;
     let grid_w = (tw as usize) / cfg.patch_size;
     let num_patches = grid_h * grid_w;
     let merge = cfg.spatial_merge_size;
 
-    let patches_bf16 = extract_patches_bf16(&resized, cfg.patch_size, cfg.temporal_patch_size, merge);
+    let patches_bf16 =
+        extract_patches_bf16(&resized, cfg.patch_size, cfg.temporal_patch_size, merge, preprocess);
     let patch_dim = cfg.in_channels * cfg.temporal_patch_size * cfg.patch_size * cfg.patch_size;
     let d = cfg.hidden_size;
 
@@ -339,7 +368,8 @@ fn run_merger(
             },
         )?;
         linear.forward(ops, stream, &fc1.weight, norm_out.ptr(), mid.ptr(), merged_tokens, &[])?;
-        ops.gelu_tanh_inplace_bf16(stream, mid.ptr(), (merged_tokens * merged_dim) as u64)?;
+        // The merger's activation is exact GELU, unlike the blocks' tanh form.
+        ops.gelu_erf_inplace_bf16(stream, mid.ptr(), (merged_tokens * merged_dim) as u64)?;
         linear.forward(ops, stream, &fc2.weight, mid.ptr(), out.ptr(), merged_tokens, &[])?;
     }
     stream.synchronize()?;
@@ -432,7 +462,13 @@ fn smart_resize_dims(w: u32, h: u32, unit: u32, min_px: u64, max_px: u64) -> (u3
 }
 
 /// Extracts `[num_patches, C * T * P * P]` patches in 2x2 spatial-merge block order.
-fn extract_patches_bf16(img: &ImageBuffer, patch: usize, temp_patch: usize, merge: usize) -> Vec<u8> {
+fn extract_patches_bf16(
+    img: &ImageBuffer,
+    patch: usize,
+    temp_patch: usize,
+    merge: usize,
+    preprocess: &VisionPreprocess,
+) -> Vec<u8> {
     let gh = (img.height as usize) / patch;
     let gw = (img.width as usize) / patch;
     let patch_dim = 3 * temp_patch * patch * patch;
@@ -449,8 +485,8 @@ fn extract_patches_bf16(img: &ImageBuffer, patch: usize, temp_patch: usize, merg
                             for dy in 0..patch {
                                 for dx in 0..patch {
                                     let idx = ((py0 + dy) * (img.width as usize) + (px0 + dx)) * 4 + c;
-                                    let v = (img.rgba[idx] as f32 / 255.0 - IMAGENET_MEAN[c])
-                                        / IMAGENET_STD[c];
+                                    let v = (img.rgba[idx] as f32 / 255.0 - preprocess.mean[c])
+                                        / preprocess.std[c];
                                     floats.push(v);
                                 }
                             }

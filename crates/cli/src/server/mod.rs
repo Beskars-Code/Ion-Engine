@@ -53,6 +53,7 @@ pub fn run_server(
             .route("/v1/images/generations", post(media_handlers::image_generations))
             .route("/v1/images/edits", post(media_handlers::image_edits))
             .route("/v1/videos/generations", post(media_handlers::video_generations))
+            .route("/v1/meshes/generations", post(media_handlers::mesh_generations))
             .route("/v1/jobs/{id}", get(media_handlers::get_job))
             .route("/v1/jobs/{id}/events", get(media_handlers::job_events))
             .route("/v1/jobs/{id}/cancel", post(media_handlers::cancel_job))

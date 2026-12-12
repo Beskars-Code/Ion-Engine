@@ -272,6 +272,27 @@ pub struct VideoGenerationApiResponse {
     pub preview_artifact_url: Option<String>,
 }
 
+#[derive(Deserialize)]
+pub struct MeshGenerationApiRequest {
+    #[serde(default)]
+    pub prompt: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Optional base64-encoded PNG/JPEG/WebP views of the object.
+    #[serde(default)]
+    pub input_images: Vec<String>,
+    #[serde(default)]
+    pub seed: Option<u64>,
+    #[serde(default)]
+    pub texture_size: Option<u32>,
+    #[serde(default)]
+    pub target_faces: Option<u32>,
+    #[serde(default)]
+    pub sampler: ion_engine::MeshSampling,
+    #[serde(default)]
+    pub async_job: Option<bool>,
+}
+
 #[derive(Serialize)]
 pub struct JobAcceptedResponse {
     pub job_id: String,
@@ -310,9 +331,40 @@ pub struct JobStatusResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fps: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub vertex_count: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub face_count: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub seed: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub elapsed_ms: Option<u64>,
+}
+
+impl JobStatusResponse {
+    /// A job that waits for the GPU: no progress, no result.
+    pub fn queued(job_id: String, model_id: String) -> Self {
+        Self {
+            job_id,
+            model_id,
+            status: "queued".to_owned(),
+            progress: None,
+            error: None,
+            artifact_id: None,
+            artifact_url: None,
+            audio_artifact_id: None,
+            audio_artifact_url: None,
+            preview_artifact_id: None,
+            preview_artifact_url: None,
+            width: None,
+            height: None,
+            frames: None,
+            fps: None,
+            vertex_count: None,
+            face_count: None,
+            seed: None,
+            elapsed_ms: None,
+        }
+    }
 }
 
 #[derive(Serialize)]

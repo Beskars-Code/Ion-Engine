@@ -42,6 +42,7 @@ pub struct RequestRecord {
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub frames: Option<u32>,
+    pub face_count: Option<u32>,
 }
 
 impl RequestRecord {
@@ -81,6 +82,7 @@ impl RequestRecord {
             width: None,
             height: None,
             frames: None,
+            face_count: None,
         }
     }
 
@@ -115,10 +117,14 @@ impl RequestRecord {
             output_tokens: None,
             ttft_ms: None,
             tok_s: None,
-            steps: progress.map(|event| event.total_steps),
+            // Mesh stages count steps independently. The last one only counts the bake.
+            steps: progress
+                .filter(|_| kind != ModelKind::Mesh)
+                .map(|event| event.total_steps),
             width: terminal.width,
             height: terminal.height,
             frames: terminal.frames,
+            face_count: terminal.face_count,
         })
     }
 

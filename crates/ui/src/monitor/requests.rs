@@ -16,7 +16,7 @@ const COLUMNS: [Column; 8] = [
     Column::number("Duration", 80.0),
     Column::number("First token", 80.0),
     Column::number("Input", 84.0),
-    Column::number("Output", 84.0),
+    Column::number("Output", 100.0),
     Column::number("Speed", 84.0),
 ];
 
@@ -98,10 +98,13 @@ fn input(request: &RequestRecord) -> Option<String> {
     Some(format!("{width}\u{d7}{height}"))
 }
 
-/// Generated tokens for text, frames for video, denoising steps for images.
+/// Generated tokens, mesh faces, video frames or image denoising steps.
 fn output(request: &RequestRecord) -> Option<String> {
     if let Some(tokens) = request.output_tokens {
         return Some(format!("{tokens} tok"));
+    }
+    if let Some(faces) = request.face_count {
+        return Some(format!("{faces} faces"));
     }
     if let Some(frames) = request.frames.filter(|frames| *frames > 1) {
         return Some(format!("{frames} frames"));

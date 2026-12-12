@@ -25,14 +25,15 @@ use ion_engine::{WorkflowArtifact, WorkflowStage};
 use ion_model::{ModelCapability, ModelKind};
 
 use crate::client::{
-    CompletedMediaJob, ImageJobParams, JobProgressUpdate, ServedModel, ServedStatus, StudioClient,
-    VideoJobParams,
+    CompletedMediaJob, ImageJobParams, JobProgressUpdate, MeshJobParams, ServedModel, ServedStatus,
+    StudioClient, VideoJobParams,
 };
-use crate::draft::ModeDraft;
+use crate::draft::{MESH_STAGES, ModeDraft};
 use crate::media::{AudioPlayer, DecodedVideoFrame, decode_avi_frames, extract_wav_waveform};
+use crate::mesh_view::{MeshModel, MeshView};
 use crate::monitor::{MonitorEvent, MonitorView};
 use crate::telemetry::TelemetryStore;
-use crate::text_input::{TextInput, TextInputConfig, TextInputEvent};
+use crate::text_input::{InputChars, TextInput, TextInputConfig, TextInputEvent};
 use crate::theme;
 use crate::workflow::{AttachedImage, SessionItem, WorkflowSession, decode_render_image};
 
@@ -43,10 +44,11 @@ const BOOT_GRACE: Duration = Duration::from_secs(6);
 const COLUMN_WIDTH: f32 = 840.0;
 
 /// The creation views in navigation order, each with the kind of model that serves it.
-const VIEWS: [(ModelKind, &str); 3] = [
+const VIEWS: [(ModelKind, &str); 4] = [
     (ModelKind::Text, "Chat"),
     (ModelKind::Image, "Image"),
     (ModelKind::Video, "Video"),
+    (ModelKind::Mesh, "3D"),
 ];
 
 actions!(ion_studio, [FocusNext, FocusPrev]);
@@ -71,7 +73,7 @@ struct ChatEntry {
 /// What the main area shows.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
-    /// A creation view. `selected_kind` says whether it is Chat, Image or Video.
+    /// A creation view. `selected_kind` says whether it is Chat, Image, Video or 3D.
     Studio,
     Monitor,
 }
@@ -112,6 +114,7 @@ enum BgUpdate {
         job: CompletedMediaJob,
         preview_image: Option<Arc<RenderImage>>,
         video_frames: Vec<DecodedVideoFrame>,
+        mesh: Option<Arc<MeshModel>>,
         waveform_bars: Vec<f32>,
         audio_duration_secs: f32,
     },
@@ -132,6 +135,8 @@ pub struct IonStudioApp {
     prompt_input: Entity<TextInput>,
     negative_input: Entity<TextInput>,
     seed_input: Entity<TextInput>,
+    /// The 3D guidance of each flow stage, in `MESH_STAGES` order.
+    guidance_inputs: [Entity<TextInput>; 3],
     // Server catalog vs resident GPU state (decoupled so UI switching never stalls VRAM).
     connected: bool,
     autostarted_at: Option<Instant>,
@@ -175,6 +180,7 @@ pub struct IonStudioApp {
     last_frame_advance: Instant,
     audio_player: AudioPlayer,
     audio_playhead: Option<f32>,
+    mesh_view: Entity<MeshView>,
     // Background worker inbox polled on a lightweight UI timer.
     inbox: Arc<Mutex<Vec<BgUpdate>>>,
 }
@@ -193,7 +199,7 @@ impl IonStudioApp {
                 TextInputConfig {
                     placeholder: prompt_placeholder(ModelKind::Image).into(),
                     multiline: true,
-                    numeric_only: false,
+                    chars: InputChars::Any,
                     monospace: false,
                     font_size_px: 14.0,
                     line_height_px: 22.0,
@@ -211,7 +217,7 @@ impl IonStudioApp {
                     placeholder: "Things to avoid"
                         .into(),
                     multiline: true,
-                    numeric_only: false,
+                    chars: InputChars::Any,
                     monospace: false,
                     font_size_px: 12.5,
                     line_height_px: 18.0,
@@ -228,7 +234,7 @@ impl IonStudioApp {
                 TextInputConfig {
                     placeholder: "random".into(),
                     multiline: false,
-                    numeric_only: true,
+                    chars: InputChars::Digits,
                     monospace: true,
                     font_size_px: 12.0,
                     line_height_px: 18.0,
@@ -291,12 +297,50 @@ impl IonStudioApp {
             },
         );
 
+        let guidance_inputs: [Entity<TextInput>; 3] = std::array::from_fn(|index| {
+            cx.new(|cx| {
+                TextInput::new(
+                    TextInputConfig {
+                        multiline: false,
+                        chars: InputChars::Decimal,
+                        monospace: true,
+                        font_size_px: 12.0,
+                        line_height_px: 18.0,
+                        max_lines: 1,
+                        tab_index: 4 + index as isize,
+                        ..TextInputConfig::default()
+                    },
+                    cx,
+                )
+            })
+        });
+        let mut subscriptions = vec![sub_prompt, sub_neg, sub_seed];
+        for (input, (stage, _)) in guidance_inputs.iter().zip(MESH_STAGES) {
+            subscriptions.push(cx.subscribe_in(
+                input,
+                window,
+                move |this, input, ev: &TextInputEvent, window, cx| match ev {
+                    TextInputEvent::Change => {
+                        let guidance = input.read(cx).text().parse().ok();
+                        this.draft_mut().mesh_sampler.stage_mut(stage).guidance = guidance;
+                        cx.notify();
+                    }
+                    TextInputEvent::Submit => this.submit_prompt(cx),
+                    TextInputEvent::Blur => {
+                        window.focus(&this.focus_handle);
+                        cx.notify();
+                    }
+                },
+            ));
+        }
+
         prompt_input.update(cx, |ti, cx| ti.focus(window, cx));
 
         let mut drafts = HashMap::new();
         drafts.insert(ModelKind::Image, ModeDraft::for_kind(ModelKind::Image));
         drafts.insert(ModelKind::Video, ModeDraft::for_kind(ModelKind::Video));
         drafts.insert(ModelKind::Text, ModeDraft::for_kind(ModelKind::Text));
+        drafts.insert(ModelKind::Mesh, ModeDraft::for_kind(ModelKind::Mesh));
 
         let telemetry = cx.new(|cx| TelemetryStore::new(client.clone(), cx));
         let monitor = cx.new(|cx| MonitorView::new(telemetry.clone(), cx));
@@ -304,17 +348,19 @@ impl IonStudioApp {
         let sub_monitor = cx.subscribe(&monitor, |this, _, event: &MonitorEvent, cx| {
             this.on_monitor_event(event, cx);
         });
+        subscriptions.extend([sub_telemetry, sub_monitor]);
 
         let mut app = Self {
             client,
             focus_handle,
-            _subscriptions: vec![sub_prompt, sub_neg, sub_seed, sub_telemetry, sub_monitor],
+            _subscriptions: subscriptions,
             page: Page::Studio,
             telemetry,
             monitor,
             prompt_input,
             negative_input,
             seed_input,
+            guidance_inputs,
             connected: false,
             autostarted_at: autostarted.then(Instant::now),
             models: Vec::new(),
@@ -353,6 +399,7 @@ impl IonStudioApp {
             last_frame_advance: Instant::now(),
             audio_player: AudioPlayer::default(),
             audio_playhead: None,
+            mesh_view: cx.new(|_| MeshView::new()),
             inbox: Arc::new(Mutex::new(Vec::new())),
         };
         app.spawn_refresh();
@@ -417,6 +464,11 @@ impl IonStudioApp {
             self.seed_input.update(cx, |ti, cx| {
                 ti.tick_blink(cx);
             });
+            for input in &self.guidance_inputs {
+                input.update(cx, |ti, cx| {
+                    ti.tick_blink(cx);
+                });
+            }
         }
     }
 
@@ -424,6 +476,10 @@ impl IonStudioApp {
         self.prompt_input.read(cx).is_focused(window)
             || self.negative_input.read(cx).is_focused(window)
             || self.seed_input.read(cx).is_focused(window)
+            || self
+                .guidance_inputs
+                .iter()
+                .any(|input| input.read(cx).is_focused(window))
     }
 
     fn draft(&self) -> &ModeDraft {
@@ -499,19 +555,28 @@ impl IonStudioApp {
         !self.text_run_active() && self.first_model_of_kind(ModelKind::Text).is_some()
     }
 
+    /// Views replace the text prompt for mesh reconstruction. Keep the text as a draft.
+    fn using_mesh_views(&self) -> bool {
+        self.selected_kind == ModelKind::Mesh && !self.draft().attached.is_empty()
+    }
+
     fn can_submit(&self, cx: &App) -> bool {
         self.connected
             && !self.running
             && !self.selected_model_id.is_empty()
-            && !self.prompt_input.read(cx).text().trim().is_empty()
+            && (self.using_mesh_views() || !self.prompt_input.read(cx).text().trim().is_empty())
     }
 
     fn focus_prompt(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.using_mesh_views() {
+            window.focus(&self.focus_handle);
+            return;
+        }
         self.prompt_input
             .update(cx, |input, cx| input.focus(window, cx));
     }
 
-    /// Opens Chat, Image or Video with the model last used there. Nothing is loaded.
+    /// Opens Chat, Image, Video or 3D with the model last used there. Nothing is loaded.
     fn open_creation_view(&mut self, kind: ModelKind, window: &mut Window, cx: &mut Context<Self>) {
         self.page = Page::Studio;
         self.show_model_menu = false;
@@ -842,6 +907,7 @@ impl IonStudioApp {
                         preview_png: None,
                         preview_image: None,
                         video_frames: Vec::new(),
+                        mesh: None,
                         waveform_bars: Vec::new(),
                         wav_bytes: None,
                         audio_duration_secs: 0.0,
@@ -876,6 +942,7 @@ impl IonStudioApp {
                 job,
                 preview_image,
                 video_frames,
+                mesh,
                 waveform_bars,
                 audio_duration_secs,
             } => {
@@ -905,6 +972,14 @@ impl IonStudioApp {
                         },
                         WorkflowStage::DecodeVideo,
                     ),
+                    ModelKind::Mesh => (
+                        WorkflowArtifact::Mesh {
+                            artifact_id: job.artifact_id.clone(),
+                            vertices: job.vertex_count,
+                            faces: job.face_count,
+                        },
+                        WorkflowStage::DecodeMesh,
+                    ),
                     ModelKind::Text => (
                         WorkflowArtifact::Text {
                             content: String::new(),
@@ -928,6 +1003,7 @@ impl IonStudioApp {
                         preview_png: job.preview_png,
                         preview_image,
                         video_frames,
+                        mesh,
                         waveform_bars,
                         wav_bytes: wav_bytes.clone(),
                         audio_duration_secs,
@@ -1209,10 +1285,9 @@ impl IonStudioApp {
             cx.notify();
             return;
         }
-        if let Some(path) = rfd::FileDialog::new()
-            .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
-            .pick_file()
-        {
+        let dialog =
+            rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "webp"]);
+        if let Some(path) = dialog.pick_file() {
             match fs::read(&path) {
                 Ok(bytes) => {
                     let dims = match ion_engine::media::codec::inspect_image_dimensions(&bytes) {
@@ -1372,11 +1447,10 @@ impl IonStudioApp {
         let Some(url) = item.artifact_url else {
             return;
         };
-        let is_video = matches!(item.artifact, WorkflowArtifact::Video { .. });
-        let (ext, filter_name) = if is_video {
-            ("avi", "MJPEG AVI Video")
-        } else {
-            ("png", "PNG Image")
+        let (ext, filter_name) = match item.artifact {
+            WorkflowArtifact::Video { .. } => ("avi", "MJPEG AVI Video"),
+            WorkflowArtifact::Mesh { .. } => ("glb", "glTF Binary"),
+            _ => ("png", "PNG Image"),
         };
         let Some(dest) = rfd::FileDialog::new()
             .add_filter(filter_name, &[ext])
@@ -1414,11 +1488,14 @@ impl IonStudioApp {
     }
 
     fn submit_prompt(&mut self, cx: &mut Context<Self>) {
-        let prompt = self.prompt_input.read(cx).text().trim().to_owned();
-        if self.running || prompt.is_empty() || !self.connected || self.selected_model_id.is_empty()
-        {
+        if !self.can_submit(cx) {
             return;
         }
+        let prompt = if self.using_mesh_views() {
+            String::new()
+        } else {
+            self.prompt_input.read(cx).text().trim().to_owned()
+        };
         let neg_raw = self.negative_input.read(cx).text().trim().to_owned();
         let seed_raw = self.seed_input.read(cx).text().trim().to_owned();
         self.draft_mut().prompt = self.prompt_input.read(cx).text().to_owned();
@@ -1467,6 +1544,7 @@ impl IonStudioApp {
                 "{}x{}  {}f @ {}fps  {}s  CFG {:.1}",
                 d.width, d.height, d.frames, d.fps, d.steps, d.guidance
             ),
+            ModelKind::Mesh => d.compact_summary(ModelKind::Mesh, false),
             ModelKind::Text => model_id.clone(),
         };
 
@@ -1614,6 +1692,7 @@ impl IonStudioApp {
                                 job,
                                 preview_image,
                                 video_frames: Vec::new(),
+                                mesh: None,
                                 waveform_bars: Vec::new(),
                                 audio_duration_secs: 0.0,
                             }
@@ -1706,10 +1785,64 @@ impl IonStudioApp {
                                 job,
                                 preview_image,
                                 video_frames,
+                                mesh: None,
                                 waveform_bars,
                                 audio_duration_secs,
                             }
                         }
+                        Err(e) => BgUpdate::JobError(e.to_string()),
+                    };
+                    inbox.lock().unwrap().push(msg);
+                });
+            }
+            ModelKind::Mesh => {
+                self.progress = Some(JobProgressUpdate {
+                    stage: initial_stage.to_owned(),
+                    step: 0,
+                    total_steps: 0,
+                    vram_mib: self.status.vram_used_bytes / (1024 * 1024),
+                    vram_total_mib: self.status.vram_total_bytes / (1024 * 1024),
+                    elapsed_ms: 0,
+                    message: initial_msg,
+                    preview_png: None,
+                });
+                let params = MeshJobParams {
+                    model_id,
+                    prompt: prompt.clone(),
+                    input_pngs: d.attached.iter().map(|a| a.png_bytes.clone()).collect(),
+                    seed: d.parsed_seed(),
+                    texture_size: d.texture_size,
+                    target_faces: d.target_faces,
+                    sampler: d.mesh_sampler,
+                };
+                std::thread::spawn(move || {
+                    let inbox_id = Arc::clone(&inbox);
+                    let inbox_cb = Arc::clone(&inbox);
+                    let res = client.run_mesh_job(
+                        &params,
+                        move |jid| inbox_id.lock().unwrap().push(BgUpdate::JobStarted(jid)),
+                        move |p| {
+                            let preview_image =
+                                p.preview_png.as_deref().and_then(decode_render_image);
+                            inbox_cb.lock().unwrap().push(BgUpdate::MediaProgress {
+                                update: p,
+                                preview_image,
+                            });
+                        },
+                    );
+                    let msg = match res.and_then(mesh_done) {
+                        Ok((job, model)) => BgUpdate::MediaDone {
+                            prompt,
+                            negative_prompt: None,
+                            kind: ModelKind::Mesh,
+                            input_node_ids,
+                            job,
+                            preview_image: Some(model.thumbnail()),
+                            video_frames: Vec::new(),
+                            mesh: Some(Arc::new(model)),
+                            waveform_bars: Vec::new(),
+                            audio_duration_secs: 0.0,
+                        },
                         Err(e) => BgUpdate::JobError(e.to_string()),
                     };
                     inbox.lock().unwrap().push(msg);
@@ -1783,7 +1916,16 @@ fn prompt_placeholder(kind: ModelKind) -> &'static str {
         ModelKind::Text => "Message",
         ModelKind::Image => "Describe the image",
         ModelKind::Video => "Describe the scene and its motion",
+        ModelKind::Mesh => "Describe the object or attach views",
     }
+}
+
+/// Decodes a finished mesh job's GLB for the 3D view.
+fn mesh_done(job: CompletedMediaJob) -> anyhow::Result<(CompletedMediaJob, MeshModel)> {
+    let glb = job.glb_bytes.as_deref().unwrap_or_default();
+    let model = MeshModel::from_glb(glb)
+        .map_err(|e| anyhow::anyhow!("Cannot read the generated mesh: {e}"))?;
+    Ok((job, model))
 }
 
 /// The creation view a generated artifact belongs to. Replies and audio have no stage.
@@ -1791,6 +1933,7 @@ fn media_kind(artifact: &WorkflowArtifact) -> Option<ModelKind> {
     match artifact {
         WorkflowArtifact::Image { .. } => Some(ModelKind::Image),
         WorkflowArtifact::Video { .. } => Some(ModelKind::Video),
+        WorkflowArtifact::Mesh { .. } => Some(ModelKind::Mesh),
         WorkflowArtifact::Text { .. } | WorkflowArtifact::Audio { .. } => None,
     }
 }
@@ -1823,7 +1966,7 @@ impl Focusable for IonStudioApp {
 }
 
 impl IonStudioApp {
-    /// Chat, Image or Video: the content, then the notices and the composer in one column.
+    /// Chat, Image, Video or 3D: the content, then the notices and the composer in one column.
     fn render_creation_view(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let content = if self.selected_kind == ModelKind::Text {
             self.render_chat(cx).into_any_element()

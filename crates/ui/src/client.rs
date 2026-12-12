@@ -8,6 +8,7 @@ use std::time::Duration;
 use anyhow::{Context, anyhow, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use ion_engine::MeshSampling;
 use ion_model::{MediaDefaults, ModelCapability, ModelKind};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -44,12 +45,16 @@ impl ServedModel {
     pub fn supports_input_images(&self) -> bool {
         self.has_capability(ModelCapability::ImageEdit)
             || self.has_capability(ModelCapability::ImageToVideo)
+            || self.has_capability(ModelCapability::ImageTo3d)
     }
 
     pub fn max_attachments(&self) -> usize {
         match self.kind {
             Some(ModelKind::Image) if self.has_capability(ModelCapability::ImageEdit) => 3,
             Some(ModelKind::Video) if self.has_capability(ModelCapability::ImageToVideo) => 4,
+            Some(ModelKind::Mesh) if self.has_capability(ModelCapability::ImageTo3d) => {
+                ion_engine::media::mesh::MAX_MESH_VIEWS
+            }
             _ => 0,
         }
     }
@@ -138,10 +143,13 @@ pub struct CompletedMediaJob {
     pub preview_png: Option<Vec<u8>>,
     pub avi_bytes: Option<Vec<u8>>,
     pub wav_bytes: Option<Vec<u8>>,
+    pub glb_bytes: Option<Vec<u8>>,
     pub width: u32,
     pub height: u32,
     pub frames: u32,
     pub fps: u32,
+    pub vertex_count: u32,
+    pub face_count: u32,
     pub seed: Option<u64>,
     pub elapsed_ms: u64,
 }
@@ -183,6 +191,17 @@ pub struct VideoJobParams {
     pub audio: bool,
     pub seed: Option<u64>,
     pub lora: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct MeshJobParams {
+    pub model_id: String,
+    pub prompt: String,
+    pub input_pngs: Vec<Vec<u8>>,
+    pub seed: Option<u64>,
+    pub texture_size: u32,
+    pub target_faces: u32,
+    pub sampler: MeshSampling,
 }
 
 #[derive(Clone, Debug)]
@@ -425,6 +444,37 @@ impl StudioClient {
         self.stream_media_job(job_id, on_progress)
     }
 
+    pub fn run_mesh_job<F, J>(
+        &self,
+        params: &MeshJobParams,
+        mut on_job_id: J,
+        on_progress: F,
+    ) -> anyhow::Result<CompletedMediaJob>
+    where
+        F: FnMut(JobProgressUpdate),
+        J: FnMut(String),
+    {
+        let encoded: Vec<String> = params.input_pngs.iter().map(|b| BASE64.encode(b)).collect();
+        let body = json!({
+            "model": params.model_id,
+            "prompt": params.prompt,
+            "input_images": encoded,
+            "seed": params.seed,
+            "texture_size": params.texture_size,
+            "target_faces": params.target_faces,
+            "sampler": params.sampler,
+            "async_job": true,
+        });
+        let accepted = self.post_json("/v1/meshes/generations", &body)?;
+        let job_id = accepted["job_id"]
+            .as_str()
+            .ok_or_else(|| anyhow!("missing job_id: {accepted}"))?;
+        on_job_id(job_id.to_owned());
+        let mut job = self.stream_media_job(job_id, on_progress)?;
+        job.glb_bytes = Some(self.download_artifact(&job.artifact_url)?);
+        Ok(job)
+    }
+
     pub fn cancel_job(&self, job_id: &str) -> anyhow::Result<()> {
         let _ = self.post_json(&format!("/v1/jobs/{job_id}/cancel"), &json!({}))?;
         Ok(())
@@ -523,10 +573,13 @@ impl StudioClient {
                         preview_png,
                         avi_bytes,
                         wav_bytes,
+                        glb_bytes: None,
                         width: val["width"].as_u64().unwrap_or(0) as u32,
                         height: val["height"].as_u64().unwrap_or(0) as u32,
                         frames,
                         fps: val["fps"].as_u64().unwrap_or(24) as u32,
+                        vertex_count: val["vertex_count"].as_u64().unwrap_or(0) as u32,
+                        face_count: val["face_count"].as_u64().unwrap_or(0) as u32,
                         seed: val["seed"].as_u64(),
                         elapsed_ms: val["elapsed_ms"].as_u64().unwrap_or(0),
                     });

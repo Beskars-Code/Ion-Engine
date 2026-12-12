@@ -1,0 +1,17 @@
+[package]
+name = "ion-mesh"
+description = "CPU mesh pipeline for 3D generative models: voxels to mesh, cleanup, simplification, texture bake, GLB, software rendering."
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+glam.workspace = true
+image.workspace = true
+rayon.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+gltf = { version = "1", default-features = false, features = ["import"] }

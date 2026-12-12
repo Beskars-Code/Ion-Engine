@@ -1,6 +1,6 @@
 //! Parameterized `Qwen3-VL` multimodal text/vision encoder shared by
-//! `Qwen-Image-2.1` (8B, 36 layers, INT8 ConvRot) and `MiniMax-H3` (32B,
-//! 50 layers, NVFP4-AWQ).
+//! `Qwen-Image-2.1` (8B, 36 layers, INT8 ConvRot), `MiniMax-H3` (32B,
+//! 50 layers, NVFP4-AWQ) and `BLIP-3D` (2B, 28 layers, BF16).
 //!
 //! Streams one transformer layer at a time into GPU VRAM so even the 15.69 GB
 //! `Qwen3-VL-32B` encoder runs in under ~1.2 GB peak VRAM on an RTX 5080.
@@ -14,7 +14,9 @@ use ion_hal::{DevicePtr, Stream};
 use ion_kernels::KernelOps;
 use ion_kernels::linear::{MediaLinearRunner, MediaLinearWeight};
 use ion_kernels::ops::{AttentionMaskMode, DenseSdpaArgs, RmsNormArgs, RopeTableArgs};
-use ion_model::{Dtype, QuantScheme, Qwen3VlConfig, Tokenizer, WeightIndex, tensor_quant_scheme};
+use ion_model::{
+    ChatMessage, Dtype, QuantScheme, Qwen3VlConfig, Tokenizer, WeightIndex, tensor_quant_scheme,
+};
 
 use crate::error::{EngineError, Result};
 use crate::media::ImageBuffer;
@@ -23,7 +25,7 @@ use crate::media::streaming::{
 };
 
 use self::mrope::{build_mrope_tables, build_qwen3vl_positions};
-use self::vision::{EncodedImage, encode_image_vit};
+use self::vision::{EncodedImage, VisionPreprocess, encode_image_vit};
 
 /// Prompt formatting mode for Qwen3-VL conditioning.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,6 +34,28 @@ pub enum Qwen3VlPromptStyle {
     QwenImage21,
     /// `MiniMax-H3`: raw prompt + optional vision tags, final-layer hidden states.
     MiniMaxH3,
+    /// `BLIP-3D`: one ChatML user turn whose `<|image_pad|>` markers expand to the
+    /// matching image's tokens, final-layer hidden states after the final norm.
+    Blip3d,
+}
+
+impl Qwen3VlPromptStyle {
+    fn applies_final_norm(self) -> bool {
+        matches!(self, Self::MiniMaxH3 | Self::Blip3d)
+    }
+
+    fn vision_preprocess(self) -> VisionPreprocess {
+        match self {
+            Self::QwenImage21 | Self::MiniMaxH3 => VisionPreprocess::CLIP_WINDOW,
+            Self::Blip3d => VisionPreprocess::QWEN3_VL,
+        }
+    }
+
+    /// BLIP-3D reads the image rows themselves, and FP8 keys and values move
+    /// them far more than they move a pooled prompt embedding.
+    fn needs_exact_attention(self) -> bool {
+        matches!(self, Self::Blip3d)
+    }
 }
 
 /// Output of one Qwen3-VL encoding pass.
@@ -43,6 +67,10 @@ pub struct Qwen3VlOutput {
     pub hidden_size: usize,
     /// True at `<|image_pad|>` positions in `hidden_bf16` (used by Qwen-Image-2.1).
     pub image_pad_mask: Vec<bool>,
+    /// Token id behind each row of `hidden_bf16` (BLIP-3D filters rows by id).
+    pub token_ids: Vec<u32>,
+    /// Merged token grid `(rows, cols)` of each input image, in prompt order.
+    pub image_grids: Vec<(usize, usize)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -181,6 +209,10 @@ impl Qwen3VlEncoder {
         &self.cfg
     }
 
+    pub fn tokenizer(&self) -> &Tokenizer {
+        &self.tokenizer
+    }
+
     /// Encodes `prompt` and optional `images` on GPU via `ops` and `linear`,
     /// releasing all temporary GPU buffers before returning.
     pub fn encode(
@@ -202,10 +234,11 @@ impl Qwen3VlEncoder {
                 linear,
                 stream,
                 img,
+                &style.vision_preprocess(),
             )?);
         }
 
-        let (token_ids, drop_prefix) = self.build_token_sequence(prompt, &encoded_imgs, style);
+        let (token_ids, drop_prefix) = self.build_token_sequence(prompt, &encoded_imgs, style)?;
         let seq_len = token_ids.len();
         let h_dim = self.cfg.text_config.hidden_size;
 
@@ -282,6 +315,7 @@ impl Qwen3VlEncoder {
                     &up_buf,
                     cos_gpu.ptr(),
                     sin_gpu.ptr(),
+                    style.needs_exact_attention(),
                 )?;
                 staging.end_compute(cur_slot, stream)?;
 
@@ -317,10 +351,10 @@ impl Qwen3VlEncoder {
             staging.finish(stream)?;
         }
 
-        // Apply final RMSNorm only for MiniMax-H3 when `model.norm.weight` is present;
-        // Qwen-Image-2.1 specifically bypasses `text_model.norm` (diffusers hook).
+        // Apply the final RMSNorm when `model.norm.weight` is present, except for
+        // Qwen-Image-2.1, which specifically bypasses `text_model.norm` (diffusers hook).
         let final_norm_key = format!("{}norm.weight", self.text_prefix);
-        if style == Qwen3VlPromptStyle::MiniMaxH3 {
+        if style.applies_final_norm() {
             if let Some(nw) = load_optional_bf16_vec(&self.weights, &final_norm_key, h_dim)? {
                 unsafe {
                     ops.rmsnorm(
@@ -337,13 +371,33 @@ impl Qwen3VlEncoder {
                 }
                 stream.synchronize()?;
                 let raw = norm_buf.read_to_vec(seq_len * h_dim * 2)?;
-                return Ok(slice_output(raw, &token_ids, drop_prefix, h_dim, self.cfg.image_token_id));
+                return Ok(self.slice_output(raw, &token_ids, drop_prefix, &encoded_imgs));
             }
         }
 
         stream.synchronize()?;
         let raw = hidden.read_to_vec(seq_len * h_dim * 2)?;
-        Ok(slice_output(raw, &token_ids, drop_prefix, h_dim, self.cfg.image_token_id))
+        Ok(self.slice_output(raw, &token_ids, drop_prefix, &encoded_imgs))
+    }
+
+    fn slice_output(
+        &self,
+        raw: Vec<u8>,
+        token_ids: &[u32],
+        drop_prefix: usize,
+        imgs: &[EncodedImage],
+    ) -> Qwen3VlOutput {
+        let hidden_size = self.cfg.text_config.hidden_size;
+        let start = drop_prefix.min(token_ids.len());
+        let token_ids = token_ids[start..].to_vec();
+        Qwen3VlOutput {
+            hidden_bf16: raw[start * hidden_size * 2..].to_vec(),
+            seq_len: token_ids.len(),
+            hidden_size,
+            image_pad_mask: token_ids.iter().map(|&t| t == self.cfg.image_token_id).collect(),
+            token_ids,
+            image_grids: imgs.iter().map(|img| (img.merged_h, img.merged_w)).collect(),
+        }
     }
 
     fn build_token_sequence(
@@ -351,9 +405,9 @@ impl Qwen3VlEncoder {
         prompt: &str,
         imgs: &[EncodedImage],
         style: Qwen3VlPromptStyle,
-    ) -> (Vec<u32>, usize) {
+    ) -> Result<(Vec<u32>, usize)> {
         let safe_prompt = if prompt.is_empty() { " " } else { prompt };
-        match style {
+        let sequence = match style {
             Qwen3VlPromptStyle::QwenImage21 => {
                 let sys = "<|im_start|>system\nComprehend and analyze the provided prompt.<|im_end|>\n";
                 let sys_tokens = self.tokenizer.encode(sys);
@@ -384,7 +438,40 @@ impl Qwen3VlEncoder {
                 }
                 (ids, 0)
             }
+            Qwen3VlPromptStyle::Blip3d => (self.build_chat_turn_tokens(prompt, imgs)?, 0),
+        };
+        Ok(sequence)
+    }
+
+    /// Tokenizes one ChatML user turn plus the generation prompt (the released
+    /// Qwen3-VL template adds no default system turn) and expands the k-th
+    /// `<|image_pad|>` marker to the k-th image's merged token count.
+    fn build_chat_turn_tokens(&self, content: &str, imgs: &[EncodedImage]) -> Result<Vec<u32>> {
+        let turn = ChatMessage {
+            role: "user".to_owned(),
+            content: content.to_owned(),
+        };
+        let rendered = self.tokenizer.format_chat(&[turn], true);
+        let mut remaining = imgs.iter();
+        let mut ids = Vec::new();
+        for id in self.tokenizer.encode(&rendered) {
+            if id != self.cfg.image_token_id {
+                ids.push(id);
+                continue;
+            }
+            let img = remaining.next().ok_or_else(|| {
+                EngineError::InvalidMediaRequest(
+                    "prompt holds more <|image_pad|> markers than input images".into(),
+                )
+            })?;
+            ids.extend(std::iter::repeat_n(id, img.merged_tokens()));
         }
+        if remaining.next().is_some() {
+            return Err(EngineError::InvalidMediaRequest(
+                "prompt holds fewer <|image_pad|> markers than input images".into(),
+            ));
+        }
+        Ok(ids)
     }
 
     fn embed_tokens(&self, ops: &KernelOps, stream: &Stream, token_ids: &[u32]) -> Result<GpuBuffer> {
@@ -677,6 +764,7 @@ impl Qwen3VlEncoder {
         up_buf: &GpuBuffer,
         cos_ptr: DevicePtr,
         sin_ptr: DevicePtr,
+        exact_attention: bool,
     ) -> Result<()> {
         let tc = &self.cfg.text_config;
         unsafe {
@@ -743,22 +831,24 @@ impl Qwen3VlEncoder {
                     interleaved: false,
                 },
             )?;
-            ops.dense_sdpa_bf16(
-                stream,
-                &DenseSdpaArgs {
-                    q: q_buf.ptr(),
-                    k: k_buf.ptr(),
-                    v: v_buf.ptr(),
-                    out: attn_buf.ptr(),
-                    q_len: seq_len as u32,
-                    kv_len: seq_len as u32,
-                    q_heads: tc.num_attention_heads as u32,
-                    kv_heads: tc.num_key_value_heads as u32,
-                    head_dim: tc.head_dim as u32,
-                    scale: 1.0 / (tc.head_dim as f32).sqrt(),
-                    mask: AttentionMaskMode::Causal { q_offset: 0 },
-                },
-            )?;
+            let attention = DenseSdpaArgs {
+                q: q_buf.ptr(),
+                k: k_buf.ptr(),
+                v: v_buf.ptr(),
+                out: attn_buf.ptr(),
+                q_len: seq_len as u32,
+                kv_len: seq_len as u32,
+                q_heads: tc.num_attention_heads as u32,
+                kv_heads: tc.num_key_value_heads as u32,
+                head_dim: tc.head_dim as u32,
+                scale: 1.0 / (tc.head_dim as f32).sqrt(),
+                mask: AttentionMaskMode::Causal { q_offset: 0 },
+            };
+            if exact_attention {
+                ops.dense_sdpa_full_precision_bf16(stream, &attention)?;
+            } else {
+                ops.dense_sdpa_bf16(stream, &attention)?;
+            }
             linear.forward(ops, stream, &layer.o_proj, attn_buf.ptr(), proj_buf.ptr(), seq_len, &[])?;
             ops.add_inplace(
                 stream,
@@ -811,28 +901,6 @@ struct StagedTextLayer {
     gate_proj: MediaLinearWeight,
     up_proj: MediaLinearWeight,
     down_proj: MediaLinearWeight,
-}
-
-fn slice_output(
-    raw: Vec<u8>,
-    token_ids: &[u32],
-    drop_prefix: usize,
-    hidden_size: usize,
-    image_token_id: u32,
-) -> Qwen3VlOutput {
-    let start = drop_prefix.min(token_ids.len());
-    let row_bytes = hidden_size * 2;
-    let hidden_bf16 = raw[start * row_bytes..].to_vec();
-    let image_pad_mask = token_ids[start..]
-        .iter()
-        .map(|&t| t == image_token_id)
-        .collect();
-    Qwen3VlOutput {
-        hidden_bf16,
-        seq_len: token_ids.len() - start,
-        hidden_size,
-        image_pad_mask,
-    }
 }
 
 fn load_optional_bf16_vec(

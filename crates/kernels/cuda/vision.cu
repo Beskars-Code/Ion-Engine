@@ -116,6 +116,39 @@ extern "C" __global__ void ion_channel_rmsnorm_3d_f32(
     }
 }
 
+// Channel-axis LayerNorm (TRELLIS `ChannelLayerNorm32`: mean and variance over C per voxel,
+// affine `weight[C]` / `bias[C]`). Layout `[C, T, H, W]`, one thread per `(t, h, w)` voxel.
+extern "C" __global__ void ion_channel_layernorm_3d_f32(
+    const float* x,
+    const float* weight,
+    const float* bias,
+    float* out,
+    uint32_t c,
+    uint32_t spatial_voxels,
+    float eps,
+    uint32_t apply_silu
+) {
+    uint32_t v = blockIdx.x * blockDim.x + threadIdx.x;
+    if (v >= spatial_voxels) return;
+
+    float sum = 0.0f;
+    float sq = 0.0f;
+    for (uint32_t ch = 0; ch < c; ++ch) {
+        float val = x[static_cast<uint64_t>(ch) * spatial_voxels + v];
+        sum += val;
+        sq += val * val;
+    }
+    float mean = sum / static_cast<float>(c);
+    float var = fmaxf(sq / static_cast<float>(c) - mean * mean, 0.0f);
+    float inv_std = rsqrtf(var + eps);
+    for (uint32_t ch = 0; ch < c; ++ch) {
+        uint64_t pos = static_cast<uint64_t>(ch) * spatial_voxels + v;
+        float y = (x[pos] - mean) * inv_std * weight[ch] + bias[ch];
+        if (apply_silu) y = silu_f32(y);
+        out[pos] = y;
+    }
+}
+
 // General 3D Convolution (covers 2D with kt=1 and causal 3D with causal_t=1).
 // Input `[cin, tin, hin, win]`, Weight `[cout, cin, kt, kh, kw]`, Bias `[cout]` (nullable),
 // Output `[cout, tout, hout, wout]`.

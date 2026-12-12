@@ -46,18 +46,37 @@ fn pipeline_stages(
             }
             s
         }
+        ModelKind::Mesh => vec![
+            ("encoding_prompt", "Encode"),
+            ("sampling_structure", "Structure"),
+            ("decoding_structure", "Coarse shape"),
+            ("sampling_shape", "Shape"),
+            ("decoding_shape", "Geometry"),
+            ("sampling_texture", "Texture"),
+            ("decoding_texture", "Materials"),
+            ("building_mesh", "Mesh"),
+            ("baking_texture", "Bake"),
+        ],
     }
 }
 
 fn canonical_stage_key(stage: &str) -> &'static str {
     match stage {
-        "loading_encoder" | "encoding_prompt" => "encoding_prompt",
+        "loading_encoder" | "encoding_prompt" | "removing_background" => "encoding_prompt",
         "encoding_images" => "encoding_images",
         "loading_transformer" => "loading_transformer",
         "denoising" => "denoising",
         "loading_vae" => "loading_vae",
         "decoding_video" => "decoding_video",
         "decoding_audio" => "decoding_audio",
+        "sampling_structure" => "sampling_structure",
+        "decoding_structure" => "decoding_structure",
+        "sampling_shape" => "sampling_shape",
+        "decoding_shape" => "decoding_shape",
+        "sampling_texture" => "sampling_texture",
+        "decoding_texture" => "decoding_texture",
+        "building_mesh" => "building_mesh",
+        "baking_texture" => "baking_texture",
         "generating" => "generating",
         _ => "encoding_prompt",
     }
@@ -77,7 +96,7 @@ pub fn overall_progress_fraction(
     let key = canonical_stage_key(&progress.stage);
     let active_idx = stages.iter().position(|(k, _)| *k == key).unwrap_or(0);
     let n = stages.len().max(1) as f32;
-    let sub = if key == "denoising" && progress.total_steps > 0 {
+    let sub = if is_stepped(key) && progress.total_steps > 0 {
         (progress.step as f32 / progress.total_steps as f32).clamp(0.0, 1.0)
     } else if progress.stage == "loading_encoder" {
         0.25
@@ -85,6 +104,19 @@ pub fn overall_progress_fraction(
         0.5
     };
     ((active_idx as f32 + sub) / n).clamp(0.04, 0.99)
+}
+
+/// Stages that count steps: their progress and readout follow `step` of `total_steps`.
+fn is_stepped(stage: &str) -> bool {
+    matches!(
+        stage,
+        "denoising"
+            | "sampling_structure"
+            | "sampling_shape"
+            | "decoding_shape"
+            | "sampling_texture"
+            | "decoding_texture"
+    )
 }
 
 /// Renders the live pipeline stage strip, progress bar, and step and time readout.
@@ -158,7 +190,7 @@ fn stage_pills(kind: ModelKind, has_inputs: bool, has_audio: bool, stage: &str) 
 }
 
 fn strip_readout(progress: &JobProgressUpdate, live_elapsed_secs: f64) -> String {
-    let mut readout = if progress.stage == "denoising" && progress.total_steps > 0 {
+    let mut readout = if is_stepped(&progress.stage) && progress.total_steps > 0 {
         format!("Step {}/{}", progress.step, progress.total_steps)
     } else {
         human_stage_title(&progress.stage).to_owned()
@@ -237,6 +269,7 @@ fn live_title(kind: ModelKind, progress: &JobProgressUpdate, has_preview: bool) 
         (false, ..) => human_stage_title(&progress.stage),
         (true, true, _) => "Decoding final output",
         (true, false, ModelKind::Video) => "Live latent filmstrip",
+        (true, false, ModelKind::Mesh) => "Coarse shape",
         (true, false, _) => "Live latent preview",
     }
 }
@@ -271,11 +304,20 @@ pub fn human_stage_title(stage: &str) -> &'static str {
         "loading_encoder" => "Loading encoder",
         "encoding_prompt" => "Encoding prompt",
         "encoding_images" => "Encoding input images",
+        "removing_background" => "Removing background",
         "loading_transformer" => "Loading transformer",
         "denoising" => "Denoising",
         "loading_vae" => "Decoding image",
         "decoding_video" => "Decoding video",
         "decoding_audio" => "Decoding audio",
+        "sampling_structure" => "Sampling structure",
+        "decoding_structure" => "Decoding structure",
+        "sampling_shape" => "Sampling shape",
+        "decoding_shape" => "Decoding shape",
+        "sampling_texture" => "Sampling texture",
+        "decoding_texture" => "Decoding texture",
+        "building_mesh" => "Building mesh",
+        "baking_texture" => "Baking textures",
         "switching" => "Switching model",
         "generating" => "Generating",
         _ => "Working",

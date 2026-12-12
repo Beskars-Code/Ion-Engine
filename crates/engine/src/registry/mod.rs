@@ -17,7 +17,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{EngineError, Result};
 use crate::media::{
-    ImageOutput, ImageRequest, MediaPipeline, ProgressCallback, VideoOutput, VideoRequest,
+    ImageOutput, ImageRequest, MediaPipeline, MeshOutput, MeshRequest, ProgressCallback,
+    VideoOutput, VideoRequest,
 };
 
 /// Public model summary served by `GET /v1/models` and `GET /v1/status`.
@@ -32,7 +33,7 @@ pub struct ModelDescriptor {
     pub active: bool,
 }
 
-/// Catalog of registered text, image, and video checkpoints.
+/// Catalog of registered text, image, video, and mesh checkpoints.
 #[derive(Clone, Debug)]
 pub struct ModelRegistry {
     manifests: BTreeMap<String, ModelManifest>,
@@ -218,5 +219,18 @@ impl ResidencyManager {
         req.validate(&manifest)?;
         let pipeline = self.ensure_media_active(model_id)?;
         pipeline.generate_video(req, on_progress, cancel)
+    }
+
+    pub fn generate_mesh(
+        &mut self,
+        model_id: &str,
+        req: &MeshRequest,
+        on_progress: Option<&ProgressCallback>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<MeshOutput> {
+        let manifest = self.registry.get(model_id)?.clone();
+        req.validate(&manifest)?;
+        let pipeline = self.ensure_media_active(model_id)?;
+        pipeline.generate_mesh(req, on_progress, cancel)
     }
 }

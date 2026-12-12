@@ -8,6 +8,7 @@ mod draft;
 mod launcher;
 mod markdown;
 mod media;
+mod mesh_view;
 mod monitor;
 mod telemetry;
 mod text_input;

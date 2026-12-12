@@ -1,4 +1,4 @@
-//! The Image and Video stage: the run in progress, or the selected result with its controls.
+//! The Image, Video and 3D stage: the run in progress, or the selected result with its controls.
 
 use std::sync::Arc;
 
@@ -11,6 +11,7 @@ use ion_model::ModelKind;
 
 use super::{IonStudioApp, centered};
 use crate::client::JobProgressUpdate;
+use crate::mesh_view::MeshModel;
 use crate::theme;
 use crate::ui::{self, ButtonKind};
 use crate::viz;
@@ -42,6 +43,9 @@ impl IonStudioApp {
         };
         if let WorkflowArtifact::Video { fps, .. } = item.artifact {
             return self.render_video_output(stage, item, fps, cx);
+        }
+        if let Some(model) = &item.mesh {
+            return self.render_mesh_output(stage, item, model, cx);
         }
         stage
             .children(item.preview_image.as_ref().map(media_frame))
@@ -96,6 +100,20 @@ impl IonStudioApp {
             stage = stage.child(self.render_audio_strip(item, scrub_frac, cx));
         }
         stage.child(self.render_output_actions(item, cx))
+    }
+
+    fn render_mesh_output(
+        &self,
+        stage: Div,
+        item: &SessionItem,
+        model: &Arc<MeshModel>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        // Only the stage knows which result is on screen, so it hands the viewer its model.
+        self.mesh_view.update(cx, |view, cx| view.show(model, cx));
+        stage
+            .child(self.mesh_view.clone())
+            .child(self.render_output_actions(item, cx))
     }
 
     fn render_audio_strip(
@@ -191,26 +209,27 @@ impl IonStudioApp {
     /// The result's prompt and facts, then what the user can do with it.
     fn render_output_actions(&self, item: &SessionItem, cx: &mut Context<Self>) -> Div {
         let is_image = matches!(item.artifact, WorkflowArtifact::Image { .. });
-        let mut actions = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .flex_wrap()
-            .child(
-                ui::button("reuse-prompt-btn", "Reuse prompt", ButtonKind::Secondary)
-                    .on_click(cx.listener(|this, _, _, cx| this.reuse_selected_prompt(cx))),
-            )
-            .child(
+        let is_mesh = item.mesh.is_some();
+        let mut actions = div().flex().items_center().gap_2().flex_wrap();
+        if !item.prompt.is_empty() {
+            if !self.using_mesh_views() {
+                actions = actions.child(
+                    ui::button("reuse-prompt-btn", "Reuse prompt", ButtonKind::Secondary)
+                        .on_click(cx.listener(|this, _, _, cx| this.reuse_selected_prompt(cx))),
+                );
+            }
+            actions = actions.child(
                 ui::button("copy-prompt-btn", "Copy prompt", ButtonKind::Secondary)
                     .on_click(cx.listener(|this, _, _, cx| this.copy_selected_prompt(cx))),
             );
+        }
         if item.seed.is_some() {
             actions = actions.child(
                 ui::button("reuse-seed-btn", "Reuse seed", ButtonKind::Secondary)
                     .on_click(cx.listener(|this, _, _, cx| this.reuse_selected_seed(cx))),
             );
         }
-        if self.selected_supports_inputs() {
+        if !is_mesh && self.selected_supports_inputs() {
             let label = if is_image {
                 "Use as input"
             } else {
@@ -231,8 +250,9 @@ impl IonStudioApp {
                 .on_click(cx.listener(|this, _, _, cx| this.animate_selected_in_video(cx))),
             );
         }
+        let save = if is_mesh { "Save GLB..." } else { "Save..." };
         actions = actions.child(
-            ui::button("save-out-btn", "Save...", ButtonKind::Secondary)
+            ui::button("save-out-btn", save, ButtonKind::Secondary)
                 .on_click(cx.listener(|this, _, _, cx| this.save_selected_output(cx))),
         );
 
@@ -240,7 +260,7 @@ impl IonStudioApp {
             .flex()
             .flex_col()
             .gap_1()
-            .child(ui::ellipsized(item.prompt.clone()).text_size(px(13.0)))
+            .child(ui::ellipsized(item.title()).text_size(px(13.0)))
             .child(
                 ui::ellipsized(output_meta(item))
                     .font_family(theme::mono_font())
@@ -273,7 +293,7 @@ fn media_frame(image: &Arc<RenderImage>) -> Div {
         )
 }
 
-/// One line of facts about a generated image or clip.
+/// One line of facts about a generated image, clip or mesh.
 fn output_meta(item: &SessionItem) -> String {
     let seed = item
         .seed
@@ -294,6 +314,14 @@ fn output_meta(item: &SessionItem) -> String {
             let audio = if *has_audio { "  with audio" } else { "" };
             format!(
                 "{}  {width}x{height}  {frames} frames at {fps} fps{audio}{seed}  {seconds:.2}s",
+                item.id
+            )
+        }
+        WorkflowArtifact::Mesh {
+            vertices, faces, ..
+        } => {
+            format!(
+                "{}  {vertices} vertices  {faces} faces{seed}  {seconds:.2}s",
                 item.id
             )
         }

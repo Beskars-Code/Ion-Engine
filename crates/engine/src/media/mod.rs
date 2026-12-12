@@ -1,12 +1,17 @@
 //! Media generation seams (`MediaPipeline`, `NoiseScheduler`, `WorkflowStage`)
-//! for pure Rust + CUDA image and video models.
+//! for pure Rust + CUDA image, video, and 3D mesh models.
 
+pub mod birefnet;
+pub mod blip3d;
 pub mod codec;
+pub mod dinov3;
 pub mod factory;
 pub mod flux2;
+pub mod mesh;
 pub mod minimax_h3;
 pub mod qwen3_vl;
 pub mod qwen_image21;
+pub mod resample;
 pub mod scheduler;
 pub mod streaming;
 pub mod workflow;
@@ -20,6 +25,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{EngineError, Result};
 
+pub use mesh::{MeshOutput, MeshRequest, MeshSampling, StageSampling};
 pub use scheduler::{FlowMatchConfig, FlowMatchEulerScheduler, NoiseScheduler, SigmaSchedule};
 pub use workflow::{WorkflowArtifact, WorkflowGraph, WorkflowNode, WorkflowStage};
 
@@ -334,12 +340,21 @@ pub enum ProgressStage {
     LoadingEncoder,
     EncodingPrompt,
     EncodingImages,
+    RemovingBackground,
     LoadingTransformer,
     Denoising,
     LoadingVae,
     DecodingVideo,
     DecodingAudio,
     Saving,
+    SamplingStructure,
+    DecodingStructure,
+    SamplingShape,
+    DecodingShape,
+    SamplingTexture,
+    DecodingTexture,
+    BuildingMesh,
+    BakingTexture,
 }
 
 /// Live telemetry event streamed over SSE to CLI and GPUI clients.
@@ -361,7 +376,7 @@ pub struct ProgressEvent {
 
 pub type ProgressCallback = Arc<dyn Fn(ProgressEvent) + Send + Sync>;
 
-/// Core execution seam for image and video pipelines.
+/// Core execution seam for image, video, and mesh pipelines.
 ///
 /// Pipelines live on the dedicated CUDA worker thread (CUDA streams and contexts
 /// are thread-bound, matching `Qwen4Runtime`).
@@ -395,6 +410,18 @@ pub trait MediaPipeline {
         Err(EngineError::UnsupportedCapability {
             model: self.manifest().id.clone(),
             capability: "text_to_video".into(),
+        })
+    }
+
+    fn generate_mesh(
+        &mut self,
+        _req: &MeshRequest,
+        _on_progress: Option<&ProgressCallback>,
+        _cancel: Option<&AtomicBool>,
+    ) -> Result<MeshOutput> {
+        Err(EngineError::UnsupportedCapability {
+            model: self.manifest().id.clone(),
+            capability: "text_to_3d".into(),
         })
     }
 }

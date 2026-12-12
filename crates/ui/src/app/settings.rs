@@ -4,18 +4,24 @@ use gpui::{
     Context, Div, InteractiveElement, ParentElement, SharedString, Stateful,
     StatefulInteractiveElement, Styled, div, px,
 };
+use ion_engine::media::blip3d::sampler::{ConditionKind, SamplerPreset};
+use ion_engine::media::mesh::MESH_TEXTURE_SIZES;
 use ion_model::{ModelCapability, ModelKind};
 
 use super::IonStudioApp;
 use super::composer::footer_chip;
 use crate::draft::{
     CHAT_MAX_TOKEN_PRESETS, CHAT_TEMP_PRESETS, DEFAULT_NEGATIVE_PROMPT, IMAGE_QUALITY_PRESETS,
-    IMAGE_RESOLUTIONS, VIDEO_FRAME_PRESETS, VIDEO_QUALITY_PRESETS, VIDEO_RESOLUTIONS,
+    IMAGE_RESOLUTIONS, MESH_FACE_PRESETS, MESH_STAGES, MESH_STEP_PRESETS, VIDEO_FRAME_PRESETS,
+    VIDEO_QUALITY_PRESETS, VIDEO_RESOLUTIONS,
 };
 use crate::theme;
 use crate::ui::{self, ButtonKind};
 
 const OPTION_CHIP_HEIGHT: f32 = 30.0;
+/// Tall enough for a framed one-line input.
+const STAGE_ROW_HEIGHT: f32 = 36.0;
+const GUIDANCE_INPUT_WIDTH: f32 = 64.0;
 
 impl IonStudioApp {
     /// Shows the settings in one line. A click opens them above the prompt.
@@ -47,6 +53,9 @@ impl IonStudioApp {
             .border_color(theme::hairline());
         if self.selected_kind == ModelKind::Text {
             return section.child(self.render_chat_knobs(cx));
+        }
+        if self.selected_kind == ModelKind::Mesh {
+            return section.child(self.render_mesh_knobs(cx));
         }
         section
             .child(
@@ -91,6 +100,98 @@ impl IonStudioApp {
         knob_row()
             .child(knob("Max tokens").child(tokens))
             .child(knob("Temperature").child(temperatures))
+    }
+
+    fn render_mesh_knobs(&self, cx: &mut Context<Self>) -> Div {
+        let d = self.draft();
+        let mut faces = ui::segmented();
+        for &count in MESH_FACE_PRESETS {
+            faces = faces.child(
+                ui::segment(
+                    SharedString::from(format!("mesh-faces-{count}")),
+                    format!("{}k", count / 1000),
+                    d.target_faces == count,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.draft_mut().target_faces = count;
+                    cx.notify();
+                })),
+            );
+        }
+        let mut textures = ui::segmented();
+        for size in MESH_TEXTURE_SIZES {
+            textures = textures.child(
+                ui::segment(
+                    SharedString::from(format!("mesh-texture-{size}")),
+                    format!("{}K", size / 1024),
+                    d.texture_size == size,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.draft_mut().texture_size = size;
+                    cx.notify();
+                })),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                knob_row()
+                    .child(self.render_seed_knob(cx))
+                    .child(knob("Faces").child(faces))
+                    .child(knob("Texture size").child(textures)),
+            )
+            .child(self.render_stage_knobs(cx))
+    }
+
+    /// Steps and guidance of each flow stage: one row per stage under shared column labels.
+    /// An unset value is the model's default, which the guidance placeholder shows.
+    fn render_stage_knobs(&self, cx: &mut Context<Self>) -> Div {
+        let kind = if self.using_mesh_views() {
+            ConditionKind::Image
+        } else {
+            ConditionKind::Text
+        };
+        let sampler = self.draft().mesh_sampler;
+        let mut names = stage_column().child(stage_header(""));
+        let mut steps = stage_column().child(stage_header("Steps"));
+        let mut guidance = stage_column().child(stage_header("Guidance"));
+        for ((stage, label), input) in MESH_STAGES.into_iter().zip(&self.guidance_inputs) {
+            let preset = SamplerPreset::released(stage, kind);
+            input.update(cx, |ti, cx| {
+                ti.set_placeholder(preset.guidance.to_string(), cx);
+            });
+            let chosen = sampler.stage(stage).steps.unwrap_or(preset.steps);
+            let mut choices = ui::segmented();
+            for &count in MESH_STEP_PRESETS {
+                choices = choices.child(
+                    ui::segment(
+                        SharedString::from(format!("mesh-steps-{label}-{count}")),
+                        count.to_string(),
+                        chosen == count,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.draft_mut().mesh_sampler.stage_mut(stage).steps =
+                            (count != preset.steps).then_some(count);
+                        cx.notify();
+                    })),
+                );
+            }
+            names = names.child(stage_cell().child(ui::field_label(label)));
+            steps = steps.child(stage_cell().child(choices));
+            guidance = guidance.child(
+                stage_cell()
+                    .w(px(GUIDANCE_INPUT_WIDTH))
+                    .child(div().w_full().child(input.clone())),
+            );
+        }
+        div()
+            .flex()
+            .gap_4()
+            .child(names)
+            .child(steps)
+            .child(guidance)
     }
 
     fn render_preset_knob(&self, cx: &mut Context<Self>) -> Div {
@@ -315,6 +416,22 @@ fn knob(label: &'static str) -> Div {
         .items_center()
         .gap_2()
         .child(ui::field_label(label))
+}
+
+fn stage_column() -> Div {
+    div().flex().flex_col().gap_1()
+}
+
+fn stage_header(label: &'static str) -> Div {
+    div()
+        .h(px(16.0))
+        .flex()
+        .items_center()
+        .child(ui::field_label(label))
+}
+
+fn stage_cell() -> Div {
+    div().h(px(STAGE_ROW_HEIGHT)).flex().items_center()
 }
 
 fn mono_value(value: String) -> Div {

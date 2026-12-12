@@ -13,12 +13,14 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
+use ion_engine::MeshSampling;
+use ion_engine::media::StageSampling;
 
 #[derive(Parser)]
 #[command(
     name = "ion",
     version,
-    about = "From-scratch Rust + CUDA text, image, and video inference engine"
+    about = "Rust + CUDA inference engine for text, images, video and 3D meshes"
 )]
 struct Cli {
     /// CUDA device ordinal.
@@ -32,12 +34,12 @@ struct Cli {
 enum Command {
     /// Probe the GPU and print its capabilities and roofline ceiling.
     Info,
-    /// Serve one or more text, image, and video models over HTTP/SSE.
+    /// Serve text, image, video and 3D models over HTTP/SSE.
     Serve {
         /// Checkpoint directory, models root (for example `Z:/models`), or HuggingFace id.
         #[arg(required_unless_present_any = ["models_dir", "extra_models"])]
         model: Option<String>,
-        /// Optional models root directory scanned for text, image, and video checkpoints.
+        /// Directory scanned for text, image, video and 3D checkpoints.
         #[arg(long)]
         models_dir: Option<String>,
         /// Additional checkpoint paths to register alongside `<model>` or `--models-dir`.
@@ -132,6 +134,44 @@ enum Command {
         lora_strength: f32,
         /// Output video path (`.avi` or `.mp4` when `ffmpeg` is installed).
         #[arg(long, short = 'o', default_value = "ion-video.avi")]
+        out: PathBuf,
+    },
+    /// Generate a 3D mesh (GLB) from a prompt or images against `ion serve`.
+    Mesh {
+        /// Base URL of the running `ion serve` instance.
+        #[arg(long, default_value = "http://127.0.0.1:8080")]
+        url: String,
+        /// Optional target mesh model id (defaults to active model on server).
+        #[arg(long)]
+        model: Option<String>,
+        /// Text prompt describing the object.
+        #[arg(long, default_value = "")]
+        prompt: String,
+        /// Use a photo or cut-out of the object instead of the prompt. Repeat for up to four views.
+        #[arg(long = "image")]
+        images: Vec<PathBuf>,
+        #[arg(long)]
+        seed: Option<u64>,
+        /// Edge length of the baked textures: 1024, 2048 or 4096.
+        #[arg(long)]
+        texture_size: Option<u32>,
+        /// Triangle budget of the mesh.
+        #[arg(long)]
+        faces: Option<u32>,
+        #[arg(long)]
+        structure_steps: Option<u32>,
+        #[arg(long)]
+        shape_steps: Option<u32>,
+        #[arg(long)]
+        texture_steps: Option<u32>,
+        #[arg(long)]
+        structure_guidance: Option<f64>,
+        #[arg(long)]
+        shape_guidance: Option<f64>,
+        #[arg(long)]
+        texture_guidance: Option<f64>,
+        /// Output GLB path.
+        #[arg(long, short = 'o', default_value = "ion-mesh.glb")]
         out: PathBuf,
     },
     /// Launch the Zed GPUI desktop studio (auto-starts a local lazy `ion serve` if needed).
@@ -347,6 +387,45 @@ fn main() -> anyhow::Result<()> {
             audio: if no_audio { Some(false) } else { None },
             lora,
             lora_strength,
+            out,
+        }),
+        Command::Mesh {
+            url,
+            model,
+            prompt,
+            images,
+            seed,
+            texture_size,
+            faces,
+            structure_steps,
+            shape_steps,
+            texture_steps,
+            structure_guidance,
+            shape_guidance,
+            texture_guidance,
+            out,
+        } => commands::run_mesh(commands::MeshCliArgs {
+            url,
+            model,
+            prompt,
+            images,
+            seed,
+            texture_size,
+            faces,
+            sampler: MeshSampling {
+                structure: StageSampling {
+                    steps: structure_steps,
+                    guidance: structure_guidance,
+                },
+                shape: StageSampling {
+                    steps: shape_steps,
+                    guidance: shape_guidance,
+                },
+                texture: StageSampling {
+                    steps: texture_steps,
+                    guidance: texture_guidance,
+                },
+            },
             out,
         }),
         Command::Ui {

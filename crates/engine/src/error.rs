@@ -6,6 +6,8 @@ pub enum EngineError {
     Kernel(#[from] ion_kernels::KernelError),
     #[error(transparent)]
     Model(#[from] ion_model::ModelError),
+    #[error(transparent)]
+    Mesh(#[from] ion_mesh::MeshError),
     #[error("{format} weights need a GPU this device ({sm}) is not")]
     UnsupportedFormat { format: &'static str, sm: String },
     #[error("{what} needs {needed} bytes but only {available} are available")]

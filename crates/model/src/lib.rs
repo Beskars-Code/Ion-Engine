@@ -15,7 +15,9 @@ pub mod tokenizer;
 
 pub use arch::{Architecture, FfnSpec, LayerSpec, MixerSpec, ModelConfig, WeightClass};
 pub use diffusion::{
-    Flux2TransformerConfig, Flux2VaeConfig, LoraAdapter, LoraLayer, LoraTargetMapping,
+    BLIP3D_CONNECTOR_PREFIX, BLIP3D_PIPELINE_FILE, Blip3dConnectorConfig, Blip3dFlowConfig,
+    Blip3dLatentNormalization, Blip3dSparseDecoderConfig, Blip3dStage,
+    Blip3dStructureDecoderConfig, DinoV3Config, Flux2TransformerConfig, Flux2VaeConfig, LoraAdapter, LoraLayer, LoraTargetMapping,
     MiniMaxH3AudioVaeConfig, MiniMaxH3DiTConfig, MiniMaxH3VideoVaeConfig, Qwen3VlConfig,
     Qwen3VlTextConfig, Qwen3VlVisionConfig, QwenImage21Config, QwenImage21VaeConfig,
 };

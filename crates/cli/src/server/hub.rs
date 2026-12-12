@@ -11,8 +11,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use ion_engine::media::codec::{encode_mjpeg_avi, encode_png_bytes, encode_wav_bytes};
 use ion_engine::{
-    EngineError, ImageOutput, ImageRequest, ModelDescriptor, ModelRegistry, ProgressCallback,
-    ProgressEvent, ProgressStage, ResidencyManager, VideoOutput, VideoRequest, default_media_loader,
+    EngineError, ImageOutput, ImageRequest, MeshOutput, MeshRequest, ModelDescriptor,
+    ModelRegistry, ProgressCallback, ProgressEvent, ProgressStage, ResidencyManager, VideoOutput,
+    VideoRequest, default_media_loader,
 };
 use ion_hal::{Context, DeviceProfile};
 use ion_model::{ModelKind, ModelManifest};
@@ -86,6 +87,13 @@ enum MediaCommand {
         cancel: Arc<AtomicBool>,
         reply: oneshot::Sender<(Result<VideoOutput, EngineError>, u64)>,
     },
+    RunMesh {
+        model_id: String,
+        req: MeshRequest,
+        on_progress: ProgressCallback,
+        cancel: Arc<AtomicBool>,
+        reply: oneshot::Sender<(Result<MeshOutput, EngineError>, u64)>,
+    },
 }
 
 impl MediaWorker {
@@ -122,24 +130,15 @@ impl MediaWorker {
                             cancel,
                             reply,
                         } => {
-                            let out = match ensure_residency_mgr(&mut manager, ordinal, &registry) {
-                                Ok(m) => {
-                                    let res = if m.active_id() != Some(model_id.as_str()) {
-                                        Err(EngineError::InvalidMediaRequest(format!(
-                                            "media model `{model_id}` is not active on residency owner"
-                                        )))
-                                    } else {
-                                        m.generate_image(
-                                            &model_id,
-                                            &req,
-                                            Some(&on_progress),
-                                            Some(cancel.as_ref()),
-                                        )
-                                    };
-                                    (res, m.active_vram_bytes())
-                                }
-                                Err(msg) => (Err(EngineError::InvalidMediaRequest(msg)), 0),
-                            };
+                            let out =
+                                run_resident(&mut manager, ordinal, &registry, &model_id, |m| {
+                                    m.generate_image(
+                                        &model_id,
+                                        &req,
+                                        Some(&on_progress),
+                                        Some(cancel.as_ref()),
+                                    )
+                                });
                             // Drop decoded input images BEFORE unblocking the caller's JobSlotGuard.
                             drop(req);
                             let _ = reply.send(out);
@@ -151,24 +150,36 @@ impl MediaWorker {
                             cancel,
                             reply,
                         } => {
-                            let out = match ensure_residency_mgr(&mut manager, ordinal, &registry) {
-                                Ok(m) => {
-                                    let res = if m.active_id() != Some(model_id.as_str()) {
-                                        Err(EngineError::InvalidMediaRequest(format!(
-                                            "media model `{model_id}` is not active on residency owner"
-                                        )))
-                                    } else {
-                                        m.generate_video(
-                                            &model_id,
-                                            &req,
-                                            Some(&on_progress),
-                                            Some(cancel.as_ref()),
-                                        )
-                                    };
-                                    (res, m.active_vram_bytes())
-                                }
-                                Err(msg) => (Err(EngineError::InvalidMediaRequest(msg)), 0),
-                            };
+                            let out =
+                                run_resident(&mut manager, ordinal, &registry, &model_id, |m| {
+                                    m.generate_video(
+                                        &model_id,
+                                        &req,
+                                        Some(&on_progress),
+                                        Some(cancel.as_ref()),
+                                    )
+                                });
+                            // Drop decoded input images BEFORE unblocking the caller's JobSlotGuard.
+                            drop(req);
+                            let _ = reply.send(out);
+                        }
+                        MediaCommand::RunMesh {
+                            model_id,
+                            req,
+                            on_progress,
+                            cancel,
+                            reply,
+                        } => {
+                            let out =
+                                run_resident(&mut manager, ordinal, &registry, &model_id, |m| {
+                                    m.generate_mesh(
+                                        &model_id,
+                                        &req,
+                                        Some(&on_progress),
+                                        Some(cancel.as_ref()),
+                                    )
+                                });
+                            // Drop decoded input images BEFORE unblocking the caller's JobSlotGuard.
                             drop(req);
                             let _ = reply.send(out);
                         }
@@ -198,76 +209,18 @@ impl MediaWorker {
         rx.await.map_err(|_| "media worker dropped".to_owned())?
     }
 
-    async fn run_image(
+    /// Sends one generation to the worker thread and waits for its result and the VRAM the
+    /// model holds afterwards.
+    async fn run<T>(
         &self,
-        model_id: String,
-        req: ImageRequest,
-        on_progress: ProgressCallback,
-        cancel: Arc<AtomicBool>,
-    ) -> (Result<ImageOutput, EngineError>, u64) {
+        command: impl FnOnce(oneshot::Sender<(Result<T, EngineError>, u64)>) -> MediaCommand,
+    ) -> (Result<T, EngineError>, u64) {
         let (tx, rx) = oneshot::channel();
-        if self
-            .tx
-            .send(MediaCommand::RunImage {
-                model_id,
-                req,
-                on_progress,
-                cancel,
-                reply: tx,
-            })
-            .is_err()
-        {
-            return (
-                Err(EngineError::InvalidMediaRequest(
-                    "media worker closed".to_owned(),
-                )),
-                0,
-            );
+        let gone = |what: &str| (Err(EngineError::InvalidMediaRequest(what.to_owned())), 0);
+        if self.tx.send(command(tx)).is_err() {
+            return gone("media worker closed");
         }
-        rx.await.unwrap_or_else(|_| {
-            (
-                Err(EngineError::InvalidMediaRequest(
-                    "media worker dropped".to_owned(),
-                )),
-                0,
-            )
-        })
-    }
-
-    async fn run_video(
-        &self,
-        model_id: String,
-        req: VideoRequest,
-        on_progress: ProgressCallback,
-        cancel: Arc<AtomicBool>,
-    ) -> (Result<VideoOutput, EngineError>, u64) {
-        let (tx, rx) = oneshot::channel();
-        if self
-            .tx
-            .send(MediaCommand::RunVideo {
-                model_id,
-                req,
-                on_progress,
-                cancel,
-                reply: tx,
-            })
-            .is_err()
-        {
-            return (
-                Err(EngineError::InvalidMediaRequest(
-                    "media worker closed".to_owned(),
-                )),
-                0,
-            );
-        }
-        rx.await.unwrap_or_else(|_| {
-            (
-                Err(EngineError::InvalidMediaRequest(
-                    "media worker dropped".to_owned(),
-                )),
-                0,
-            )
-        })
+        rx.await.unwrap_or_else(|_| gone("media worker dropped"))
     }
 }
 
@@ -657,7 +610,7 @@ impl ServerHub {
                 st.media_vram_bytes = 0;
                 Ok(Some(weight_format))
             }
-            ModelKind::Image | ModelKind::Video => {
+            ModelKind::Image | ModelKind::Video | ModelKind::Mesh => {
                 let vram = self
                     .inner
                     .media_worker
@@ -812,6 +765,34 @@ impl ServerHub {
         Ok((job_id, done_rx))
     }
 
+    /// Admits a hub-owned mesh generation job under the same slot and residency rules as
+    /// image and video jobs. The receiver yields the finished job.
+    pub fn submit_mesh_job(
+        &self,
+        manifest: ModelManifest,
+        req: MeshRequest,
+    ) -> Result<
+        (
+            String,
+            oneshot::Receiver<Result<JobStatusResponse, HubError>>,
+        ),
+        HubError,
+    > {
+        let (job_id, cancel, cancel_notify, slot_guard) = self.create_job(&manifest.id)?;
+        let (done_tx, done_rx) = oneshot::channel();
+        let hub = self.clone();
+        let jid = job_id.clone();
+
+        tokio::spawn(async move {
+            let _slot = slot_guard;
+            let result = hub
+                .run_mesh_job_owned(&jid, &manifest, req, cancel, cancel_notify)
+                .await;
+            let _ = done_tx.send(result);
+        });
+        Ok((job_id, done_rx))
+    }
+
     pub fn cancel_job(&self, job_id: &str) -> Result<JobStatusResponse, HubError> {
         let (status, evicted) = {
             let mut store = self.inner.jobs.lock().unwrap();
@@ -881,25 +862,7 @@ impl ServerHub {
         model_id: &str,
     ) -> Result<(String, Arc<AtomicBool>, Arc<Notify>, JobSlotGuard), HubError> {
         let id = format!("job-{}", NEXT_JOB_ID.fetch_add(1, Ordering::Relaxed));
-        let initial = JobStatusResponse {
-            job_id: id.clone(),
-            model_id: model_id.to_owned(),
-            status: "queued".to_owned(),
-            progress: None,
-            error: None,
-            artifact_id: None,
-            artifact_url: None,
-            audio_artifact_id: None,
-            audio_artifact_url: None,
-            preview_artifact_id: None,
-            preview_artifact_url: None,
-            width: None,
-            height: None,
-            frames: None,
-            fps: None,
-            seed: None,
-            elapsed_ms: None,
-        };
+        let initial = JobStatusResponse::queued(id.clone(), model_id.to_owned());
         let (cancel, notify) = self
             .inner
             .jobs
@@ -1060,6 +1023,113 @@ impl ServerHub {
         }
     }
 
+    /// Takes the GPU for a queued job and makes its model resident. On an error the job is
+    /// already marked cancelled or failed.
+    async fn begin_job(
+        &self,
+        job_id: &str,
+        manifest: &ModelManifest,
+        cancel: &AtomicBool,
+        cancel_notify: &Notify,
+    ) -> Result<RwLockWriteGuard<'_, ()>, HubError> {
+        let guard = acquire_write_or_cancel(&self.inner.residency_gate, cancel, cancel_notify)
+            .await
+            .filter(|_| self.inner.jobs.lock().unwrap().try_claim_running(job_id));
+        let Some(guard) = guard else {
+            return Err(self.cancelled(job_id, &manifest.id, None));
+        };
+        if self.active_model_id().as_deref() != Some(manifest.id.as_str()) {
+            self.emit_switching_progress(job_id, &manifest.id);
+        }
+        let Err(err) = self.switch_residency_locked(manifest).await else {
+            return Ok(guard);
+        };
+        if cancel.load(Ordering::SeqCst) {
+            return Err(self.cancelled(job_id, &manifest.id, None));
+        }
+        self.fail_or_cancel_job(job_id, &manifest.id, None, false, err.message().to_owned());
+        Err(err)
+    }
+
+    fn progress_callback(&self, job_id: &str, model_id: &str) -> ProgressCallback {
+        let hub = self.clone();
+        let job_id = job_id.to_owned();
+        let model_id = model_id.to_owned();
+        Arc::new(move |ev| hub.update_job_progress(&job_id, &model_id, ev))
+    }
+
+    /// Marks a job cancelled and returns the error its caller reports.
+    fn cancelled(&self, job_id: &str, model_id: &str, post_vram_bytes: Option<u64>) -> HubError {
+        let msg = "generation cancelled".to_owned();
+        self.fail_or_cancel_job(job_id, model_id, post_vram_bytes, true, msg.clone());
+        HubError::Cancelled(msg)
+    }
+
+    /// Marks a job failed, or cancelled if that is why its generation stopped.
+    fn generation_failed(
+        &self,
+        job_id: &str,
+        model_id: &str,
+        post_vram_bytes: u64,
+        err: EngineError,
+    ) -> HubError {
+        if matches!(err, EngineError::Cancelled) {
+            return self.cancelled(job_id, model_id, Some(post_vram_bytes));
+        }
+        let msg = err.to_string();
+        self.fail_or_cancel_job(job_id, model_id, Some(post_vram_bytes), false, msg.clone());
+        HubError::Internal(msg)
+    }
+
+    async fn run_mesh_job_owned(
+        &self,
+        job_id: &str,
+        manifest: &ModelManifest,
+        req: MeshRequest,
+        cancel: Arc<AtomicBool>,
+        cancel_notify: Arc<Notify>,
+    ) -> Result<JobStatusResponse, HubError> {
+        let _guard = self
+            .begin_job(job_id, manifest, &cancel, &cancel_notify)
+            .await?;
+        let on_progress = self.progress_callback(job_id, &manifest.id);
+        let (res, post_vram) = self
+            .inner
+            .media_worker
+            .run(|reply| MediaCommand::RunMesh {
+                model_id: manifest.id.clone(),
+                req,
+                on_progress,
+                cancel: Arc::clone(&cancel),
+                reply,
+            })
+            .await;
+        let out = res.map_err(|e| self.generation_failed(job_id, &manifest.id, post_vram, e))?;
+
+        let art_id = self.store_artifact("model/gltf-binary", out.glb);
+        let finished = JobStatusResponse {
+            status: "completed".to_owned(),
+            artifact_url: Some(format!("/v1/artifacts/{art_id}")),
+            artifact_id: Some(art_id.clone()),
+            vertex_count: Some(out.vertex_count),
+            face_count: Some(out.face_count),
+            seed: Some(out.seed),
+            elapsed_ms: Some(out.elapsed_ms),
+            ..JobStatusResponse::queued(job_id.to_owned(), manifest.id.clone())
+        };
+        let committed = self.try_finish_job(
+            job_id,
+            &manifest.id,
+            Some(post_vram),
+            finished.clone(),
+            vec![art_id],
+        );
+        if !committed {
+            return Err(HubError::Cancelled("generation cancelled".to_owned()));
+        }
+        Ok(finished)
+    }
+
     async fn run_image_job_owned(
         &self,
         job_id: &str,
@@ -1068,77 +1138,22 @@ impl ServerHub {
         cancel: Arc<AtomicBool>,
         cancel_notify: Arc<Notify>,
     ) -> Result<ImageGenerationApiResponse, HubError> {
-        let Some(_guard) =
-            acquire_write_or_cancel(&self.inner.residency_gate, &cancel, &cancel_notify).await
-        else {
-            drop(req);
-            self.fail_or_cancel_job(
-                job_id,
-                &manifest.id,
-                None,
-                true,
-                "generation cancelled".to_owned(),
-            );
-            return Err(HubError::Cancelled("generation cancelled".to_owned()));
-        };
-        if !self.inner.jobs.lock().unwrap().try_claim_running(job_id) {
-            drop(req);
-            self.fail_or_cancel_job(
-                job_id,
-                &manifest.id,
-                None,
-                true,
-                "generation cancelled".to_owned(),
-            );
-            return Err(HubError::Cancelled("generation cancelled".to_owned()));
-        }
-        if self.active_model_id().as_deref() != Some(manifest.id.as_str()) {
-            self.emit_switching_progress(job_id, &manifest.id);
-        }
-        if let Err(err) = self.switch_residency_locked(manifest).await {
-            drop(req);
-            let cancelled = cancel.load(Ordering::SeqCst);
-            let msg = if cancelled {
-                "generation cancelled".to_owned()
-            } else {
-                err.message().to_owned()
-            };
-            self.fail_or_cancel_job(job_id, &manifest.id, None, cancelled, msg.clone());
-            return Err(if cancelled {
-                HubError::Cancelled(msg)
-            } else {
-                err
-            });
-        }
-
-        let hub = self.clone();
-        let jid = job_id.to_owned();
-        let mid = manifest.id.clone();
-        let cb: ProgressCallback = Arc::new(move |ev| hub.update_job_progress(&jid, &mid, ev));
-
+        let _guard = self
+            .begin_job(job_id, manifest, &cancel, &cancel_notify)
+            .await?;
+        let on_progress = self.progress_callback(job_id, &manifest.id);
         let (res, post_vram) = self
             .inner
             .media_worker
-            .run_image(manifest.id.clone(), req, cb, Arc::clone(&cancel))
+            .run(|reply| MediaCommand::RunImage {
+                model_id: manifest.id.clone(),
+                req,
+                on_progress,
+                cancel: Arc::clone(&cancel),
+                reply,
+            })
             .await;
-        let out = match res {
-            Ok(o) => o,
-            Err(EngineError::Cancelled) => {
-                self.fail_or_cancel_job(
-                    job_id,
-                    &manifest.id,
-                    Some(post_vram),
-                    true,
-                    "generation cancelled".to_owned(),
-                );
-                return Err(HubError::Cancelled("generation cancelled".to_owned()));
-            }
-            Err(e) => {
-                let msg = e.to_string();
-                self.fail_or_cancel_job(job_id, &manifest.id, Some(post_vram), false, msg.clone());
-                return Err(HubError::Internal(msg));
-            }
-        };
+        let out = res.map_err(|e| self.generation_failed(job_id, &manifest.id, post_vram, e))?;
 
         let png = match encode_png_bytes(&out.image) {
             Ok(b) => b,
@@ -1149,14 +1164,7 @@ impl ServerHub {
             }
         };
         if cancel.load(Ordering::SeqCst) {
-            self.fail_or_cancel_job(
-                job_id,
-                &manifest.id,
-                Some(post_vram),
-                true,
-                "generation cancelled".to_owned(),
-            );
-            return Err(HubError::Cancelled("generation cancelled".to_owned()));
+            return Err(self.cancelled(job_id, &manifest.id, Some(post_vram)));
         }
         let b64 = BASE64.encode(&png);
         let art_id = self.store_artifact("image/png", png);
@@ -1182,6 +1190,8 @@ impl ServerHub {
                 height: Some(out.image.height),
                 frames: Some(1),
                 fps: None,
+                vertex_count: None,
+                face_count: None,
                 seed: Some(out.seed),
                 elapsed_ms: Some(out.elapsed_ms),
             },
@@ -1214,77 +1224,22 @@ impl ServerHub {
         cancel: Arc<AtomicBool>,
         cancel_notify: Arc<Notify>,
     ) -> Result<VideoGenerationApiResponse, HubError> {
-        let Some(_guard) =
-            acquire_write_or_cancel(&self.inner.residency_gate, &cancel, &cancel_notify).await
-        else {
-            drop(req);
-            self.fail_or_cancel_job(
-                job_id,
-                &manifest.id,
-                None,
-                true,
-                "generation cancelled".to_owned(),
-            );
-            return Err(HubError::Cancelled("generation cancelled".to_owned()));
-        };
-        if !self.inner.jobs.lock().unwrap().try_claim_running(job_id) {
-            drop(req);
-            self.fail_or_cancel_job(
-                job_id,
-                &manifest.id,
-                None,
-                true,
-                "generation cancelled".to_owned(),
-            );
-            return Err(HubError::Cancelled("generation cancelled".to_owned()));
-        }
-        if self.active_model_id().as_deref() != Some(manifest.id.as_str()) {
-            self.emit_switching_progress(job_id, &manifest.id);
-        }
-        if let Err(err) = self.switch_residency_locked(manifest).await {
-            drop(req);
-            let cancelled = cancel.load(Ordering::SeqCst);
-            let msg = if cancelled {
-                "generation cancelled".to_owned()
-            } else {
-                err.message().to_owned()
-            };
-            self.fail_or_cancel_job(job_id, &manifest.id, None, cancelled, msg.clone());
-            return Err(if cancelled {
-                HubError::Cancelled(msg)
-            } else {
-                err
-            });
-        }
-
-        let hub = self.clone();
-        let jid = job_id.to_owned();
-        let mid = manifest.id.clone();
-        let cb: ProgressCallback = Arc::new(move |ev| hub.update_job_progress(&jid, &mid, ev));
-
+        let _guard = self
+            .begin_job(job_id, manifest, &cancel, &cancel_notify)
+            .await?;
+        let on_progress = self.progress_callback(job_id, &manifest.id);
         let (res, post_vram) = self
             .inner
             .media_worker
-            .run_video(manifest.id.clone(), req, cb, Arc::clone(&cancel))
+            .run(|reply| MediaCommand::RunVideo {
+                model_id: manifest.id.clone(),
+                req,
+                on_progress,
+                cancel: Arc::clone(&cancel),
+                reply,
+            })
             .await;
-        let out = match res {
-            Ok(o) => o,
-            Err(EngineError::Cancelled) => {
-                self.fail_or_cancel_job(
-                    job_id,
-                    &manifest.id,
-                    Some(post_vram),
-                    true,
-                    "generation cancelled".to_owned(),
-                );
-                return Err(HubError::Cancelled("generation cancelled".to_owned()));
-            }
-            Err(e) => {
-                let msg = e.to_string();
-                self.fail_or_cancel_job(job_id, &manifest.id, Some(post_vram), false, msg.clone());
-                return Err(HubError::Internal(msg));
-            }
-        };
+        let out = res.map_err(|e| self.generation_failed(job_id, &manifest.id, post_vram, e))?;
 
         let width = out.frames.first().map_or(0, |f| f.width);
         let height = out.frames.first().map_or(0, |f| f.height);
@@ -1297,14 +1252,7 @@ impl ServerHub {
             }
         };
         if cancel.load(Ordering::SeqCst) {
-            self.fail_or_cancel_job(
-                job_id,
-                &manifest.id,
-                Some(post_vram),
-                true,
-                "generation cancelled".to_owned(),
-            );
-            return Err(HubError::Cancelled("generation cancelled".to_owned()));
+            return Err(self.cancelled(job_id, &manifest.id, Some(post_vram)));
         }
         let art_id = self.store_artifact("video/x-msvideo", avi);
         let art_url = format!("/v1/artifacts/{art_id}");
@@ -1350,6 +1298,8 @@ impl ServerHub {
                 height: Some(height),
                 frames: Some(out.frames.len() as u32),
                 fps: Some(out.fps),
+                vertex_count: None,
+                face_count: None,
                 seed: Some(out.seed),
                 elapsed_ms: Some(out.elapsed_ms),
             },
@@ -1402,6 +1352,28 @@ async fn acquire_write_or_cancel<'a>(
             }
         }
     }
+}
+
+/// Runs one generation on the resident media model and reports the VRAM it holds afterwards.
+fn run_resident<T>(
+    manager: &mut Option<ResidencyManager>,
+    ordinal: usize,
+    registry: &ModelRegistry,
+    model_id: &str,
+    generate: impl FnOnce(&mut ResidencyManager) -> Result<T, EngineError>,
+) -> (Result<T, EngineError>, u64) {
+    let manager = match ensure_residency_mgr(manager, ordinal, registry) {
+        Ok(manager) => manager,
+        Err(msg) => return (Err(EngineError::InvalidMediaRequest(msg)), 0),
+    };
+    let result = if manager.active_id() == Some(model_id) {
+        generate(manager)
+    } else {
+        Err(EngineError::InvalidMediaRequest(format!(
+            "media model `{model_id}` is not active on residency owner"
+        )))
+    };
+    (result, manager.active_vram_bytes())
 }
 
 #[allow(clippy::arc_with_non_send_sync)]

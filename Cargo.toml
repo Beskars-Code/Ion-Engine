@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/hal", "crates/kernels", "crates/model", "crates/engine", "crates/cli", "crates/ui"]
+members = ["crates/hal", "crates/kernels", "crates/model", "crates/engine", "crates/cli", "crates/ui", "crates/mesh"]
 
 [workspace.package]
 version = "0.1.0"
@@ -13,20 +13,27 @@ ion-hal = { path = "crates/hal" }
 ion-kernels = { path = "crates/kernels" }
 ion-model = { path = "crates/model" }
 ion-engine = { path = "crates/engine" }
+ion-mesh = { path = "crates/mesh" }
 anyhow = "1"
 axum = "0.8"
 base64 = "0.22"
 clap = { version = "4.6", features = ["derive"] }
 crossterm = "0.28"
 fancy-regex = "0.14"
+glam = "0.30"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 memmap2 = "0.9"
 ratatui = "0.29"
+rayon = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "signal", "io-util", "time"] }
 tokio-stream = "0.1"
+
+# The 3D view draws meshes in software; unoptimized it is too slow to orbit smoothly.
+[profile.dev.package.ion-mesh]
+opt-level = 3
 
 [profile.release]
 debug = "line-tables-only"

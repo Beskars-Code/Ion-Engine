@@ -1,18 +1,19 @@
 # Ion-Engine
 
-A from-scratch local AI inference engine in Rust and CUDA for text, image, and video models. No Candle, no PyTorch, no libtorch, no llama.cpp, no diffusers: the CUDA boundary is hand-written `extern "C"` against the Driver API and cuBLASLt, and every hot kernel is a custom `.cu` file compiled by `nvcc`.
+A local AI inference engine in Rust and CUDA for text, images, video and 3D meshes. Ion calls the CUDA Driver API and cuBLASLt through hand-written `extern "C"` bindings and compiles its own kernels with `nvcc`.
 
-Build Ion, start one local server (`ion serve` acts as the model selector across text, image, and video checkpoints), then drive it from the CLI, benchmarks, or the Zed GPUI desktop studio (`ion ui`):
+Build Ion and start one local server. The CLI, benchmarks and GPUI desktop studio (`ion ui`) share its model catalog.
 
 ```sh
 cargo build --release
-./target/release/ion serve --models-dir Z:/models --lazy              # discover text, image, and video models
+./target/release/ion serve --models-dir Z:/models --lazy              # discover local models
 ./target/release/ion ui                                               # Zed GPUI desktop studio
 ./target/release/ion serve Z:/models/qwen4-35b-a3b/ion-w2rco-1m --draft-model Z:/models/qwen4-35b-a3b/draft-dflash2-nvfp4 --context 524288 --max-batch 1 --preload-ple --spec-accept-threshold 0.20 --vram-budget-mib 15550
 ./target/release/ion chat                                             # interactive terminal UI with live telemetry
 ./target/release/ion image --model flux2-klein-base-9b/ion-bf16 --prompt "a red apple" -o out.png
 ./target/release/ion image --model qwen-image-2.1/ion-fp8 --input-image out.png --prompt "change the apple to green" -o edited.png
 ./target/release/ion video --model minimax-h3/ion-fl2va-nvfp4 --first-frame out.png --prompt "camera slowly orbits" -o clip.avi
+./target/release/ion mesh --model blip-3d/ion-bf16 --prompt "a blue ceramic teapot" -o teapot.glb
 ./target/release/ion bench --representative                           # five independent mixed chat prompts
 ./target/release/ion bench --human-eval --body-only                   # 164 single-stream Python coding tasks
 ```
@@ -39,7 +40,7 @@ The original DASLab 16/16 used DFlash2. For repeat runs, the two individual miss
 
 ## Model naming convention
 
-Checkpoints live under `<models-root>/<model-family>/<role>-<quant>[-<tier>]` so text, draft, image, and video models follow one clean convention:
+Checkpoints live under `<models-root>/<model-family>/<role>-<quant>[-<tier>]`.
 
 ```text
 Z:\models\
@@ -52,6 +53,8 @@ Z:\models\
     ion-fp8               # Qwen-Image-2.1 FP8 DiT + 4-step Turbo LoRA + RGBA VAE + Qwen3-VL-8B INT8 ConvRot
   minimax-h3\
     ion-fl2va-nvfp4       # MiniMax-H3 FL2VA NVFP4+SVDQuant DiT + 4-step Turbo LoRA + ViT3D Video VAE + BigVGAN Audio VAE + Qwen3-VL-32B NVFP4-AWQ
+  blip-3d\
+    ion-bf16              # BLIP-3D flows, Qwen3-VL-2B, DINOv3 and TRELLIS decoders
 ```
 
 ## Thesis: one engine, hardware-adaptive
@@ -76,9 +79,10 @@ crates/
   hal/       CUDA Driver API + cuBLASLt + NVRTC FFI, DeviceProfile, MemoryBackend, Stream/Event, CUDA Graphs
   kernels/   22 cuda/*.cu/.cuh -> fatbins (sm_120/sm_121 + sm_120a/sm_121a + compute_121 PTX), LinearBackend, MediaLinearRunner, NVRTC autotuner
   model/     HuggingFace + ComfyUI loader (zero-copy safetensors), Architecture + Diffusion/VAE/VLM/LoRA seams, ModelManifest discovery
-  engine/    HardwarePlanner -> ExecutionPlan, DecodeStrategy, MediaPipeline (Qwen-Image-2.1, MiniMax-H3), ResidencyManager, WorkflowGraph
-  cli/       the `ion` binary: info, serve, chat, image, video, ui, bench, verify
-  ui/        the `ion-ui` Zed GPUI desktop studio for local text, image, and video workflows
+  engine/    HardwarePlanner -> ExecutionPlan, DecodeStrategy, MediaPipeline, ResidencyManager, WorkflowGraph
+  mesh/      CPU mesh extraction, cleanup, simplification, texture baking, GLB I/O and rendering
+  cli/       the `ion` binary: info, serve, chat, image, video, mesh, ui, bench, verify
+  ui/        the `ion-ui` GPUI desktop studio for text, image, video and 3D workflows
 ```
 
 | Seam | Crate | Implemented | Next |
@@ -93,7 +97,7 @@ crates/
 | `RoutingPolicy` | engine | `ExactTopK`, `AdaptiveThreshold` | learned capacity routing |
 | `AcceptancePolicy` | engine | `Exact`, `TypicalRatio` | per-domain schedules |
 | `ModelManifest`, `LoraAdapter` | model | `ion_pipeline.json` / `model_index.json` / `config.json` discovery, `Qwen-Image-2.1` & `MiniMax-H3` Turbo LoRAs | FLUX.2, Wan2.2, ControlNet |
-| `MediaFamily`, `MediaPipeline`, `NoiseScheduler` | engine | `QwenImage21Pipeline` (FP8 + RGBA VAE + Qwen3-VL-8B INT8 ConvRot), `MiniMaxH3Pipeline` (NVFP4+SVDQuant + ViT3D Video VAE + BigVGAN Audio VAE + Qwen3-VL-32B NVFP4-AWQ), `FlowMatchEulerScheduler`, `ResidencyManager` | FLUX.2, Wan2.2, DPM-Solver++ |
+| `MediaFamily`, `MediaPipeline`, `NoiseScheduler` | engine | `QwenImage21Pipeline` (FP8 + RGBA VAE + Qwen3-VL-8B INT8 ConvRot), `MiniMaxH3Pipeline` (NVFP4+SVDQuant + ViT3D Video VAE + BigVGAN Audio VAE + Qwen3-VL-32B NVFP4-AWQ), `Blip3dPipeline`, `FlowMatchEulerScheduler`, `ResidencyManager` | FLUX.2, Wan2.2, DPM-Solver++ |
 | `WorkflowGraph`, `WorkflowStage`, `WorkflowArtifact` | engine / ui | Linear multi-stage session in `ion-ui` (Zed GPUI) | Phase-2 visual node canvas |
 
 ## Quickstart
@@ -106,6 +110,23 @@ cargo build --release
 ./target/release/ion verify target/official-qwen4-fp8 --reference target/dumps/official-qwen4-fp8 --speculate 3
 ./target/release/ion serve Z:/models/qwen4-35b-a3b/ion-w2rco-1m --draft-model Z:/models/qwen4-35b-a3b/draft-dflash2-nvfp4 --context 524288 --max-batch 1 --preload-ple --spec-accept-threshold 0.20 --vram-budget-mib 15550
 ./target/release/ion chat
+```
+
+### Generate a 3D asset with BLIP-3D
+
+Download the [BLIP-3D weights](https://huggingface.co/weikaih/BLIP-3D) and their companion encoders and decoders once, then start Ion Studio. If a server is already running, restart it to refresh its catalog.
+
+```sh
+python scripts/download_media_models.py --only blip-3d --root Z:/models
+./target/release/ion ui --models-dir Z:/models
+```
+
+In **3D**, describe one object and click **Generate**. To reconstruct an object from photos, attach one to four photos of the same object and click **Reconstruct**. The views replace the prompt. Remove the last view to return to your draft. Drag the result to rotate it, scroll to zoom, and choose **Save GLB** to export it.
+
+With the server running, the same reconstruction is available from the CLI.
+
+```sh
+./target/release/ion mesh --model blip-3d/ion-bf16 --image front.png --image side.png --seed 0 --faces 200000 --texture-size 2048 -o object.glb
 ```
 
 ## Docs
