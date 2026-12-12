@@ -31,10 +31,7 @@ The IDs below map to checkpoint folders under `Z:/models`. Recommended variants 
 
 | Model ID | Quantization | Use |
 | --- | --- | --- |
-| `qwen4-35b-a3b/ion-v1` | NVFP4 dense weights, mixed W2/W3 v3 routed experts, FP8 PLE | Default for chat. Contains the original round-to-nearest (RTN) experts until the final gate, when the calibrated GPTQ experts take this ID. |
-| `qwen4-35b-a3b/ion-v1-gptq` | Same v3 layout with calibrated GPTQ routed weights | Staging ID for the next default. |
-| `qwen4-35b-a3b/ion-v1-rtn` | Original mixed W2/W3 v3 routed weights | Opt-in rollback ID after the final gate. |
-| `qwen4-35b-a3b/ion-v1-hq` | Ten all-W3 routed layers, mixed W2/W3 v3 elsewhere | Opt-in selective precision variant. |
+| `qwen4-35b-a3b/ion-v1` | NVFP4 dense weights, calibrated GPTQ mixed W2/W3 v3 routed experts, FP8 PLE | Default for chat. The only Qwen4 pack kept on disk. |
 | `qwen4-35b-a3b/draft-dflash2-v1-nvfp4` | NVFP4 DFlash2 | Qwen4 speculative drafter. Supply its directory with `--draft-model`. |
 | `flux2-klein-base-9b/ion-fp8` | Resident per-channel E4M3 DiT, INT8 ConvRot Qwen3, BF16 VAE | Recommended FLUX.2 variant for image generation and edits. |
 | `flux2-klein-base-9b/ion-bf16` | BF16 DiT, Qwen3, and VAE | FLUX.2 BF16 reference and FP8 pack source. |
